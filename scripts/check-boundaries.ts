@@ -190,6 +190,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
 const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
   "@niwa-labs/forge": extraPlugin({}, PLUGIN_FLOW),
   "@niwa-labs/watch": extraPlugin(),
+  "@niwa-labs/retry": extraPlugin({ "@niwa-labs/sessions": RECORDS, "@niwa-labs/timer": RECORDS }, [".", "./flow"]),
   "@niwa-labs/evidence": extraPlugin(),
   "@niwa-labs/plan": extraPlugin(),
   // Memory answers delegate's request for context, whose types live in delegate's records; delegate

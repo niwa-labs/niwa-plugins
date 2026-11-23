@@ -1,0 +1,19 @@
+{
+  "name": "@niwa-labs/retry",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./flow": "./src/flow.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/plugin": "*",
+    "@niwa-labs/sessions": "*",
+    "@niwa-labs/timer": "*"
+  },
+  "devDependencies": {
+    "@niwa-labs/core": "*",
+    "@niwa-labs/testing": "*"
+  }
+}

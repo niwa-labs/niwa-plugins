@@ -151,6 +151,19 @@
         "react-dom": "^19.3.1",
       },
     },
+    "packages/retry": {
+      "name": "@niwa-labs/retry",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/plugin": "*",
+        "@niwa-labs/sessions": "*",
+        "@niwa-labs/timer": "*",
+      },
+      "devDependencies": {
+        "@niwa-labs/core": "*",
+        "@niwa-labs/testing": "*",
+      },
+    },
     "packages/watch": {
       "name": "@niwa-labs/watch",
       "version": "0.1.0",
@@ -221,7 +234,11 @@
 
     "@niwa-labs/requests": ["@niwa-labs/requests@link:../niwa/packages/requests", {}],
 
+    "@niwa-labs/retry": ["@niwa-labs/retry@workspace:packages/retry"],
+
     "@niwa-labs/script": ["@niwa-labs/script@link:../niwa/packages/script", {}],
+
+    "@niwa-labs/sessions": ["@niwa-labs/sessions@link:../niwa/packages/sessions", {}],
 
     "@niwa-labs/testing": ["@niwa-labs/testing@link:../niwa/packages/testing", {}],
 
