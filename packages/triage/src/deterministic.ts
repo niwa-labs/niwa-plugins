@@ -323,6 +323,7 @@ function analyzeSession(
       endedAt = at;
       endReason = data.data.reason;
       activeTurn = undefined;
+      openStuckFlag = undefined;
       timeline.push(`session ended${data.data.reason ? `: ${truncate(data.data.reason, 120)}` : ""}`);
       continue;
     }
@@ -522,7 +523,7 @@ function analyzeSession(
   }
 
   // Rule 6: Silent stall (watch.stuck kind=silent or active turn with no clear failure).
-  if (openStuckFlag?.kind === "silent" || activeTurn !== undefined) {
+  if (endedAt === undefined && (openStuckFlag?.kind === "silent" || activeTurn !== undefined)) {
     const silentSec = lastActivityAt !== undefined ? Math.max(0, Math.round((opts.now - lastActivityAt) / 1000)) : undefined;
     return {
       resolved: { ...target, sessionId },
@@ -531,7 +532,9 @@ function analyzeSession(
       verdict: {
         category: "silent-stall",
         confidence: "low",
-        summary: `Session ${sessionId ?? target.ref} has an active turn with no recent progress${silentSec !== undefined ? ` (${silentSec}s since last activity)` : ""} and no open owner request.`,
+        summary: activeTurn !== undefined
+          ? `Session ${sessionId ?? target.ref} has an active turn with no recent progress${silentSec !== undefined ? ` (${silentSec}s since last activity)` : ""} and no open owner request.`
+          : `Session ${sessionId ?? target.ref} was flagged silent by watch${silentSec !== undefined ? ` (${silentSec}s since last activity)` : ""} with no open owner request.`,
         recommendedAction: "inspect-manually",
         evidence: [
           ...(openStuckFlag ? [`watch.stuck kind=${openStuckFlag.kind}`] : []),

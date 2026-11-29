@@ -20,6 +20,7 @@ import {
   triageGet,
   triageList,
 } from "../src/index.ts";
+import { parseVerdictValue } from "../src/agent.ts";
 import type { TriageVerdict } from "../src/index.ts";
 
 const START = 1_700_000_000_000;
@@ -311,10 +312,10 @@ test("Tier 2 escalates grey-zone silent stall with niwa-only read-only tools and
     expect(launch.visible?.actions).not.toContain("session.send");
     expect(launch.visible?.actions).not.toContain("session.end");
     expect(launch.visible?.actions).not.toContain("workflow.cancel");
-    expect(launch.schema).toBeDefined();
     const promptText = JSON.stringify(launch.prompt);
     expect(promptText).toContain("s-dddddd");
     expect(promptText).toContain("HARD BUDGET");
+    expect(promptText).toContain("recommendedAction");
 
     // Verify ephemeral triage session was ended in finally.
     expect(mock.ended).toEqual(["s-000001"]);
@@ -408,3 +409,38 @@ test("Tier 1 classifies paused workflow run with deadline and shielded-cancel", 
     expect(mock.starts).toHaveLength(0);
   });
 });
+
+test("parseVerdictValue extracts JSON verdict after multi-step tool narration", () => {
+  const mixed = [
+    "I'll inspect the run's recorded state to confirm the pause details.",
+    "Checking {step: call-1~auth} in journal records...",
+    JSON.stringify({
+      category: "workflow-error",
+      confidence: "high",
+      summary: "Authorization denied for session.start.codex-sol.",
+      recommendedAction: "retry",
+      evidence: ["niwa.access.decided denied call:session.start.codex-sol"],
+    }),
+  ].join("\n");
+
+  const parsed = parseVerdictValue(mixed);
+  expect(parsed.category).toBe("workflow-error");
+  expect(parsed.confidence).toBe("high");
+  expect(parsed.recommendedAction).toBe("retry");
+});
+
+test("Tier 1 clears stale watch.stuck flag once session.ended is recorded", async () => {
+  await withRig(triage({ harness: "ncode-flash", auto: false }), async ({ niwa, mock }) => {
+    await niwa.emit(FixtureSessionStarted, { session: TARGET_REF, id: "s-999999" });
+    await niwa.emit(FixtureTurnStarted, { session: TARGET_REF, turn: 1 });
+    await niwa.emit(WatchStuck, { subject: TARGET_SUBJECT, since: START + 600_000, last: START, kind: "silent" });
+    await niwa.emit(FixtureSessionEnded, { session: TARGET_REF, reason: "manual stop" });
+
+    const report = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "auto" });
+    expect(report.tier).toBe("deterministic");
+    expect(report.verdict.category).toBe("recovered");
+    expect(report.verdict.recommendedAction).toBe("none");
+    expect(mock.starts).toHaveLength(0);
+  });
+});
+

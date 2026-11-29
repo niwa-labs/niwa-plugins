@@ -55,14 +55,16 @@ export function verdictJsonSchema(): JsonSchema {
   return z.toJSONSchema(TriageVerdictSchema, { io: "output", unrepresentable: "any" }) as JsonSchema;
 }
 
-/** Build a concise, bounded diagnostic prompt containing Tier 1's evidence packet. */
+/** Build a concise, bounded diagnostic prompt containing Tier 1's evidence packet and verdict JSON Schema. */
 export function buildDiagnosticPrompt(packet: EvidencePacket, maxToolCalls: number): string {
   const targetHint =
     packet.kind === "session"
       ? `Target session: ${packet.sessionId ?? packet.sessionRef} (subject: ${packet.subject}).
-Start by calling \`session_read\` with a small tail (e.g. \`session: ${JSON.stringify(packet.sessionId ?? packet.sessionRef)}\`, \`tail: 12\`) to see the latest tool calls, errors, or assistant output. You may also call \`niwa_records_read\` or \`request_open\` if needed.`
+Start by calling \`session_read\` with \`{ "session": ${JSON.stringify(packet.sessionId ?? packet.sessionRef)}, "from": "end", "window": { "count": 15 } }\` to see the latest tool calls, errors, or assistant output. You may also call \`niwa_records_search\` or \`request_open\` if needed.`
       : `Target workflow run: ${packet.runId} (subject: ${packet.subject}).
-Start by calling \`workflow_inspect\` for \`run: ${JSON.stringify(packet.runId)}\` to inspect paused steps, errors, and child sessions. If a child session failed or stalled, call \`session_read\` on it with \`tail: 10\`.`;
+Start by calling \`niwa_records_search\` (e.g. searching for ${JSON.stringify(packet.runId)}) or \`niwa_records_read\` to inspect the run's steps, access decisions, errors, and child sessions. If a child session failed or stalled, call \`session_read\` on it with \`{ "from": "end", "window": { "count": 15 } }\`.`;
+
+  const schemaJson = JSON.stringify(verdictJsonSchema());
 
   return [
     "You are Niwa's READ-ONLY shadow diagnostician.",
@@ -82,8 +84,47 @@ Start by calling \`workflow_inspect\` for \`run: ${JSON.stringify(packet.runId)}
     "- Base every item in `evidence` on actual facts from the journal packet above or your read-only tool outputs.",
     "- Keep `summary` concise (1-3 sentences) and concrete.",
     "- Pick the most accurate `category` and `recommendedAction` from the schema enums.",
-    "- Return ONLY the raw JSON object matching the schema (no markdown fences, no extra prose).",
+    "- Do NOT output narration before tool calls. End with ONLY a single raw JSON object matching this exact JSON Schema (no markdown fences, no trailing commentary):",
+    schemaJson,
   ].join("\n");
+}
+
+/** Extract all balanced top-level `{ ... }` JSON object substrings from a string, ignoring braces inside string literals. */
+function extractJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start >= 0) {
+          candidates.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return candidates;
 }
 
 /** Parse a raw value returned by `session.turn-wait` into a validated `TriageVerdict`. */
@@ -93,15 +134,22 @@ export function parseVerdictValue(value: unknown): TriageVerdict {
 
   if (typeof value === "string") {
     const trimmed = value.trim();
-    const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-    const candidate = fence?.[1] ?? trimmed;
-    try {
-      return TriageVerdictSchema.parse(JSON.parse(candidate));
-    } catch {
-      const start = candidate.indexOf("{");
-      const end = candidate.lastIndexOf("}");
-      if (start >= 0 && end > start) {
-        return TriageVerdictSchema.parse(JSON.parse(candidate.slice(start, end + 1)));
+    const fence = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
+    const directCandidates = fence?.[1] ? [fence[1].trim(), trimmed] : [trimmed];
+    for (const candidate of directCandidates) {
+      try {
+        return TriageVerdictSchema.parse(JSON.parse(candidate));
+      } catch {
+        // Fall through to balanced JSON object scan (handles multi-step tool narration before final JSON).
+      }
+    }
+
+    const objects = extractJsonObjects(trimmed);
+    for (let i = objects.length - 1; i >= 0; i -= 1) {
+      try {
+        return TriageVerdictSchema.parse(JSON.parse(objects[i]!));
+      } catch {
+        // Try earlier candidate object if any.
       }
     }
   }
@@ -131,8 +179,10 @@ export interface RunDiagnosticAgentResult {
 export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promise<RunDiagnosticAgentResult> {
   const actions = validateReadOnlyActions(input.actions);
   const prompt = buildDiagnosticPrompt(input.packet, input.maxToolCalls);
-  const schema = verdictJsonSchema();
 
+  // Omit `schema` on `session.start` so multi-step tool narration before the final JSON verdict
+  // is not discarded as `invalid-answer` by whole-turn JSON.parse; `parseVerdictValue` enforces
+  // `TriageVerdictSchema` strictly on the final JSON object returned by the turn.
   const started = await input.ctx.step(sessionStart, {
     harness: input.harness,
     ...(input.model === undefined ? {} : { model: input.model }),
@@ -140,7 +190,6 @@ export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promis
     mode: "full",
     tools: "niwa-only",
     visible: { actions },
-    schema,
     prompt,
   });
 
