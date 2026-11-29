@@ -164,6 +164,22 @@
         "@niwa-labs/testing": "*",
       },
     },
+    "packages/triage": {
+      "name": "@niwa-labs/triage",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/core": "*",
+        "@niwa-labs/plugin": "*",
+        "@niwa-labs/requests": "*",
+        "@niwa-labs/sessions": "*",
+        "@niwa-labs/watch": "workspace:*",
+        "@niwa-labs/workflow": "*",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "*",
+      },
+    },
     "packages/watch": {
       "name": "@niwa-labs/watch",
       "version": "0.1.0",
@@ -205,6 +221,7 @@
     "@niwa-labs/sandbox": "link:../niwa/packages/sandbox",
     "@niwa-labs/script": "link:../niwa/packages/script",
     "@niwa-labs/sessions": "link:../niwa/packages/sessions",
+    "@niwa-labs/signal": "link:../niwa/packages/signal",
     "@niwa-labs/tasks": "link:../niwa/packages/tasks",
     "@niwa-labs/testing": "link:../niwa/packages/testing",
     "@niwa-labs/timer": "link:../niwa/packages/timer",
@@ -244,9 +261,13 @@
 
     "@niwa-labs/timer": ["@niwa-labs/timer@link:../niwa/packages/timer", {}],
 
+    "@niwa-labs/triage": ["@niwa-labs/triage@workspace:packages/triage"],
+
     "@niwa-labs/ui-kit": ["@niwa-labs/ui-kit@link:../niwa/packages/ui-kit", {}],
 
     "@niwa-labs/watch": ["@niwa-labs/watch@workspace:packages/watch"],
+
+    "@niwa-labs/workflow": ["@niwa-labs/workflow@link:../niwa/packages/workflow", {}],
 
     "@tanstack/query-core": ["@tanstack/query-core@5.108.2", "", {}, "sha512-0l+0xDKqn71hfJBKaAvFP/X7WYM0TbscEk6nK1pHaWQUWUEA+WJD0VlT8wF+HIJANMV9B/DouPWwDnX3w/l9BA=="],
 

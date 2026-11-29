@@ -1,0 +1,22 @@
+{
+  "name": "@niwa-labs/triage",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./records": "./src/records.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/core": "*",
+    "@niwa-labs/plugin": "*",
+    "@niwa-labs/requests": "*",
+    "@niwa-labs/sessions": "*",
+    "@niwa-labs/watch": "workspace:*",
+    "@niwa-labs/workflow": "*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@niwa-labs/testing": "*"
+  }
+}

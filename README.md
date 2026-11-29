@@ -9,6 +9,7 @@ actions and which records a workflow can read or wait for.
 | --- | --- |
 | [`@niwa-labs/forge`](packages/forge/README.md) | Watches GitLab repositories and records merge requests, pipelines, jobs and checks. With the configured server token it can act on requests and comments. GitHub servers are configured the same way and their releases are read through a read-only port for release workflows. |
 | [`@niwa-labs/watch`](packages/watch/README.md) | Reads the journal to show what sessions and runs are doing. It records when they get stuck or recover so workflows can respond. |
+| [`@niwa-labs/triage`](packages/triage/README.md) | Diagnoses stuck sessions and paused workflow runs in shadow mode: deterministic journal triage first, then a read-only diagnostic agent with read-only Niwa MCP tools for grey-zone cases. |
 | [`@niwa-labs/evidence`](packages/evidence/README.md) | Records what an actor attested and checks whether the attestation covers the required change or pair of commits. |
 | [`@niwa-labs/plan`](packages/plan/README.md) | Keeps complete revisions of a plan, including its items and open decisions. |
 | [`@niwa-labs/memory`](packages/memory/README.md) | Keeps notes with provenance, memory pages and consolidation for agents. |

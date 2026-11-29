@@ -33,6 +33,7 @@
     "@niwa-labs/sandbox": "link:../niwa/packages/sandbox",
     "@niwa-labs/script": "link:../niwa/packages/script",
     "@niwa-labs/sessions": "link:../niwa/packages/sessions",
+    "@niwa-labs/signal": "link:../niwa/packages/signal",
     "@niwa-labs/tasks": "link:../niwa/packages/tasks",
     "@niwa-labs/testing": "link:../niwa/packages/testing",
     "@niwa-labs/timer": "link:../niwa/packages/timer",
