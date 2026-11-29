@@ -76,6 +76,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   "@niwa-labs/harness": lib({ ...CONTRACTS, "@niwa-labs/sandbox": "*" }),
   "@niwa-labs/acp": lib({ ...CONTRACTS, "@niwa-labs/harness": "*" }),
   "@niwa-labs/harness-claude": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
+  "@niwa-labs/harness-deepseek": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
   "@niwa-labs/harness-mcode": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
   "@niwa-labs/harness-codex": lib(KIND_DEPS),
   "@niwa-labs/harness-pi": lib(KIND_DEPS),
@@ -83,6 +84,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   "@niwa-labs/harness-opencode": lib(KIND_DEPS),
   "@niwa-labs/digest": lib({ "@niwa-labs/harness": "*" }),
   "@niwa-labs/sandbox": { ...lib(), entries: [".", "./profiles"] },
+  "@niwa-labs/signal": lib(CONTRACTS),
   "@niwa-labs/ui-kit": { ...lib(), entries: [".", "./theme.css"] },
   "@niwa-labs/upstream-map": { ...lib(), entries: [".", "./cli"] },
 
@@ -111,6 +113,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/git": "*",
     "@niwa-labs/harness": "*",
     "@niwa-labs/sandbox": "*",
+    "@niwa-labs/signal": "*",
   }),
   "@niwa-labs/messages": basePlugin({ "@niwa-labs/sessions": "*" }),
   "@niwa-labs/agent": basePlugin({
