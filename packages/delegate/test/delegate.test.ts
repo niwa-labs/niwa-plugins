@@ -89,14 +89,34 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function world(opts: { judges?: Record<string, Address>; extra?: readonly Plugin[] } = {}): Promise<World> {
+function wrapPlugin(target: Plugin, wrappers: Record<string, (input: any) => Promise<void> | void>): Plugin {
+  return plugin(target.name, (api) => {
+    target.setup({
+      ...api,
+      action(declared) {
+        const wrap = wrappers[declared.name];
+        if (wrap === undefined) return api.action(declared);
+        api.action({
+          ...declared,
+          run: async (input, ctx) => {
+            await wrap(input);
+            return declared.run(input, ctx);
+          },
+        });
+      },
+    });
+  });
+}
+
+async function world(opts: { judges?: Record<string, Address>; extra?: readonly Plugin[]; wrapRequests?: Record<string, (input: any) => Promise<void> | void> } = {}): Promise<World> {
   const home = await tempHome();
   const clock = testClock(START);
   const host = createNiwa({ home: home.path, clock });
   cleanups.push(() => home.cleanup());
   cleanups.push(() => host.close());
+  const stack = baseStack().plugins.map((entry) => (entry.name === "requests" && opts.wrapRequests !== undefined ? wrapPlugin(entry, opts.wrapRequests) : entry));
   host.use(
-    ...baseStack().plugins,
+    ...stack,
     ...(opts.extra ?? []),
     memory,
     delegate({ agent: "rin", messages: { bind }, judgeWaitMs: JUDGE_WAIT, ...(opts.judges === undefined ? {} : { judges: opts.judges, context: ["memory.context"] }) }),
@@ -286,16 +306,16 @@ test("a forward asked after its request was over is withdrawn at once", async ()
   let release = () => {};
   const held = new Promise<void>((resolve) => (release = resolve));
   let asking = false;
-  const hold = plugin("hold", (api) => {
-    api.adjust(requestAsk, async (input) => {
-      if (input.to.kind === "owner") {
-        asking = true;
-        await held;
-      }
-      return input;
-    });
+  const w = await world({
+    wrapRequests: {
+      [requestAsk.name]: async (input: { to: Address }) => {
+        if (input.to.kind === "owner") {
+          asking = true;
+          await held;
+        }
+      },
+    },
   });
-  const w = await world({ extra: [hold] });
   const asked = await w.ask(choice("Tabs or spaces?", "style"));
   await eventually(() => asking);
   await w.host.call(requestCancel, { id: asked as never, by: LEAD });
@@ -463,22 +483,23 @@ test("an answer the request's question does not take is refused and nothing is d
   expect(await w.status(asked)).toBe("open");
 });
 
-/** A plugin that holds the answer of the agent's decisions where it reaches the request. */
-function holdDecided(): { hold: Plugin; release: () => void } {
+/** Wrap `request.resolve` so the agent's decision waits before reaching the request. */
+function holdDecided(): { wrapRequests: Record<string, (input: any) => Promise<void>>; release: () => void } {
   let release = () => {};
   const held = new Promise<void>((resolve) => (release = resolve));
-  const hold = plugin("hold-decided", (api) => {
-    api.adjust(requestResolve, async (input) => {
-      if (input.info?.how === "decided") await held;
-      return input;
-    });
-  });
-  return { hold, release };
+  return {
+    wrapRequests: {
+      [requestResolve.name]: async (input: { info?: { how?: string } }) => {
+        if (input.info?.how === "decided") await held;
+      },
+    },
+    release,
+  };
 }
 
 test("a request is decided once: a competing answer is refused and the same one gives the first decision back", async () => {
-  const { hold, release } = holdDecided();
-  const w = await world({ extra: [hold] });
+  const { wrapRequests, release } = holdDecided();
+  const w = await world({ wrapRequests });
   const asked = await w.ask(choice("Tabs or spaces?", "style"));
   await eventually(async () => (await w.to({ kind: "owner" })).length === 1);
   const rin = await w.session("rin", ["delegate.decide@style"]);
@@ -493,8 +514,8 @@ test("a request is decided once: a competing answer is refused and the same one 
 });
 
 test("concurrent delegates choosing the same answer receive one decision", async () => {
-  const { hold, release } = holdDecided();
-  const w = await world({ extra: [hold] });
+  const { wrapRequests, release } = holdDecided();
+  const w = await world({ wrapRequests });
   try {
     const request = await w.ask(choice("Tabs or spaces?", "style"));
     await eventually(async () => (await w.to({ kind: "owner" })).length === 1);
@@ -510,8 +531,8 @@ test("concurrent delegates choosing the same answer receive one decision", async
 });
 
 test("a decision the request did not take is revoked, not left standing", async () => {
-  const { hold, release } = holdDecided();
-  const w = await world({ extra: [hold] });
+  const { wrapRequests, release } = holdDecided();
+  const w = await world({ wrapRequests });
   const asked = await w.ask(choice("Tabs or spaces?", "style"));
   await eventually(async () => (await w.to({ kind: "owner" })).length === 1);
   const rin = await w.session("rin", ["delegate.decide@style"]);

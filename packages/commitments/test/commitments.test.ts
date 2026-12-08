@@ -31,7 +31,7 @@ const GRACE = 2 * HOUR;
 type Told = { agent: string; text: string };
 
 /** The agents plugin, as far as commitments use it: a fact told to an agent lands in its inbox. */
-function agentsStub(told: Told[]) {
+function agentsStub(told: Told[], beforeNotify?: () => Promise<void>) {
   return plugin("agents", (api) => {
     api.action(
       action(agentNotify, {
@@ -39,6 +39,7 @@ function agentsStub(told: Told[]) {
         effect: "record",
         world: "niwa",
         run: async (input) => {
+          if (beforeNotify !== undefined) await beforeNotify();
           if (input.agent === "ghost") throw new Error("no agent is called ghost");
           told.push({ agent: input.agent, text: input.text });
           return { turn: `fact-${(told.length + 0xa00000).toString(16)}` };
@@ -98,14 +99,34 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function world(extra: readonly Plugin[] = []): Promise<World> {
+function wrapPlugin(target: Plugin, wrappers: Record<string, () => Promise<void>>): Plugin {
+  return plugin(target.name, (api) => {
+    target.setup({
+      ...api,
+      action(declared) {
+        const wrap = wrappers[declared.name];
+        if (wrap === undefined) return api.action(declared);
+        api.action({
+          ...declared,
+          run: async (input, ctx) => {
+            await wrap();
+            return declared.run(input, ctx);
+          },
+        });
+      },
+    });
+  });
+}
+
+async function world(opts: { wrapRequests?: Record<string, () => Promise<void>>; beforeNotify?: () => Promise<void> } = {}): Promise<World> {
   const home = await tempHome();
   const clock = testClock(START);
   const host = createNiwa({ home: home.path, clock });
   const told: Told[] = [];
   cleanups.push(() => home.cleanup());
   cleanups.push(() => host.close());
-  host.use(...baseStack().plugins, ...extra, agentsStub(told), words, commitments({ messages: { bind }, graceMs: GRACE }));
+  const stack = baseStack().plugins.map((entry) => (entry.name === "requests" && opts.wrapRequests !== undefined ? wrapPlugin(entry, opts.wrapRequests) : entry));
+  host.use(...stack, agentsStub(told, opts.beforeNotify), words, commitments({ messages: { bind }, graceMs: GRACE }));
   await host.serve();
   const owner = await connectAsOwner(home.path);
   cleanups.push(() => owner.close());
@@ -318,14 +339,14 @@ test("a question asked after its proposal was cancelled is withdrawn at once", a
   let release = () => {};
   const held = new Promise<void>((resolve) => (release = resolve));
   let asking = false;
-  const hold = plugin("hold", (api) => {
-    api.adjust(requestAsk, async (input) => {
-      asking = true;
-      await held;
-      return input;
-    });
+  const w = await world({
+    wrapRequests: {
+      [requestAsk.name]: async () => {
+        asking = true;
+        await held;
+      },
+    },
   });
-  const w = await world([hold]);
   const proposed = await w.rin.call(commitmentMake, { text: "Call the plumber", to: "rin", party: "owner" });
   await eventually(() => asking);
   await w.rin.call(commitmentCancel, { id: proposed.id });
@@ -404,14 +425,12 @@ test("a commitment done while its deadline is being told is not delivered, and n
   let release = () => {};
   const held = new Promise<void>((resolve) => (release = resolve));
   let telling = false;
-  const slow = plugin("slow", (api) => {
-    api.adjust(agentNotify, async (input) => {
+  const w = await world({
+    beforeNotify: async () => {
       telling = true;
       await held;
-      return input;
-    });
+    },
   });
-  const w = await world([slow]);
   const made = await w.rin.call(commitmentMake, { text: "Send the invoice", to: "rin", due: START + HOUR });
   await w.clock.advance(HOUR);
   await eventually(() => telling);
