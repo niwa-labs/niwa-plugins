@@ -76,12 +76,11 @@ const BATCH = 500;
 const PAGE = 100;
 
 /**
- * Whether the host-recorded writer of a record stands behind the author in its payload. A client wrote
- * as the address the binding gives it, so a payload that names another author is not its own. The host
- * and a handler (a workflow run attesting through its call) have no principal in the record to check.
+ * Whether the host-recorded writer of a record stands behind the author in its payload. Every
+ * writer is resolved through the binding, so a payload naming another author, or a record written
+ * by a caller that stands for nobody (such as the host or a handler), is not counted.
  */
 function writtenBy(actor: Caller, author: Address, bind: CallerBinding): boolean {
-  if (actor.kind !== "client") return true;
   const bound = bind(actor);
   return bound !== undefined && stableJson(bound) === stableJson(author);
 }

@@ -4,12 +4,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
-import { grant, principalOf } from "@niwa-labs/core";
-import type { Address } from "@niwa-labs/core";
+import { grant, principalOf, recordId, seq, streamId, timestamp } from "@niwa-labs/core";
+import type { Address, ClientId, HandlerId, InvocationId, JournalReader, StoredRecord } from "@niwa-labs/core";
 import { connect, createNiwa, connectAsOwner, tempHome } from "@niwa-labs/testing";
 import type { NiwaApi } from "@niwa-labs/testing";
 
-import { Attested, EvidenceRefusal, evidence, evidenceAttest, evidenceCovers, evidenceList, readAttestations } from "../src/index.ts";
+import { Attested, EvidenceRefusal, evidence, evidenceAttest, evidenceCovers, evidenceList, principalBinding, readAttestations } from "../src/index.ts";
 import type { EvidenceOptions } from "../src/index.ts";
 
 const sha = (word: string) => createHash("sha1").update(word).digest("hex");
@@ -140,6 +140,66 @@ test("an attestation written straight to the journal is attributed to the caller
   // The same write, naming its true author, is an attestation like any other.
   const honest = await forger.emit(Attested, { subject: PR, claim, author: { kind: "client", id: "session:forger" } });
   expect(await reviewer.call(evidenceCovers, { requirement })).toEqual({ covered: true, by: [honest.id] });
+});
+
+test("an unverified host or handler record cannot spoof a client author's attestation", async () => {
+  const { niwa, as } = await served();
+  const reviewer = await as("reviewer");
+  const claim = verdictClaim("pass");
+  const spoofedAuthor = { kind: "client" as const, id: "session:reviewer" };
+
+  // Host-written record directly to the journal cannot spoof a client attestation in covers or list.
+  await niwa.emit(Attested, { subject: PR, claim, author: spoofedAuthor });
+  const requirement = { kind: "verdict" as const, subject: PR, name: "gates", sha: source };
+  expect(await reviewer.call(evidenceCovers, { requirement })).toEqual({ covered: false, by: [], why: "none" });
+  expect((await reviewer.call(evidenceList, {})).items).toEqual([]);
+  expect((await reviewer.call(evidenceList, { subject: PR })).items).toEqual([]);
+
+  // Both host and handler actors are rejected when reading attestations unless the binding resolves them.
+  const rows: StoredRecord[] = [
+    {
+      id: recordId("rec-host"),
+      seq: seq(1),
+      stream: streamId("s1"),
+      type: Attested.name,
+      schema: 1,
+      data: { subject: PR, claim, author: spoofedAuthor },
+      actor: { kind: "host" },
+      cause: null,
+      root: recordId("rec-host"),
+      at: timestamp(1),
+    },
+    {
+      id: recordId("rec-handler"),
+      seq: seq(2),
+      stream: streamId("s2"),
+      type: Attested.name,
+      schema: 1,
+      data: { subject: PR, claim, author: spoofedAuthor },
+      actor: { kind: "handler", handler: "plugin/forger" as HandlerId, invocation: "inv-1" as InvocationId },
+      cause: null,
+      root: recordId("rec-handler"),
+      at: timestamp(2),
+    },
+    {
+      id: recordId("rec-client"),
+      seq: seq(3),
+      stream: streamId("s3"),
+      type: Attested.name,
+      schema: 1,
+      data: { subject: PR, claim, author: spoofedAuthor },
+      actor: { kind: "client", id: "client-reviewer" as ClientId, principal: principalOf("session", "reviewer") },
+      cause: null,
+      root: recordId("rec-client"),
+      at: timestamp(3),
+    },
+  ];
+  const journal = {
+    since: (after) => rows.filter((row) => row.seq > after),
+    find: ({ after = seq(0) }) => rows.filter((row) => row.seq > after),
+  } as JournalReader;
+  expect(readAttestations(journal, principalBinding, {}).items.map((item) => item.id)).toEqual([recordId("rec-client")]);
+  expect(readAttestations(journal, principalBinding, { subject: PR }).items.map((item) => item.id)).toEqual([recordId("rec-client")]);
 });
 
 test("a merge result of an earlier pipeline does not cover once another pipeline is the selected one", async () => {
