@@ -2,23 +2,23 @@
  * The memory module: one memory implementation on a host, and a memory in it for every agent.
  *
  * A note is one conclusion with its source: whom it is about, the project it holds for, and whether the
- * owner stands behind it. Everything the module knows is a record of the journal, folded when it is read,
- * so a memory can be read as it stood at any position.
- *
- * An agent reaches its memory with its own address: the binding says which address a caller speaks as,
- * and a caller bound to an agent reaches that agent's memory and no other. The owner reaches every
- * memory; the host and the handlers of other plugins name the memory they mean.
+ * owner stands behind it. Notes, historical revisions (`asOf`), pages, placements, shares, digests, and
+ * full-text search (SQLite FTS5) are stored in indexed SQLite tables alongside emitted journal records.
+ * Erasing a note physically removes sensitive text across `memory_notes`, `memory_note_revisions`, and
+ * the FTS5 index.
  */
 
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import type { Database } from "bun:sqlite";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 
-import type { z } from "zod";
+import { z } from "zod";
 
-import { action, agent as agentAddress, addressText, confirmOptions, isYes, owner, recordId, recordTypeName, seq, stableJson } from "@niwa-labs/core";
-import type { ActionContext, Address, Caller, JournalReader, Step } from "@niwa-labs/core";
+import { action, actionRef, agent as agentAddress, addressText, confirmOptions, isYes, owner, recordId, recordTypeName, seq, stableJson } from "@niwa-labs/core";
+import type { ActionContext, Address, Caller, JournalReader, Step, StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
+import type { CallerBinding, DrizzleDb, Plugin, PluginDb } from "@niwa-labs/plugin";
 import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnQueued, SessionDigestTaken, agentGet } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
 
@@ -28,7 +28,36 @@ import { consolidate } from "./consolidate.ts";
 import type { ConsolidationLimits } from "./consolidate.ts";
 import { conclusion, standing } from "./context.ts";
 import type { Reader } from "./context.ts";
-import { Memories, dataAs, sourceKey } from "./fold.ts";
+import {
+  MEMORY_MIGRATIONS,
+  bumpChanges,
+  countLiveNotes,
+  decodeNoteRow,
+  deleteFts,
+  memoryDigestsTable,
+  memoryMetaTable,
+  memoryNoteSourcesTable,
+  memoryNotesTable,
+  memoryOperationsTable,
+  memoryPageItemsTable,
+  memoryPagesTable,
+  memorySharesTable,
+  physicallyEraseNote,
+  purposeKeyOf,
+  queryFtsCandidates,
+  readDigestsFromDb,
+  readNote,
+  readNotes,
+  readPage,
+  readPages,
+  readShareState,
+  reindexPageFts,
+  reindexPagesReferencingNote,
+  snapshotNoteRevision,
+  snapshotPageRevision,
+  upsertFts,
+} from "./db.ts";
+import { dataAs, sourceKey } from "./fold.ts";
 import type { TakenDigest } from "./fold.ts";
 import {
   MEMORY_TYPES,
@@ -69,7 +98,7 @@ import {
   memoryTop,
   canonicalDirectory,
 } from "./records.ts";
-import type { ContextItem, MemoryName, NoteId, NoteView, PageView, SearchHit, Withheld } from "./records.ts";
+import type { MemoryName, NoteId, NoteSource, NoteView, PageName, PageSummary, PageView, SearchHit, Withheld } from "./records.ts";
 import { holds, holdsFor } from "./holds.ts";
 import { rank } from "./search.ts";
 import { SHARE_QUESTION, shareDetail } from "./share-question.ts";
@@ -77,6 +106,18 @@ import { same } from "./same.ts";
 import { topLayer } from "./top.ts";
 
 export * from "./records.ts";
+export {
+  memoryDigestsTable,
+  memoryMetaTable,
+  memoryNoteRevisionsTable,
+  memoryNoteSourcesTable,
+  memoryNotesTable,
+  memoryOperationsTable,
+  memoryPageItemsTable,
+  memoryPageRevisionsTable,
+  memoryPagesTable,
+  memorySharesTable,
+} from "./db.ts";
 
 /** What the module is given. */
 export interface MemoryOptions {
@@ -129,8 +170,6 @@ function ownerOnly(caller: Caller): Address | undefined {
 function noteIdOf(operation: string): NoteId {
   return `note-${createHash("sha256").update(operation).digest("hex").slice(0, 12)}`;
 }
-
-
 
 /** The canonical form of a directory another module names, when it names one. */
 function directoryOf(path: string | undefined): string | undefined {
@@ -214,12 +253,86 @@ export function searchable(
 /** The name of the question that asks the owner whether a note about him may leave a memory. */
 const SHARE_QUESTION_NAME = QuestionName.parse(SHARE_QUESTION);
 
+function applyConsolidationToDb(
+  client: DrizzleDb,
+  sqlite: Database,
+  memory: MemoryName,
+  done: { merged: Array<{ note: NoteId; into: NoteId }>; lifted: NoteId[]; dropped: NoteId[]; retired: NoteId[] },
+  atSeq: number,
+  whenMs: number,
+): void {
+  const affectedNotes = new Set<NoteId>();
+  const updateNote = (noteId: NoteId, patch: Partial<typeof memoryNotesTable.$inferInsert>): void => {
+    const existing = client
+      .select()
+      .from(memoryNotesTable)
+      .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, noteId)))
+      .get();
+    if (existing === undefined || existing.status === "erased") return;
+    const updated = { ...existing, ...patch, seq: atSeq, changed: whenMs };
+    client
+      .update(memoryNotesTable)
+      .set({ ...patch, seq: atSeq, changed: whenMs })
+      .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, noteId)))
+      .run();
+    snapshotNoteRevision(client, updated);
+    if (updated.status === "live") {
+      upsertFts(sqlite, memory, "note", noteId, updated.project, `${updated.text}\n${updated.detail ?? ""}`);
+    } else {
+      deleteFts(sqlite, memory, "note", noteId);
+    }
+    affectedNotes.add(noteId);
+  };
+
+  for (const { note, into } of done.merged) {
+    const away = client
+      .select()
+      .from(memoryNotesTable)
+      .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, note)))
+      .get();
+    const awaySources = client
+      .select({ sourceKey: memoryNoteSourcesTable.sourceKey })
+      .from(memoryNoteSourcesTable)
+      .where(and(eq(memoryNoteSourcesTable.memory, memory), eq(memoryNoteSourcesTable.note, note)))
+      .all();
+    for (const s of awaySources) {
+      client
+        .insert(memoryNoteSourcesTable)
+        .values({ memory, note: into, sourceKey: s.sourceKey })
+        .onConflictDoNothing()
+        .run();
+    }
+    const keptCount = client
+      .select({ sourceKey: memoryNoteSourcesTable.sourceKey })
+      .from(memoryNoteSourcesTable)
+      .where(and(eq(memoryNoteSourcesTable.memory, memory), eq(memoryNoteSourcesTable.note, into)))
+      .all().length;
+    updateNote(note, { status: "merged", top: 0, mergedInto: into });
+    const survivor = client
+      .select({ confirmed: memoryNotesTable.confirmed })
+      .from(memoryNotesTable)
+      .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, into)))
+      .get();
+    if (survivor !== undefined) {
+      updateNote(into, {
+        sources: Math.max(keptCount, 1),
+        confirmed: survivor.confirmed !== 0 || away?.confirmed !== 0 ? 1 : 0,
+      });
+    }
+  }
+  for (const note of done.lifted) updateNote(note, { top: 1 });
+  for (const note of done.dropped) updateNote(note, { top: 0 });
+  for (const note of done.retired) updateNote(note, { status: "retired", top: 0 });
+  for (const noteId of affectedNotes) reindexPagesReferencingNote(client, sqlite, memory, noteId);
+}
+
 /** The memory module. */
 export function memory(options: MemoryOptions = {}): Plugin {
   const bind = options.bind ?? ownerOnly;
   const limits: MemoryLimits = { ...DEFAULT_LIMITS, ...options.limits };
 
   return plugin("memory", (api) => {
+    api.db.migrate(MEMORY_MIGRATIONS);
     api.declare(...MEMORY_TYPES);
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "memory", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
@@ -229,7 +342,6 @@ export function memory(options: MemoryOptions = {}): Plugin {
       if (reader === undefined) throw new Error("the memory is read from the journal, and the host is not serving it");
       return reader;
     };
-    const types = Memories.TYPES.map((name) => recordTypeName(name));
 
     // The clock of the host: what a consolidation measures staleness by.
     let clock: () => number = Date.now;
@@ -238,23 +350,71 @@ export function memory(options: MemoryOptions = {}): Plugin {
       return () => {};
     });
 
-    // The memories as they stand now, folded on from where the last read stopped.
-    const live = new Memories();
-    const now = (): Memories => {
-      for (const stored of journal().since(seq(live.seq), types)) live.apply(stored);
-      return live;
-    };
-    /** The memories as they stood right after the record at `at`. */
-    const asOf = (at: number | undefined): Memories => {
-      if (at === undefined) return now();
-      const then = new Memories();
-      for (const stored of journal().since(seq(0), types)) {
-        if (Number(stored.seq) > at) break;
-        then.apply(stored);
-      }
-      then.eraseAsIn(now());
-      return then;
-    };
+    // Internal handler-only action committing digest intake and share answers atomically with their records.
+    const memoryRecordRef = actionRef("memory._record", {
+      description: "Internal atomic recorder for memory handlers.",
+      input: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("digest"), data: DigestTaken.schema }),
+        z.object({ kind: z.literal("share-answered"), data: ShareAnswered.schema }),
+      ]),
+      output: z.object({ ok: z.literal(true) }),
+    });
+    api.action(
+      action(memoryRecordRef, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          if (ctx.caller.kind !== "handler" || !String(ctx.caller.handler).startsWith("memory/")) {
+            throw new MemoryRefusal("not-yours", "memory._record is reserved for memory handlers");
+          }
+          if (input.kind === "digest") {
+            const taken = input.data;
+            const told = api.journal?.()?.get(recordId(taken.record));
+            const parsed = told === undefined ? undefined : AgentTurnQueued.schema.safeParse(told.data);
+            const digestText = parsed?.success === true ? parsed.data.text : "";
+            ctx.db.transaction((tx) => {
+              const stored = tx.emit(DigestTaken, taken);
+              tx.insert(memoryDigestsTable)
+                .values({
+                  memory: taken.memory,
+                  seq: Number(stored.seq),
+                  turn: taken.turn,
+                  recordId: taken.record,
+                  session: taken.session,
+                  project: taken.project ?? null,
+                  text: digestText,
+                })
+                .onConflictDoNothing()
+                .run();
+              if (digestText.length > 0) {
+                upsertFts(tx.sqlite, taken.memory, "session", taken.turn, taken.project, digestText);
+              }
+              bumpChanges(tx.client, taken.memory);
+            });
+            return { ok: true as const };
+          }
+          const answered = input.data;
+          ctx.db.transaction((tx) => {
+            const stored = tx.emit(ShareAnswered, answered);
+            tx.insert(memorySharesTable)
+              .values({
+                memory: answered.memory,
+                note: answered.note,
+                revision: answered.revision,
+                forJson: stableJson(answered.for),
+                purposeKey: purposeKeyOf(answered.purpose),
+                state: answered.allowed ? "allowed" : "refused",
+                seq: Number(stored.seq),
+                wantedRecordId: null,
+              })
+              .onConflictDoNothing()
+              .run();
+          });
+          return { ok: true as const };
+        },
+      }),
+    );
 
     /** Who writes, as a note says it: the address the caller speaks as, or niwa itself. */
     const authorOf = (caller: Caller): TurnAuthor => {
@@ -284,26 +444,37 @@ export function memory(options: MemoryOptions = {}): Plugin {
       return { memory: named, by };
     };
 
-    const noteOf = (memories: Memories, memory: MemoryName, note: NoteId): NoteView => {
-      const found = memories.note(memory, note);
+    const noteOf = (memory: MemoryName, note: NoteId, at?: number): NoteView => {
+      const found = readNote(api.db, memory, note, at);
       if (found === undefined) throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${note}`);
       return found;
     };
-    const changeable = (memory: MemoryName, note: NoteId): NoteView => {
-      const found = noteOf(now(), memory, note);
-      if (found.status === "erased") throw new MemoryRefusal("erased", `the note ${note} was erased`);
-      return found;
-    };
 
-    /**
-     * What this operation wrote as its `n`-th record, when it is being made again after the record was written and
-     * before its result was saved. The id of a record follows the operation, so the record is found by it: the repeat
-     * answers from what was written, and does not plan again against a memory its own first run has changed.
-     */
-    const wrote = <T>(ctx: ActionContext, type: { readonly name: string; readonly schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } } }, n = 1): { data: T; seq: number } | undefined => {
+    const wrote = <T>(
+      ctx: ActionContext,
+      type: { readonly name: string; readonly schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } } },
+      n = 1,
+    ): { data: T; seq: number } | undefined => {
       const stored = journal().get(recordId(`${ctx.operationId}/emit/${String(n)}`));
       const data = stored === undefined ? undefined : dataAs(stored, type);
       return stored === undefined || data === undefined ? undefined : { data, seq: Number(stored.seq) };
+    };
+
+    const readOp = <T>(client: DrizzleDb, operationId: string, kind: string): T | undefined => {
+      const row = client
+        .select()
+        .from(memoryOperationsTable)
+        .where(and(eq(memoryOperationsTable.operationId, operationId), eq(memoryOperationsTable.kind, kind)))
+        .get();
+      return row === undefined ? undefined : (JSON.parse(row.resultJson) as T);
+    };
+
+    const saveOp = (client: DrizzleDb, operationId: string, kind: string, result: unknown): void => {
+      client
+        .insert(memoryOperationsTable)
+        .values({ operationId, kind, resultJson: JSON.stringify(result) })
+        .onConflictDoNothing()
+        .run();
     };
 
     api.action(
@@ -312,38 +483,117 @@ export function memory(options: MemoryOptions = {}): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const { memory, by } = reach(ctx, input.memory);
           if (input.source.kind === "owner" && by.kind !== "owner") {
             throw new MemoryRefusal("not-owner", "only the owner gives a note the owner as its source: what someone else says of him is their word");
           }
-          const written = wrote(ctx, NoteWritten);
-          if (written !== undefined) return { memory: written.data.memory, note: written.data.note, corroborated: false };
-          const joined = wrote(ctx, NoteCorroborated);
-          if (joined !== undefined) return { memory: joined.data.memory, note: joined.data.note, corroborated: true };
-          // The memory holds it already, in the same words: it gains a source, not a copy.
-          const memories = now();
-          const held = memories
-            .notesOf(memory)
-            .find((one) => holds(one) && one.about === input.about && one.project === input.project && same(one.text, input.text));
-          if (held !== undefined) {
-            if (!memories.counts(memory, held.note, sourceKey(input.source, by))) {
-              await ctx.emit(NoteCorroborated, { memory, note: held.note, source: input.source, by });
+          return ctx.db.transaction((tx) => {
+            const prior = readOp<{ memory: MemoryName; note: NoteId; corroborated: boolean }>(tx.client, String(ctx.operationId), "note");
+            if (prior !== undefined) return prior;
+
+            const liveNotes = tx
+              .select()
+              .from(memoryNotesTable)
+              .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.status, "live"), eq(memoryNotesTable.about, input.about)))
+              .orderBy(asc(memoryNotesTable.written))
+              .all();
+            const held = liveNotes.find((one) => (one.project ?? undefined) === input.project && same(one.text, input.text));
+            if (held !== undefined) {
+              const sKey = sourceKey(input.source, by);
+              const counted = tx
+                .select()
+                .from(memoryNoteSourcesTable)
+                .where(
+                  and(
+                    eq(memoryNoteSourcesTable.memory, memory),
+                    eq(memoryNoteSourcesTable.note, held.note),
+                    eq(memoryNoteSourcesTable.sourceKey, sKey),
+                  ),
+                )
+                .get();
+              if (counted === undefined) {
+                const stored = tx.emit(NoteCorroborated, { memory, note: held.note as NoteId, source: input.source, by });
+                tx.insert(memoryNoteSourcesTable)
+                  .values({ memory, note: held.note, sourceKey: sKey })
+                  .onConflictDoNothing()
+                  .run();
+                const sourcesCount = tx
+                  .select({ sourceKey: memoryNoteSourcesTable.sourceKey })
+                  .from(memoryNoteSourcesTable)
+                  .where(and(eq(memoryNoteSourcesTable.memory, memory), eq(memoryNoteSourcesTable.note, held.note)))
+                  .all().length;
+                const ownersWord = input.source.kind === "owner" && by.kind === "owner";
+                const updated = {
+                  ...held,
+                  sources: sourcesCount,
+                  confirmed: held.confirmed !== 0 || ownersWord ? 1 : 0,
+                  seq: Number(stored.seq),
+                  changed: Number(stored.at),
+                };
+                tx.update(memoryNotesTable)
+                  .set({
+                    sources: updated.sources,
+                    confirmed: updated.confirmed,
+                    seq: updated.seq,
+                    changed: updated.changed,
+                  })
+                  .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, held.note)))
+                  .run();
+                snapshotNoteRevision(tx.client, updated);
+                bumpChanges(tx.client, memory);
+              }
+              const result = { memory, note: held.note as NoteId, corroborated: true };
+              saveOp(tx.client, String(ctx.operationId), "note", result);
+              return result;
             }
-            return { memory, note: held.note, corroborated: true };
-          }
-          const note = noteIdOf(String(ctx.operationId));
-          await ctx.emit(NoteWritten, {
-            memory,
-            note,
-            text: input.text,
-            ...(input.detail === undefined ? {} : { detail: input.detail }),
-            about: input.about,
-            ...(input.project === undefined ? {} : { project: input.project }),
-            source: input.source,
-            by,
+
+            const note = noteIdOf(String(ctx.operationId));
+            const stored = tx.emit(NoteWritten, {
+              memory,
+              note,
+              text: input.text,
+              ...(input.detail === undefined ? {} : { detail: input.detail }),
+              about: input.about,
+              ...(input.project === undefined ? {} : { project: input.project }),
+              source: input.source,
+              by,
+            });
+            const atSeq = Number(stored.seq);
+            const atMs = Number(stored.at);
+            const ownersWord = input.source.kind === "owner" && by.kind === "owner";
+            const row = {
+              memory,
+              note,
+              text: input.text,
+              detail: input.detail ?? null,
+              about: input.about,
+              project: input.project ?? null,
+              sourceJson: JSON.stringify(input.source),
+              byJson: JSON.stringify(by),
+              status: "live",
+              confirmed: ownersWord ? 1 : 0,
+              sources: 1,
+              top: 0,
+              pinned: 0,
+              revision: 1,
+              changed: atMs,
+              written: atSeq,
+              seq: atSeq,
+              mergedInto: null,
+            };
+            tx.insert(memoryNotesTable).values(row).onConflictDoNothing().run();
+            tx.insert(memoryNoteSourcesTable)
+              .values({ memory, note, sourceKey: sourceKey(input.source, by) })
+              .onConflictDoNothing()
+              .run();
+            snapshotNoteRevision(tx.client, row);
+            upsertFts(tx.sqlite, memory, "note", note, input.project, `${input.text}\n${input.detail ?? ""}`);
+            bumpChanges(tx.client, memory);
+            const result = { memory, note, corroborated: false };
+            saveOp(tx.client, String(ctx.operationId), "note", result);
+            return result;
           });
-          return { memory, note, corroborated: false };
         },
       }),
     );
@@ -355,7 +605,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          return noteOf(asOf(input.at), memory, input.note);
+          return noteOf(memory, input.note, input.at);
         },
       }),
     );
@@ -367,8 +617,22 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          const notes = asOf(input.at)
-            .notesOf(memory)
+          if (input.at === undefined) {
+            const conds = [eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.status, "live")];
+            if (input.about !== undefined) conds.push(eq(memoryNotesTable.about, input.about));
+            const rows = api.db.client
+              .select()
+              .from(memoryNotesTable)
+              .where(and(...conds))
+              .orderBy(desc(memoryNotesTable.written))
+              .all();
+            const notes = rows
+              .map(decodeNoteRow)
+              .filter((note) => holdsFor(note.project, input.project))
+              .slice(0, input.limit);
+            return { memory, notes };
+          }
+          const notes = readNotes(api.db, memory, input.at)
             .filter(holds)
             .filter((note) => input.about === undefined || note.about === input.about)
             .filter((note) => holdsFor(note.project, input.project))
@@ -385,11 +649,28 @@ export function memory(options: MemoryOptions = {}): Plugin {
         effect: "record",
         world: "niwa",
         idempotent: true,
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           if (bind(ctx.caller)?.kind !== "owner") throw new MemoryRefusal("not-owner", "only the owner confirms a note: a confirmation is his word");
-          const found = changeable(input.memory, input.note);
-          if (!found.confirmed) await ctx.emit(NoteConfirmed, { memory: input.memory, note: input.note, by: owner });
-          return { note: input.note, confirmed: true };
+          return ctx.db.transaction((tx) => {
+            const existing = tx
+              .select()
+              .from(memoryNotesTable)
+              .where(and(eq(memoryNotesTable.memory, input.memory), eq(memoryNotesTable.note, input.note)))
+              .get();
+            if (existing === undefined) throw new MemoryRefusal("no-note", `the memory of ${input.memory} has no note ${input.note}`);
+            if (existing.status === "erased") throw new MemoryRefusal("erased", `the note ${input.note} was erased`);
+            if (existing.confirmed === 0) {
+              const stored = tx.emit(NoteConfirmed, { memory: input.memory, note: input.note, by: owner });
+              const updated = { ...existing, confirmed: 1, seq: Number(stored.seq), changed: Number(stored.at) };
+              tx.update(memoryNotesTable)
+                .set({ confirmed: 1, seq: updated.seq, changed: updated.changed })
+                .where(and(eq(memoryNotesTable.memory, input.memory), eq(memoryNotesTable.note, input.note)))
+                .run();
+              snapshotNoteRevision(tx.client, updated);
+              bumpChanges(tx.client, input.memory);
+            }
+            return { note: input.note, confirmed: true };
+          });
         },
       }),
     );
@@ -399,13 +680,71 @@ export function memory(options: MemoryOptions = {}): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const { memory, by } = reach(ctx, input.memory);
-          const corrected = wrote(ctx, NoteCorrected);
-          if (corrected !== undefined) return { note: input.note, revision: asOf(corrected.seq).note(memory, input.note)?.revision ?? 0 };
-          const found = changeable(memory, input.note);
-          await ctx.emit(NoteCorrected, { memory, note: input.note, text: input.text, ...(input.detail === undefined ? {} : { detail: input.detail }), by });
-          return { note: input.note, revision: found.revision + 1 };
+          return ctx.db.transaction((tx) => {
+            const prior = readOp<{ note: NoteId; revision: number }>(tx.client, String(ctx.operationId), "correct");
+            if (prior !== undefined) return prior;
+            const existing = tx
+              .select()
+              .from(memoryNotesTable)
+              .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, input.note)))
+              .get();
+            if (existing === undefined) throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${input.note}`);
+            if (existing.status === "erased") throw new MemoryRefusal("erased", `the note ${input.note} was erased`);
+            const stored = tx.emit(NoteCorrected, {
+              memory,
+              note: input.note,
+              text: input.text,
+              ...(input.detail === undefined ? {} : { detail: input.detail }),
+              by,
+            });
+            const source: NoteSource = by.kind === "owner" ? { kind: "owner" } : { kind: "inferred" };
+            const revision = existing.revision + 1;
+            const updated = {
+              ...existing,
+              text: input.text,
+              detail: input.detail ?? null,
+              sourceJson: JSON.stringify(source),
+              byJson: JSON.stringify(by),
+              sources: 1,
+              top: existing.pinned !== 0 && existing.top !== 0 ? 1 : 0,
+              revision,
+              confirmed: by.kind === "owner" ? 1 : 0,
+              seq: Number(stored.seq),
+              changed: Number(stored.at),
+            };
+            tx.update(memoryNotesTable)
+              .set({
+                text: updated.text,
+                detail: updated.detail,
+                sourceJson: updated.sourceJson,
+                byJson: updated.byJson,
+                sources: updated.sources,
+                top: updated.top,
+                revision: updated.revision,
+                confirmed: updated.confirmed,
+                seq: updated.seq,
+                changed: updated.changed,
+              })
+              .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, input.note)))
+              .run();
+            tx.delete(memoryNoteSourcesTable)
+              .where(and(eq(memoryNoteSourcesTable.memory, memory), eq(memoryNoteSourcesTable.note, input.note)))
+              .run();
+            tx.insert(memoryNoteSourcesTable)
+              .values({ memory, note: input.note, sourceKey: sourceKey(source, by) })
+              .run();
+            snapshotNoteRevision(tx.client, updated);
+            if (updated.status === "live") {
+              upsertFts(tx.sqlite, memory, "note", input.note, updated.project, `${updated.text}\n${updated.detail ?? ""}`);
+            }
+            reindexPagesReferencingNote(tx.client, tx.sqlite, memory, input.note);
+            bumpChanges(tx.client, memory);
+            const result = { note: input.note, revision };
+            saveOp(tx.client, String(ctx.operationId), "correct", result);
+            return result;
+          });
         },
       }),
     );
@@ -416,11 +755,35 @@ export function memory(options: MemoryOptions = {}): Plugin {
         effect: "record",
         world: "niwa",
         idempotent: true,
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const { memory, by } = reach(ctx, input.memory);
-          const found = changeable(memory, input.note);
-          if (found.status === "live") await ctx.emit(NoteRetracted, { memory, note: input.note, ...(input.reason === undefined ? {} : { reason: input.reason }), by });
-          return { note: input.note };
+          return ctx.db.transaction((tx) => {
+            const existing = tx
+              .select()
+              .from(memoryNotesTable)
+              .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, input.note)))
+              .get();
+            if (existing === undefined) throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${input.note}`);
+            if (existing.status === "erased") throw new MemoryRefusal("erased", `the note ${input.note} was erased`);
+            if (existing.status === "live") {
+              const stored = tx.emit(NoteRetracted, {
+                memory,
+                note: input.note,
+                ...(input.reason === undefined ? {} : { reason: input.reason }),
+                by,
+              });
+              const updated = { ...existing, status: "retracted", seq: Number(stored.seq), changed: Number(stored.at) };
+              tx.update(memoryNotesTable)
+                .set({ status: "retracted", seq: updated.seq, changed: updated.changed })
+                .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, input.note)))
+                .run();
+              snapshotNoteRevision(tx.client, updated);
+              deleteFts(tx.sqlite, memory, "note", input.note);
+              reindexPagesReferencingNote(tx.client, tx.sqlite, memory, input.note);
+              bumpChanges(tx.client, memory);
+            }
+            return { note: input.note };
+          });
         },
       }),
     );
@@ -432,11 +795,22 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         idempotent: true,
         destructive: true,
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const { memory, by } = reach(ctx, input.memory);
-          const found = noteOf(now(), memory, input.note);
-          if (found.status !== "erased") await ctx.emit(NoteErased, { memory, note: input.note, by });
-          return { note: input.note };
+          return ctx.db.transaction((tx) => {
+            const existing = tx
+              .select()
+              .from(memoryNotesTable)
+              .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, input.note)))
+              .get();
+            if (existing === undefined) throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${input.note}`);
+            if (existing.status !== "erased") {
+              const stored = tx.emit(NoteErased, { memory, note: input.note, by });
+              physicallyEraseNote(tx.client, tx.sqlite, memory, input.note, Number(stored.seq), Number(stored.at));
+              bumpChanges(tx.client, memory);
+            }
+            return { note: input.note };
+          });
         },
       }),
     );
@@ -446,60 +820,158 @@ export function memory(options: MemoryOptions = {}): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const { memory, by } = reach(ctx, input.memory);
-          const done = wrote(ctx, PageWritten);
-          if (done !== undefined) return { page: done.data.page, revision: done.data.revision };
-          const basedOn = input.revision ?? now().pageSummary(memory, input.page)?.revision ?? 0;
-          const revision = basedOn + 1;
-          await ctx.emit(PageWritten, {
-            basedOn,
-            memory,
-            page: input.page,
-            title: input.title,
-            ...(input.project === undefined ? {} : { project: input.project }),
-            revision,
-            by,
+          return ctx.db.transaction((tx) => {
+            const prior = readOp<{ page: PageName; revision: number }>(tx.client, String(ctx.operationId), "page.write");
+            if (prior !== undefined) return prior;
+            const current = tx
+              .select()
+              .from(memoryPagesTable)
+              .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, input.page)))
+              .get();
+            const currentRev = current?.revision ?? 0;
+            const basedOn = input.revision ?? currentRev;
+            if (basedOn !== currentRev) {
+              throw new MemoryRefusal("stale-page", `the page ${input.page} is at revision ${currentRev}, not ${basedOn}: read it again`);
+            }
+            const revision = basedOn + 1;
+            const stored = tx.emit(PageWritten, {
+              basedOn,
+              memory,
+              page: input.page,
+              title: input.title,
+              ...(input.project === undefined ? {} : { project: input.project }),
+              revision,
+              by,
+            });
+            const atSeq = Number(stored.seq);
+            tx.insert(memoryPagesTable)
+              .values({
+                memory,
+                page: input.page,
+                title: input.title,
+                project: input.project ?? null,
+                revision,
+                byJson: JSON.stringify(by),
+                seq: atSeq,
+              })
+              .onConflictDoUpdate({
+                target: [memoryPagesTable.memory, memoryPagesTable.page],
+                set: {
+                  title: input.title,
+                  project: input.project ?? null,
+                  revision,
+                  byJson: JSON.stringify(by),
+                  seq: atSeq,
+                },
+              })
+              .run();
+            snapshotPageRevision(tx.client, memory, input.page, atSeq);
+            reindexPageFts(tx.client, tx.sqlite, memory, input.page);
+            bumpChanges(tx.client, memory);
+            const result = { page: input.page, revision };
+            saveOp(tx.client, String(ctx.operationId), "page.write", result);
+            return result;
           });
-          return { page: input.page, revision };
         },
       }),
     );
 
-    const changePageItem = async (
+    const changePageItem = (
       ctx: ActionContext,
       input:
         | ({ kind: "put" } & z.output<typeof memoryPageItemPut.input>)
         | ({ kind: "remove" } & z.output<typeof memoryPageItemRemove.input>),
     ) => {
       const { memory, by } = reach(ctx, input.memory);
-      const done = wrote(ctx, PageItemChanged);
-      if (done?.data.kind === input.kind) return { page: done.data.page, revision: done.data.revision };
+      const opKind = `page.item.${input.kind}`;
+      return ctx.db.transaction((tx) => {
+        const prior = readOp<{ page: PageName; revision: number }>(tx.client, String(ctx.operationId), opKind);
+        if (prior !== undefined) return prior;
 
-      const { page, item } = input;
-      const memories = now();
-      const current = memories.pageSummary(memory, page);
-      if (current === undefined) throw new MemoryRefusal("no-page", `the memory of ${memory} has no page ${page}`);
-      const basedOn = input.revision ?? current.revision;
-      // A mismatched revision is refused by the journal before validating the placement against current contents.
-      if (basedOn === current.revision) {
-        if (input.kind === "put") {
-          const found = changeable(memory, input.note);
-          if (!holds(found)) throw new MemoryRefusal("no-note", `the note ${input.note} no longer holds`);
-        } else if (!memories.hasPageItem(memory, page, item)) {
-          throw new MemoryRefusal("no-page-item", `the page ${page} has no item ${item}`);
+        const { page, item } = input;
+        const current = tx
+          .select()
+          .from(memoryPagesTable)
+          .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, page)))
+          .get();
+        if (current === undefined) throw new MemoryRefusal("no-page", `the memory of ${memory} has no page ${page}`);
+        const basedOn = input.revision ?? current.revision;
+        if (basedOn !== current.revision) {
+          throw new MemoryRefusal("stale-page", `the page ${page} is at revision ${current.revision}, not ${basedOn}: read it again`);
         }
-      }
-      const revision = basedOn + 1;
-      const change = { memory, page, item, basedOn, revision, by };
-      await ctx.emit(PageItemChanged, input.kind === "put" ? {
-        ...change,
-        kind: "put",
-        note: input.note,
-        position: input.position,
-        ...(input.context === undefined ? {} : { context: input.context }),
-      } : { ...change, kind: "remove" });
-      return { page, revision };
+
+        if (input.kind === "put") {
+          const noteRow = tx
+            .select()
+            .from(memoryNotesTable)
+            .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, input.note)))
+            .get();
+          if (noteRow === undefined) throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${input.note}`);
+          if (noteRow.status === "erased") throw new MemoryRefusal("erased", `the note ${input.note} was erased`);
+          if (noteRow.status !== "live") throw new MemoryRefusal("no-note", `the note ${input.note} no longer holds`);
+        } else {
+          const itemRow = tx
+            .select({ item: memoryPageItemsTable.item })
+            .from(memoryPageItemsTable)
+            .where(and(eq(memoryPageItemsTable.memory, memory), eq(memoryPageItemsTable.page, page), eq(memoryPageItemsTable.item, item)))
+            .get();
+          if (itemRow === undefined) throw new MemoryRefusal("no-page-item", `the page ${page} has no item ${item}`);
+        }
+
+        const revision = basedOn + 1;
+        const change = { memory, page, item, basedOn, revision, by };
+        const stored = tx.emit(
+          PageItemChanged,
+          input.kind === "put"
+            ? {
+                ...change,
+                kind: "put",
+                note: input.note,
+                position: input.position,
+                ...(input.context === undefined ? {} : { context: input.context }),
+              }
+            : { ...change, kind: "remove" },
+        );
+        const atSeq = Number(stored.seq);
+
+        if (input.kind === "put") {
+          tx.insert(memoryPageItemsTable)
+            .values({
+              memory,
+              page,
+              item,
+              note: input.note,
+              position: input.position,
+              context: input.context ?? null,
+            })
+            .onConflictDoUpdate({
+              target: [memoryPageItemsTable.memory, memoryPageItemsTable.page, memoryPageItemsTable.item],
+              set: {
+                note: input.note,
+                position: input.position,
+                context: input.context ?? null,
+              },
+            })
+            .run();
+        } else {
+          tx.delete(memoryPageItemsTable)
+            .where(and(eq(memoryPageItemsTable.memory, memory), eq(memoryPageItemsTable.page, page), eq(memoryPageItemsTable.item, item)))
+            .run();
+        }
+
+        tx.update(memoryPagesTable)
+          .set({ revision, byJson: JSON.stringify(by), seq: atSeq })
+          .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, page)))
+          .run();
+        snapshotPageRevision(tx.client, memory, page, atSeq);
+        reindexPageFts(tx.client, tx.sqlite, memory, page);
+        bumpChanges(tx.client, memory);
+        const result = { page, revision };
+        saveOp(tx.client, String(ctx.operationId), opKind, result);
+        return result;
+      });
     };
 
     api.action(
@@ -527,7 +999,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          const found = asOf(input.at).page(memory, input.page);
+          const found = readPage(api.db, memory, input.page, input.at);
           if (found === undefined) throw new MemoryRefusal("no-page", `the memory of ${memory} has no page ${input.page}`);
           return found;
         },
@@ -541,22 +1013,27 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          const pages = now()
-            .pageSummariesOf(memory)
-            .filter((page) => holdsFor(page.project, input.project))
-            .sort((a, b) => a.page.localeCompare(b.page));
+          const rows = api.db.client
+            .select()
+            .from(memoryPagesTable)
+            .where(eq(memoryPagesTable.memory, memory))
+            .orderBy(asc(memoryPagesTable.page))
+            .all();
+          const pages: PageSummary[] = rows
+            .map((row) => ({
+              memory: row.memory as MemoryName,
+              page: row.page as PageName,
+              title: row.title,
+              ...(row.project === null ? {} : { project: row.project }),
+              revision: row.revision,
+              by: JSON.parse(row.byJson) as TurnAuthor,
+              seq: row.seq,
+            }))
+            .filter((page) => holdsFor(page.project, input.project));
           return { memory, pages };
         },
       }),
     );
-
-    /** The latest digests, within the limit, with their texts read from the turns that told them. */
-    const readDigests = (digests: readonly TakenDigest[]): ReadDigest[] =>
-      digests.slice(-limits.sessions).flatMap((digest) => {
-        const told = journal().get(recordId(digest.record));
-        const parsed = told === undefined ? undefined : AgentTurnQueued.schema.safeParse(told.data);
-        return parsed?.success === true ? [{ ...digest, text: parsed.data.text }] : [];
-      });
 
     api.action(
       action(memorySearch, {
@@ -565,20 +1042,91 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          const memories = asOf(input.at);
-          const found = rank(input.query, searchable(memories.notesOf(memory), memories.pagesOf(memory), readDigests(memories.digestsOf(memory)), input.project), input.limit);
+          if (input.at === undefined) {
+            // Fast indexed candidate retrieval via SQLite FTS5 (`memory_search_fts`).
+            const candidates = queryFtsCandidates(api.db.sqlite, memory, input.query);
+            if (candidates.length === 0) return { memory, hits: [] };
+
+            const noteIds = new Set<string>();
+            const pageNames = new Set<string>();
+            const digestTurns = new Set<string>();
+            for (const c of candidates) {
+              if (c.kind === "note") noteIds.add(c.entityId);
+              else if (c.kind === "page") pageNames.add(c.entityId);
+              else digestTurns.add(c.entityId);
+            }
+
+            const matchedPages: PageView[] = [];
+            for (const pageName of pageNames) {
+              const view = readPage(api.db, memory, pageName as PageName);
+              if (view !== undefined) {
+                matchedPages.push(view);
+                // Ensure notes referenced by matched pages are hydrated for exact project filtering.
+                for (const item of view.items) noteIds.add(item.note);
+              }
+            }
+
+            const matchedNotes: NoteView[] =
+              noteIds.size === 0
+                ? []
+                : api.db.client
+                    .select()
+                    .from(memoryNotesTable)
+                    .where(
+                      and(
+                        eq(memoryNotesTable.memory, memory),
+                        eq(memoryNotesTable.status, "live"),
+                        inArray(memoryNotesTable.note, [...noteIds]),
+                      ),
+                    )
+                    .orderBy(asc(memoryNotesTable.written))
+                    .all()
+                    .map(decodeNoteRow);
+
+            const matchedDigests: ReadDigest[] =
+              digestTurns.size === 0
+                ? []
+                : readDigestsFromDb(api.db, memory, limits.sessions).filter((digest) => digestTurns.has(digest.turn));
+
+            const found = rank(input.query, searchable(matchedNotes, matchedPages, matchedDigests, input.project), input.limit);
+            return { memory, hits: found.map(({ value, score }) => ({ ...value, score })) };
+          }
+
+          const notes = readNotes(api.db, memory, input.at);
+          const pages = readPages(api.db, memory, input.at);
+          const digests = readDigestsFromDb(api.db, memory, limits.sessions, input.at);
+          const found = rank(input.query, searchable(notes, pages, digests, input.project), input.limit);
           return { memory, hits: found.map(({ value, score }) => ({ ...value, score })) };
         },
       }),
     );
 
     /** Put a note in or out of the top layer by hand. */
-    const place = async (ctx: ActionContext, named: MemoryName | undefined, note: NoteId, top: boolean) => {
+    const place = (ctx: ActionContext, named: MemoryName | undefined, note: NoteId, top: boolean) => {
       const { memory, by } = reach(ctx, named);
-      const found = changeable(memory, note);
-      if (found.status !== "live") throw new MemoryRefusal("no-note", `the note ${note} no longer holds`);
-      if (found.top !== top || !found.pinned) await ctx.emit(top ? NoteLifted : NoteDropped, { memory, note, by });
-      return { note, top };
+      return ctx.db.transaction((tx) => {
+        const existing = tx
+          .select()
+          .from(memoryNotesTable)
+          .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, note)))
+          .get();
+        if (existing === undefined) throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${note}`);
+        if (existing.status === "erased") throw new MemoryRefusal("erased", `the note ${note} was erased`);
+        if (existing.status !== "live") throw new MemoryRefusal("no-note", `the note ${note} no longer holds`);
+        const isTop = existing.top !== 0;
+        const isPinned = existing.pinned !== 0;
+        if (isTop !== top || !isPinned) {
+          const stored = tx.emit(top ? NoteLifted : NoteDropped, { memory, note, by });
+          const updated = { ...existing, top: top ? 1 : 0, pinned: 1, seq: Number(stored.seq), changed: Number(stored.at) };
+          tx.update(memoryNotesTable)
+            .set({ top: updated.top, pinned: 1, seq: updated.seq, changed: updated.changed })
+            .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, note)))
+            .run();
+          snapshotNoteRevision(tx.client, updated);
+          bumpChanges(tx.client, memory);
+        }
+        return { note, top };
+      });
     };
 
     api.action(
@@ -595,7 +1143,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          return { memory, ...topLayer(now().notesOf(memory), input.project, limits.top) };
+          return { memory, ...topLayer(readNotes(api.db, memory), input.project, limits.top) };
         },
       }),
     );
@@ -630,21 +1178,29 @@ export function memory(options: MemoryOptions = {}): Plugin {
     api.on(SessionDigestTaken, { id: "digest-intake", from: "start", concurrency: { by: turn => turn.agent } }, async (turn, step, told) => {
       if (turn.source?.kind !== "session-digest") return;
       const project = attachedAt(turn.agent, turn.source.session, Number(told.seq));
-      await step.emit(
-        DigestTaken,
+      await step(
+        memoryRecordRef,
         {
-          memory: turn.agent,
-          turn: turn.turn,
-          record: String(told.id),
-          session: turn.source.session,
-          ...(turn.source.from === undefined ? {} : { from: turn.source.from }),
-          upto: turn.source.upto,
-          ...(project === undefined ? {} : { project }),
+          kind: "digest",
+          data: {
+            memory: turn.agent,
+            turn: turn.turn,
+            record: String(told.id),
+            session: turn.source.session,
+            ...(turn.source.from === undefined ? {} : { from: turn.source.from }),
+            upto: turn.source.upto,
+            ...(project === undefined ? {} : { project }),
+          },
         },
         { key: "taken" },
       );
-      // Enough has changed in the memory since it was last consolidated: it consolidates now.
-      if (now().changesOf(turn.agent) >= limits.consolidateEvery) await step(memoryConsolidate, { memory: turn.agent }, { key: "consolidate" });
+      const changes =
+        api.db.client
+          .select({ changes: memoryMetaTable.changes })
+          .from(memoryMetaTable)
+          .where(eq(memoryMetaTable.memory, turn.agent))
+          .get()?.changes ?? 0;
+      if (changes >= limits.consolidateEvery) await step(memoryConsolidate, { memory: turn.agent }, { key: "consolidate" });
     });
 
     // The same top layer, in the briefing and in the prompt a new session of the agent starts with.
@@ -657,19 +1213,37 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: async (input, ctx) => {
           const { memory } = reach(ctx, input.agent);
-          // The project the agent is bound to; without one, where the session attached to it last works.
           const got = await ctx.step.outcome(agentGet, { agent: input.agent });
           const project = directoryOf(got.status === "completed" ? got.value.definition.project?.cwd : undefined) ?? attachedLast(input.agent);
-          return { text: topLayer(now().notesOf(memory), project, limits.top).text };
+          return { text: topLayer(readNotes(api.db, memory), project, limits.top).text };
         },
       }),
     );
 
-    const planConsolidation = (memory: MemoryName) => {
-      const memories = now();
-      return consolidate(memories.notesOf(memory), limits, clock(), (note, merged) =>
-        memories.sourcesWith(memory, note.note, merged.map((one) => one.note)),
-      );
+    const planConsolidation = (client: DrizzleDb, memory: MemoryName) => {
+      const notes = client
+        .select()
+        .from(memoryNotesTable)
+        .where(eq(memoryNotesTable.memory, memory))
+        .orderBy(asc(memoryNotesTable.written))
+        .all()
+        .map(decodeNoteRow);
+      const sourceRows = client
+        .select()
+        .from(memoryNoteSourcesTable)
+        .where(eq(memoryNoteSourcesTable.memory, memory))
+        .all();
+      const sourcesByNote = new Map<string, Set<string>>();
+      for (const row of sourceRows) {
+        const set = sourcesByNote.get(row.note) ?? new Set<string>();
+        set.add(row.sourceKey);
+        sourcesByNote.set(row.note, set);
+      }
+      return consolidate(notes, limits, clock(), (note, merged) => {
+        const all = new Set(sourcesByNote.get(note.note));
+        for (const one of merged) for (const key of sourcesByNote.get(one.note) ?? []) all.add(key);
+        return Math.max(all.size, 1);
+      });
     };
 
     api.action(
@@ -680,24 +1254,101 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: async (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
+          const prior = readOp<z.output<typeof memoryConsolidate.output>>(api.db.client, String(ctx.operationId), "consolidate");
+          if (prior !== undefined) return prior;
           const recorded = wrote(ctx, Consolidated, 2);
           if (recorded !== undefined) return memoryConsolidate.output.parse(recorded.data);
+
           const reader = journal();
-          const [latest] = reader.tail({ types: [ConsolidationStarted.name, Consolidated.name], filter: { memory } }, 1);
-          if (latest?.type === ConsolidationStarted.name && reader.openingSeq !== undefined && latest.seq <= reader.openingSeq) {
-            const { operation } = ConsolidationStarted.schema.parse(latest.data);
-            if (latest.id === recordId(`${operation}/emit/1`)) {
-              const result = await api.emit(Consolidated, { memory, operation, ...planConsolidation(memory) }, {
-                id: recordId(`${operation}/emit/2`),
-                links: [latest.id],
-              });
-              if (operation === ctx.operationId) return memoryConsolidate.output.parse(result.data);
+          const openingSeq = reader.openingSeq === undefined ? undefined : Number(reader.openingSeq);
+
+          // Finish any consolidation interrupted before this host opened, under its original operation id.
+          const recovered = api.db.transaction((tx) => {
+            const meta = tx.select().from(memoryMetaTable).where(eq(memoryMetaTable.memory, memory)).get();
+            if (
+              meta?.activeConsolidationOp !== null &&
+              meta?.activeConsolidationOp !== undefined &&
+              meta.activeConsolidationSeq !== null &&
+              meta.activeConsolidationRecordId !== null &&
+              openingSeq !== undefined &&
+              meta.activeConsolidationSeq <= openingSeq
+            ) {
+              const operation = meta.activeConsolidationOp;
+              if (meta.activeConsolidationRecordId === `${operation}/emit/1`) {
+                const done = planConsolidation(tx.client, memory);
+                const resultRecord = tx.emit(
+                  Consolidated,
+                  { memory, operation, ...done },
+                  { id: recordId(`${operation}/emit/2`), links: [recordId(meta.activeConsolidationRecordId)] },
+                );
+                applyConsolidationToDb(tx.client, tx.sqlite, memory, done, Number(resultRecord.seq), Number(resultRecord.at));
+                tx.update(memoryMetaTable)
+                  .set({
+                    changes: 0,
+                    activeConsolidationOp: null,
+                    activeConsolidationSeq: null,
+                    activeConsolidationRecordId: null,
+                  })
+                  .where(eq(memoryMetaTable.memory, memory))
+                  .run();
+                const parsed = memoryConsolidate.output.parse(resultRecord.data);
+                saveOp(tx.client, operation, "consolidate", parsed);
+                return { operation, result: parsed };
+              }
             }
+            return undefined;
+          });
+          if (recovered !== undefined && recovered.operation === ctx.operationId) {
+            return recovered.result;
           }
-          await ctx.emit(ConsolidationStarted, { memory, operation: ctx.operationId });
-          const done = planConsolidation(memory);
-          await ctx.emit(Consolidated, { memory, operation: ctx.operationId, ...done });
-          return { memory, ...done };
+
+          // Acquire exclusive consolidation lock and emit claim atomically in SQLite.
+          await ctx.db.transaction((tx) => {
+            const meta = tx.select().from(memoryMetaTable).where(eq(memoryMetaTable.memory, memory)).get();
+            if (meta?.activeConsolidationOp !== null && meta?.activeConsolidationOp !== undefined) {
+              throw new Error("a consolidation is already in progress");
+            }
+            const claimed = tx.emit(ConsolidationStarted, { memory, operation: ctx.operationId });
+            tx.insert(memoryMetaTable)
+              .values({
+                memory,
+                changes: 0,
+                activeConsolidationOp: String(ctx.operationId),
+                activeConsolidationSeq: Number(claimed.seq),
+                activeConsolidationRecordId: String(claimed.id),
+              })
+              .onConflictDoUpdate({
+                target: memoryMetaTable.memory,
+                set: {
+                  activeConsolidationOp: String(ctx.operationId),
+                  activeConsolidationSeq: Number(claimed.seq),
+                  activeConsolidationRecordId: String(claimed.id),
+                },
+              })
+              .run();
+          });
+
+          return ctx.db.transaction((tx) => {
+            const meta = tx.select().from(memoryMetaTable).where(eq(memoryMetaTable.memory, memory)).get();
+            if (meta?.activeConsolidationOp !== String(ctx.operationId)) {
+              throw new Error("the consolidation claim changed");
+            }
+            const done = planConsolidation(tx.client, memory);
+            const stored = tx.emit(Consolidated, { memory, operation: ctx.operationId, ...done });
+            applyConsolidationToDb(tx.client, tx.sqlite, memory, done, Number(stored.seq), Number(stored.at));
+            tx.update(memoryMetaTable)
+              .set({
+                changes: 0,
+                activeConsolidationOp: null,
+                activeConsolidationSeq: null,
+                activeConsolidationRecordId: null,
+              })
+              .where(eq(memoryMetaTable.memory, memory))
+              .run();
+            const result = { memory, ...done };
+            saveOp(tx.client, String(ctx.operationId), "consolidate", result);
+            return result;
+          });
         },
       }),
     );
@@ -725,18 +1376,19 @@ export function memory(options: MemoryOptions = {}): Plugin {
         run: async (input, ctx) => {
           const reader = addresseeOf(ctx, input.for);
           const home = reader.kind === "owner" || (reader.kind === "agent" && reader.id === input.memory);
-          // What the addressee works on is awaited first. From here to the answer nothing waits: the memory is
-          // read once, at one position, and every choice below is made of that one reading.
           let project: string | undefined;
           if (!home && reader.kind === "agent") {
             const got = await ctx.step.outcome(agentGet, { agent: reader.id });
             project = directoryOf(got.status === "completed" ? got.value.definition.project?.cwd : undefined);
           }
           const at = input.at ?? Number(journal().last());
-          const memories = asOf(at);
+          const allNotes = input.at === undefined ? readNotes(api.db, input.memory) : readNotes(api.db, input.memory, at);
           const who: Reader = home ? { kind: "home" } : { kind: "other", ...(project === undefined ? {} : { project }) };
-          const holding = memories.notesOf(input.memory).filter((note) => holds(note) && holdsFor(note.project, input.project));
-          const stands = holding.map((note) => ({ note, standing: standing(note, who, memories.share(input.memory, note.note, note.revision, reader, input.purpose)) }));
+          const holding = allNotes.filter((note) => holds(note) && holdsFor(note.project, input.project));
+          const stands = holding.map((note) => ({
+            note,
+            standing: standing(note, who, readShareState(api.db, input.memory, note.note, note.revision, reader, input.purpose, input.at)),
+          }));
           // What backs a note is searched only for its own readers: a match on it would tell of it.
           const readable = stands.filter((one) => one.standing === "told").map(({ note }) => ({ text: home ? `${note.text}\n${note.detail ?? ""}` : note.text, value: note }));
           const items = rank(input.query, readable, input.limit).map(({ value }) => conclusion(value, who));
@@ -748,22 +1400,45 @@ export function memory(options: MemoryOptions = {}): Plugin {
           // An answer read again at its position asks nobody: it says only whether the owner had been asked.
           const asking = input.at === undefined;
           for (const note of matched) {
-            const share = memories.share(input.memory, note.note, note.revision, reader, input.purpose);
+            const share = readShareState(api.db, input.memory, note.note, note.revision, reader, input.purpose, input.at);
             const status = share === "refused" ? "refused" : share === "asked" || (share === undefined && asking) ? "asked" : "not-asked";
             withheld.push({ note: note.note, reason: "about-the-owner", status });
             if (share === undefined && asking) asks.push(note);
           }
           // Made again after a cut, it writes what it wrote before, in the same order, and then what is still to ask.
+          const recordShareWanted = (wanted: z.output<typeof ShareWanted.schema>) => {
+            ctx.db.transaction((tx) => {
+              const stored = tx.emit(ShareWanted, wanted);
+              tx.insert(memorySharesTable)
+                .values({
+                  memory: wanted.memory,
+                  note: wanted.note,
+                  revision: wanted.revision,
+                  forJson: stableJson(wanted.for),
+                  purposeKey: purposeKeyOf(wanted.purpose),
+                  state: "asked",
+                  seq: Number(stored.seq),
+                  wantedRecordId: String(stored.id),
+                })
+                .onConflictDoNothing()
+                .run();
+            });
+          };
           const before: Array<z.output<typeof ShareWanted.schema>> = [];
           for (let n = 1, again = wrote(ctx, ShareWanted, n); again !== undefined; again = wrote(ctx, ShareWanted, ++n)) before.push(again.data);
-          for (const wanted of before) await ctx.emit(ShareWanted, wanted);
+          for (const wanted of before) recordShareWanted(wanted);
           for (const note of asks) {
             if (before.some((wanted) => wanted.note === note.note && wanted.revision === note.revision)) continue;
-            await ctx.emit(ShareWanted, { memory: input.memory, note: note.note, revision: note.revision, for: reader, purpose: input.purpose });
+            recordShareWanted({ memory: input.memory, note: note.note, revision: note.revision, for: reader, purpose: input.purpose });
           }
           // A note erased while the answer was being written is not told.
-          const erased = now();
-          return { memory: agentAddress(input.memory), for: reader, at, items: items.filter((item) => erased.note(input.memory, item.note)?.status !== "erased"), withheld };
+          return {
+            memory: agentAddress(input.memory),
+            for: reader,
+            at,
+            items: items.filter((item) => readNote(api.db, input.memory, item.note)?.status !== "erased"),
+            withheld,
+          };
         },
       }),
     );
@@ -774,11 +1449,39 @@ export function memory(options: MemoryOptions = {}): Plugin {
         effect: "record",
         world: "niwa",
         idempotent: true,
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           if (bind(ctx.caller)?.kind !== "owner") throw new MemoryRefusal("not-owner", "only the owner says whether a note about him may leave");
-          const found = changeable(input.memory, input.note);
-          await ctx.emit(ShareAnswered, { memory: input.memory, note: input.note, revision: found.revision, for: input.for, ...(input.purpose === undefined ? {} : { purpose: input.purpose }), allowed: input.allowed });
-          return { note: input.note, allowed: input.allowed };
+          return ctx.db.transaction((tx) => {
+            const existing = tx
+              .select()
+              .from(memoryNotesTable)
+              .where(and(eq(memoryNotesTable.memory, input.memory), eq(memoryNotesTable.note, input.note)))
+              .get();
+            if (existing === undefined) throw new MemoryRefusal("no-note", `the memory of ${input.memory} has no note ${input.note}`);
+            if (existing.status === "erased") throw new MemoryRefusal("erased", `the note ${input.note} was erased`);
+            const stored = tx.emit(ShareAnswered, {
+              memory: input.memory,
+              note: input.note,
+              revision: existing.revision,
+              for: input.for,
+              ...(input.purpose === undefined ? {} : { purpose: input.purpose }),
+              allowed: input.allowed,
+            });
+            tx.insert(memorySharesTable)
+              .values({
+                memory: input.memory,
+                note: input.note,
+                revision: existing.revision,
+                forJson: stableJson(input.for),
+                purposeKey: purposeKeyOf(input.purpose),
+                state: input.allowed ? "allowed" : "refused",
+                seq: Number(stored.seq),
+                wantedRecordId: null,
+              })
+              .onConflictDoNothing()
+              .run();
+            return { note: input.note, allowed: input.allowed };
+          });
         },
       }),
     );
@@ -786,7 +1489,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
     // A note about the owner that is wanted is asked of him, once for each revision and address; the
     // asks wait apart, so one he leaves open holds up no other.
     api.on(ShareWanted, { id: "share-ask", concurrency: Number.POSITIVE_INFINITY }, async (wanted, step) => {
-      const note = now().note(wanted.memory, wanted.note);
+      const note = readNote(api.db, wanted.memory, wanted.note);
       // Changed since it was wanted: the next request asks for it as it is then.
       if (note === undefined || note.status !== "live" || note.revision !== wanted.revision) return;
       const asked = await step.outcome(requestAsk, {
@@ -797,35 +1500,43 @@ export function memory(options: MemoryOptions = {}): Plugin {
         input: {
           kind: "confirm",
           title: `May ${addressText(wanted.for)} be told what ${addressText(agentAddress(wanted.memory))} remembers about you?`,
-          // The note itself is not in the question: whoever reads the open requests would read it. The owner's page
-          // reads the note by its reference, and shows it only while it holds as it was when he was asked.
           detail: shareDetail({ memory: wanted.memory, note: wanted.note, revision: wanted.revision }, wanted.purpose),
           options: confirmOptions(),
         },
       });
       const decided = { memory: wanted.memory, note: wanted.note, revision: wanted.revision, for: wanted.for, purpose: wanted.purpose };
       if (asked.status !== "completed" || !("answer" in asked.value)) {
-        await step.emit(ShareAnswered, { ...decided, allowed: false, reason: "unanswered" }, { key: "answered" });
+        await step(memoryRecordRef, { kind: "share-answered", data: { ...decided, allowed: false, reason: "unanswered" } }, { key: "answered" });
         return;
       }
       const { id, answer } = asked.value;
-      await step.emit(
-        ShareAnswered,
-        { ...decided, allowed: isYes(answer), request: id },
+      await step(
+        memoryRecordRef,
+        { kind: "share-answered", data: { ...decided, allowed: isYes(answer), request: id } },
         { key: "answered" },
       );
     });
 
-    // A question about a note that no longer holds as it was asked is closed: the owner is not left to answer for
-    // a text he can no longer be shown, nor for one that was erased.
+    // A question about a note that no longer holds as it was asked is closed.
     const closeStale = (id: string) => async (changed: { memory: MemoryName; note: NoteId }, step: Step) => {
-      const note = now().note(changed.memory, changed.note);
-      for (const stored of journal().since(seq(0), [recordTypeName(ShareWanted.name)])) {
-        const wanted = dataAs(stored, ShareWanted);
-        if (wanted === undefined || wanted.memory !== changed.memory || wanted.note !== changed.note) continue;
+      const note = readNote(api.db, changed.memory, changed.note);
+      const wantedRows = api.db.client
+        .select()
+        .from(memorySharesTable)
+        .where(
+          and(
+            eq(memorySharesTable.memory, changed.memory),
+            eq(memorySharesTable.note, changed.note),
+            eq(memorySharesTable.state, "asked"),
+          ),
+        )
+        .orderBy(asc(memorySharesTable.seq))
+        .all();
+      for (const wanted of wantedRows) {
+        if (wanted.wantedRecordId === null) continue;
         if (note !== undefined && note.status === "live" && note.revision === wanted.revision) continue;
-        const key = `${id}-${String(stored.seq)}`;
-        const found = await step.outcome(requestFind, { cause: String(stored.id), question: SHARE_QUESTION_NAME }, { key: `find:${key}` });
+        const key = `${id}-${String(wanted.seq)}`;
+        const found = await step.outcome(requestFind, { cause: wanted.wantedRecordId, question: SHARE_QUESTION_NAME }, { key: `find:${key}` });
         if (found.status !== "completed" || found.value.id === undefined) continue;
         const asked = await step.outcome(requestGet, { id: found.value.id }, { key: `get:${key}` });
         if (asked.status !== "completed" || asked.value.status !== "open") continue;
@@ -836,9 +1547,6 @@ export function memory(options: MemoryOptions = {}): Plugin {
     api.on(NoteCorrected, { id: "share-close-corrected" }, closeStale("corrected"));
     api.on(NoteRetracted, { id: "share-close-retracted" }, closeStale("retracted"));
 
-    api.summarize(() => {
-      const memories = api.journal?.() === undefined ? undefined : now();
-      return { notes: memories === undefined ? 0 : memories.count() };
-    });
+    api.summarize(() => ({ notes: countLiveNotes(api.db) }));
   });
 }

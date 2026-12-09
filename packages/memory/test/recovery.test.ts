@@ -28,7 +28,7 @@ test("a page written again under the same operation answers the revision it wrot
   // Another operation is still refused for a revision that is out of date.
   await expect(host.again("memory.page.write", write, "op-page-2")).rejects.toThrow(/revision 1, not 0/);
   await host.again("memory.page.write", { ...write, revision: 1, title: "Revised" }, "advance");
-  await expect(host.again("memory.page.write", write, "op-page-2")).rejects.toThrow(/revision 1, not 0/);
+  await expect(host.again("memory.page.write", write, "op-page-2")).rejects.toThrow(/revision 2, not 0/);
 });
 
 test("repeating put or remove returns its recorded revision after later edits", async () => {

@@ -92,14 +92,33 @@ function capturing(made: Plugin, afterClaim?: () => Promise<void>): { plugin: Pl
             return (one: Action<any, any>) => {
               actions.set(one.name, one);
               if (one.name !== "memory.consolidate" || afterClaim === undefined) return target.action(one);
-              target.action({ ...one, run: (input, ctx) => one.run(input, {
-                ...ctx,
-                async emit(type, data) {
-                  const written = await ctx.emit(type, data);
-                  if (type.name === "memory.consolidation.started") await afterClaim();
-                  return written;
-                },
-              }) });
+              target.action({
+                ...one,
+                run: (input, ctx) =>
+                  one.run(input, {
+                    ...ctx,
+                    db: {
+                      ...ctx.db,
+                      transaction(fn) {
+                        let claimed = false;
+                        const result = ctx.db.transaction((tx) => {
+                          const wrappedTx = Object.create(tx, {
+                            emit: {
+                              value: <T>(type: RecordType<T>, data: T) => {
+                                if (type.name === "memory.consolidation.started") claimed = true;
+                                return tx.emit(type, data);
+                              },
+                              enumerable: true,
+                            },
+                          });
+                          return fn(wrappedTx);
+                        });
+                        if (claimed) return afterClaim().then(() => result) as never;
+                        return result;
+                      },
+                    },
+                  }),
+              });
             };
           }
           const value: unknown = Reflect.get(target, key);
@@ -177,14 +196,43 @@ export async function memoryHost(options: Omit<MemoryOptions, "bind"> = {}, more
       const found = actions.get(name);
       if (found === undefined) throw new Error(`the memory has no action ${name}`);
       let ordinal = 0;
+      const emitAsync = async <T>(type: RecordType<T>, data: T): Promise<StoredRecord> => {
+        if (ordinal >= cutAfter) throw new Error("cut");
+        ordinal += 1;
+        return niwa.emit(type, data, { id: recordId(`${operation}/emit/${ordinal}`) });
+      };
       const ctx = {
         operationId: operation as OperationId,
         caller: { kind: "host" },
-        emit: async <T>(type: RecordType<T>, data: T): Promise<StoredRecord> => {
-          if (ordinal >= cutAfter) throw new Error("cut");
-          ordinal += 1;
-          return niwa.emit(type, data, { id: recordId(`${operation}/emit/${ordinal}`) });
+        db: {
+          ...niwa.db,
+          transaction: (fn: (tx: unknown) => unknown) =>
+            niwa.db.transaction((inner) => {
+              const savedOrdinal = ordinal;
+              try {
+                return fn(
+                  Object.create(inner, {
+                    emit: {
+                      value: <T>(type: RecordType<T>, data: T) => {
+                        if (ordinal >= cutAfter) throw new Error("cut");
+                        ordinal += 1;
+                        return inner.emit(type, data, { id: recordId(`${operation}/emit/${ordinal}`) });
+                      },
+                      enumerable: true,
+                    },
+                    emitAll: {
+                      value: () => [],
+                      enumerable: true,
+                    },
+                  }),
+                ) as never;
+              } catch (error) {
+                ordinal = savedOrdinal;
+                throw error;
+              }
+            }),
         },
+        emit: emitAsync,
       } as unknown as ActionContext;
       return (await found.run(found.input.parse(input), ctx)) as O;
     },

@@ -10,7 +10,6 @@
 import { z } from "zod";
 
 import { Address, actionRef, record } from "@niwa-labs/core";
-import type { RecordGuard } from "@niwa-labs/core";
 import { RequestId } from "@niwa-labs/requests/records";
 import { AgentName, BriefingSectionInput, BriefingSectionOutput, SessionRefText, TurnAuthor } from "@niwa-labs/agent/records";
 
@@ -154,28 +153,10 @@ const PageItemPlacement = z.object({
   context: z.string().trim().min(1).max(NOTE_TEXT_MAX).optional(),
 });
 
-const pageRevisionGuard: RecordGuard<z.output<typeof PageChange> & { kind?: "put" | "remove" }, number> = {
-  // Old text pages were guarded under memory.page. Their revisions do not belong to pages of notes.
-  group: "memory.page.revision",
-  key: (data) => JSON.stringify([data.memory, data.page]),
-  initial: () => 0,
-  admit: (revision, data) => {
-    if (data.basedOn !== revision || data.revision !== revision + 1) {
-      return { code: "stale-page", reason: `the page ${data.page} is at revision ${revision}, not ${data.basedOn}: read it again` };
-    }
-    if (revision === 0 && data.kind !== undefined) {
-      return { code: "no-page", reason: `the memory of ${data.memory} has no page ${data.page}` };
-    }
-    return undefined;
-  },
-  fold: (_revision, data) => data.revision,
-};
-
 /** A page was created or its title and project were set. Its note placements stay in place. */
 export const PageWritten = record(
   "memory.page.metadata.written",
   PageChange.extend({ title: PageTitle, project: Project.optional() }).strict(),
-  { guard: pageRevisionGuard },
 );
 
 /** A placement was set or removed. The page stores the note's id and resolves its text when read. */
@@ -185,7 +166,6 @@ export const PageItemChanged = record(
     PageChange.extend({ kind: z.literal("put"), ...PageItemPlacement.shape }).strict(),
     PageChange.extend({ kind: z.literal("remove"), item: PageItemId }).strict(),
   ]),
-  { guard: pageRevisionGuard },
 );
 
 /** The id of a turn of an agent's inbox, as the agents module names it. */
@@ -238,20 +218,10 @@ export const ShareAnswered = record(
   }),
 );
 
-const consolidationGuard = {
-  group: "memory.consolidation",
-  key: (data: { memory: MemoryName }) => data.memory,
-  initial: (): string | null => null,
-};
-
 export const ConsolidationStarted = record("memory.consolidation.started", z.object({
   memory: MemoryName,
   operation: z.string().min(1),
-}), { guard: {
-  ...consolidationGuard,
-  admit: active => active === null ? undefined : { code: "busy", reason: "a consolidation is already in progress" },
-  fold: (_active, data) => data.operation,
-} });
+}));
 
 /**
  * A memory was consolidated: notes that say the same were merged into one, the notes that earned it were
@@ -268,11 +238,6 @@ export const Consolidated = record(
     dropped: z.array(NoteId),
     retired: z.array(NoteId),
   }),
-  { guard: {
-    ...consolidationGuard,
-    admit: (active, data) => active === data.operation ? undefined : { code: "stale", reason: "the consolidation claim changed" },
-    fold: () => null,
-  } },
 );
 
 /** The record types the module declares. */

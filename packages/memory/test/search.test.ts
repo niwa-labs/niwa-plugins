@@ -82,3 +82,38 @@ test("project search respects the page and the project of each of its notes", as
   expect(allowed.map(({ id }) => id).sort()).toEqual(["overview", "payroll"]);
   expect(allowed.every(({ text }) => text.includes("Salary review.") && text.includes("Compensation timetable"))).toBe(true);
 });
+
+test("memory.erase physically deletes sensitive text from memory_notes, memory_note_revisions, and FTS5", async () => {
+  const host = await memoryHost();
+  const { note } = await host.as<{ note: string }>(owner, "memory.note", {
+    memory: "rin",
+    text: "Secret token xylophone-9981",
+    detail: "Vault detail amethyst-7742",
+    about: "owner",
+    source: { kind: "owner" },
+  });
+  await host.as(owner, "memory.correct", {
+    memory: "rin",
+    note,
+    text: "Updated secret obsidian-5519",
+    detail: "Updated detail sapphire-3310",
+  });
+  await host.as(rin, "memory.page.write", { page: "secrets", title: "Secrets" });
+  await host.as(rin, "memory.page.item.put", { page: "secrets", item: "k", note, position: 0, context: "Context quartz-6612" });
+
+  // Before erase, FTS5 matches the note and page.
+  const beforeFts = host.host.db.sqlite.query("SELECT kind, entity_id FROM memory_search_fts WHERE memory_search_fts MATCH 'obsidian*'").all();
+  expect(beforeFts.length).toBeGreaterThan(0);
+
+  await host.as(owner, "memory.erase", { memory: "rin", note });
+
+  // Physically wiped from memory_notes, memory_note_revisions, and memory_search_fts.
+  const noteRows = host.host.db.sqlite.query("SELECT text, detail FROM memory_notes WHERE note = ?").all(note) as Array<{ text: string; detail: string | null }>;
+  expect(noteRows).toEqual([{ text: "", detail: null }]);
+  const revRows = host.host.db.sqlite.query("SELECT text, detail FROM memory_note_revisions WHERE note = ?").all(note) as Array<{ text: string; detail: string | null }>;
+  expect(revRows).toEqual([{ text: "", detail: null }]);
+  for (const term of ["xylophone", "amethyst", "obsidian", "sapphire", "quartz"]) {
+    const hits = host.host.db.sqlite.query("SELECT kind, entity_id FROM memory_search_fts WHERE memory_search_fts MATCH ?").all(`${term}*`);
+    expect(hits).toEqual([]);
+  }
+});
