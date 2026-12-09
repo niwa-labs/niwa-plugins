@@ -103,6 +103,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   },
 
   // Zone III: base plugins.
+  "@niwa-labs/kv": basePlugin(),
   "@niwa-labs/requests": basePlugin(),
   "@niwa-labs/tasks": basePlugin({ "@niwa-labs/messages": "*" }),
   "@niwa-labs/timer": basePlugin(),
@@ -137,6 +138,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/harness": "*",
     "@niwa-labs/sessions": "*",
     "@niwa-labs/git": "*",
+    "@niwa-labs/kv": "*",
     "@niwa-labs/requests": "*",
     "@niwa-labs/messages": "*",
     "@niwa-labs/timer": "*",
@@ -180,6 +182,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/workflow": "*",
     "@niwa-labs/client": "*",
     "@niwa-labs/sandbox": "*",
+    "@niwa-labs/kv": "*",
     "@niwa-labs/requests": "*",
     "@niwa-labs/tasks": "*",
     "@niwa-labs/timer": "*",

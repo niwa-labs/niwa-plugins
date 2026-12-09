@@ -27,6 +27,7 @@
     "@niwa-labs/harness": "link:../niwa/packages/harness",
     "@niwa-labs/history": "link:../niwa/packages/history",
     "@niwa-labs/host": "link:../niwa/packages/host",
+    "@niwa-labs/kv": "link:../niwa/packages/kv",
     "@niwa-labs/messages": "link:../niwa/packages/messages",
     "@niwa-labs/plugin": "link:../niwa/packages/plugin",
     "@niwa-labs/requests": "link:../niwa/packages/requests",
