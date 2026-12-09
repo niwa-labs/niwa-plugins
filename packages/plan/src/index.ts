@@ -9,18 +9,20 @@
  * What an agent ticks off while it works is not here: that checklist is read from the history of
  * its session.
  *
- * A plan is folded from `plan.revised` records on every read; the records are the only state.
+ * Plans and their revision history are stored in indexed SQLite tables (`plans`, `plan_revisions`,
+ * `plan_operations`) alongside emitted `plan.revised` / `plan.unchanged` journal records.
  */
 
 import { fileURLToPath } from "node:url";
+import { and, asc, eq, gt, sql } from "drizzle-orm";
+import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import { CatchableError, NotSent, RecordRefused, action, recordId, resolveQuery, stableJson } from "@niwa-labs/core";
-import type { JournalReader } from "@niwa-labs/core";
+import { CatchableError, NotSent, action, stableJson } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
+import type { Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { PLAN_TYPES, PlanRevised, PlanUnchanged, planGet, planList, planSet } from "./records.ts";
-import type { PlanRevisedData, PlanSummary, PlanView } from "./records.ts";
+import type { PlanItem, PlanRevisedData, PlanSummary, PlanView } from "./records.ts";
 
 export * from "./records.ts";
 
@@ -42,54 +44,116 @@ export class PlanRefusal extends CatchableError {
   }
 }
 
-interface Revision {
-  readonly data: PlanRevisedData;
-  readonly at: number;
-}
+/** Drizzle table holding the latest head summary of each plan. */
+export const plansTable = sqliteTable(
+  "plans",
+  {
+    of: text("of").primaryKey(),
+    rev: integer("rev").notNull(),
+    goal: text("goal"),
+    itemsJson: text("items_json").notNull(),
+    itemCount: integer("item_count").notNull(),
+    openCount: integer("open_count").notNull(),
+    revisionCount: integer("revision_count").notNull(),
+    contentHash: text("content_hash").notNull(),
+    at: integer("at").notNull(),
+    createdOrder: integer("created_order").notNull(),
+  },
+  (table) => [
+    index("plans_open_idx").on(table.openCount),
+    index("plans_order_idx").on(table.createdOrder),
+  ],
+);
 
-/**
- * The revisions of one plan, by the number they carry, lowest first. A number written twice is the
- * one written first: a later record of the same number is never read.
- */
-function revisionsOf(rows: readonly { readonly data: unknown; readonly at: number }[]): Revision[] {
-  const byNumber = new Map<number, Revision>();
-  for (const row of rows) {
-    const data = row.data as PlanRevisedData;
-    if (!byNumber.has(data.rev)) byNumber.set(data.rev, { data, at: row.at });
-  }
-  return [...byNumber.values()].sort((a, b) => a.data.rev - b.data.rev);
-}
+/** Drizzle table holding every immutable revision of each plan. */
+export const planRevisionsTable = sqliteTable(
+  "plan_revisions",
+  {
+    of: text("of").notNull(),
+    rev: integer("rev").notNull(),
+    goal: text("goal"),
+    itemsJson: text("items_json").notNull(),
+    at: integer("at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.of, table.rev] })],
+);
+
+/** Drizzle table recording idempotent outcomes of `plan.set` operations. */
+export const planOperationsTable = sqliteTable("plan_operations", {
+  operationId: text("operation_id").primaryKey(),
+  of: text("of").notNull(),
+  rev: integer("rev").notNull(),
+  revised: integer("revised").notNull(),
+});
+
+const PLAN_MIGRATIONS: readonly PluginMigration[] = [
+  {
+    version: 1,
+    name: "create_plan_tables",
+    sql: `
+CREATE TABLE IF NOT EXISTS plans (
+  of             TEXT    PRIMARY KEY,
+  rev            INTEGER NOT NULL,
+  goal           TEXT,
+  items_json     TEXT    NOT NULL,
+  item_count     INTEGER NOT NULL,
+  open_count     INTEGER NOT NULL,
+  revision_count INTEGER NOT NULL,
+  content_hash   TEXT    NOT NULL,
+  at             INTEGER NOT NULL,
+  created_order  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS plans_open_idx ON plans (open_count);
+CREATE INDEX IF NOT EXISTS plans_order_idx ON plans (created_order);
+
+CREATE TABLE IF NOT EXISTS plan_revisions (
+  of         TEXT    NOT NULL,
+  rev        INTEGER NOT NULL,
+  goal       TEXT,
+  items_json TEXT    NOT NULL,
+  at         INTEGER NOT NULL,
+  PRIMARY KEY (of, rev)
+);
+
+CREATE TABLE IF NOT EXISTS plan_operations (
+  operation_id TEXT    PRIMARY KEY,
+  of           TEXT    NOT NULL,
+  rev          INTEGER NOT NULL,
+  revised      INTEGER NOT NULL
+);
+`,
+  },
+];
 
 /** What a set holds, as one text: equal text is the same revision. */
 function contentOf(data: Pick<PlanRevisedData, "goal" | "items">): string {
   return stableJson({ goal: data.goal ?? null, items: data.items });
 }
 
-function viewOf(list: readonly Revision[], revision: number): PlanView {
-  const found = list.find((one) => one.data.rev === revision);
-  if (found === undefined) throw new PlanRefusal("unknown-revision", `the plan has no revision ${revision}`);
-  const { of, rev, goal, items } = found.data;
-  return { of, rev, ...(goal === undefined ? {} : { goal }), items, revisions: list.length, at: found.at };
+function staleError(of: string, revision: number, basedOn: number): PlanRefusal {
+  return new PlanRefusal("stale", `the plan of "${of}" is at revision ${revision}, not ${basedOn}: read it again before revising`);
+}
+
+function requireDb(db: PluginDb | undefined): PluginDb {
+  if (db === undefined || !db.open) {
+    throw new NotSent("the plans are read from the database, and the host is not serving it");
+  }
+  return db;
 }
 
 /** The plan plugin. */
 export function plan(): Plugin {
   return plugin("plan", (api) => {
+    api.db.migrate(PLAN_MIGRATIONS);
     api.declare(...PLAN_TYPES);
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "plan", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
 
-    // The plans are read from the journal: with none to read there is no history, and that is said,
-    // not shown as a history with nothing in it.
-    const journal = (): JournalReader => {
-      const reader = api.journal?.();
-      if (reader === undefined) throw new NotSent("the plans are read from the journal, and the host is not serving it");
-      return reader;
-    };
-
-    /** The revisions of one plan. */
-    const historyOf = (of: string): Revision[] =>
-      revisionsOf(journal().query(resolveQuery({ types: [PlanRevised], filter: { of } })));
+    let clock: () => number = Date.now;
+    api.service((ctx) => {
+      clock = () => ctx.now();
+      return () => {};
+    });
 
     api.action(
       action(planSet, {
@@ -100,34 +164,107 @@ export function plan(): Plugin {
         world: "niwa",
         idempotent: true,
         run: async (input, ctx) => {
-          // The revision this very operation wrote is the answer, whatever came after it.
-          const born = journal().get(recordId(`${ctx.operationId}/emit/1`));
-          if (born !== undefined && born.type === PlanRevised.name) {
-            const written = born.data as PlanRevisedData;
-            if (written.of === input.of) return { of: written.of, rev: written.rev, revised: true };
-          }
-          if (born?.type === PlanUnchanged.name) {
-            const { of, basedOn } = PlanUnchanged.schema.parse(born.data);
-            return { of, rev: basedOn, revised: false };
-          }
-          const head = historyOf(input.of).at(-1);
-          const rev = head?.data.rev ?? 0;
-          const basedOn = input.expect ?? rev;
-          try {
-            if (basedOn === rev && head && contentOf(head.data) === contentOf(input)) {
-              await ctx.emit(PlanUnchanged, { of: input.of, basedOn });
-              return { of: input.of, rev, revised: false };
+          const db = requireDb(api.db);
+          const now = Math.trunc(clock());
+          const contentHash = contentOf(input);
+          const itemsJson = JSON.stringify(input.items);
+          const openCount = input.items.filter((item) => item.state === "open").length;
+
+          const outcome = db.transaction((tx) => {
+            const prior = tx
+              .select()
+              .from(planOperationsTable)
+              .where(eq(planOperationsTable.operationId, String(ctx.operationId)))
+              .get();
+            if (prior !== undefined && prior.of === input.of) {
+              return { kind: "replay" as const, of: prior.of, rev: prior.rev, revised: prior.revised !== 0 };
             }
-            await ctx.emit(PlanRevised, {
-              of: input.of, basedOn, rev: basedOn + 1,
-              ...(input.goal === undefined ? {} : { goal: input.goal }),
-              items: input.items,
-            });
-            return { of: input.of, rev: basedOn + 1, revised: true };
-          } catch (error) {
-            if (error instanceof RecordRefused && error.code === "stale") throw new PlanRefusal("stale", error.reason);
-            throw error;
+
+            const head = tx.select().from(plansTable).where(eq(plansTable.of, input.of)).get();
+            const rev = head?.rev ?? 0;
+            const basedOn = input.expect ?? rev;
+            if (basedOn !== rev) {
+              throw staleError(input.of, rev, basedOn);
+            }
+
+            if (head !== undefined && head.contentHash === contentHash) {
+              tx.insert(planOperationsTable)
+                .values({ operationId: String(ctx.operationId), of: input.of, rev, revised: 0 })
+                .onConflictDoNothing()
+                .run();
+              return { kind: "unchanged" as const, of: input.of, basedOn, rev };
+            }
+
+            const nextRev = basedOn + 1;
+            tx.insert(planRevisionsTable)
+              .values({
+                of: input.of,
+                rev: nextRev,
+                goal: input.goal ?? null,
+                itemsJson,
+                at: now,
+              })
+              .run();
+
+            if (head === undefined) {
+              const orderRow = tx
+                .select({ maxOrder: sql<number>`coalesce(max(${plansTable.createdOrder}), 0)` })
+                .from(plansTable)
+                .get();
+              const createdOrder = (orderRow?.maxOrder ?? 0) + 1;
+              tx.insert(plansTable)
+                .values({
+                  of: input.of,
+                  rev: nextRev,
+                  goal: input.goal ?? null,
+                  itemsJson,
+                  itemCount: input.items.length,
+                  openCount,
+                  revisionCount: 1,
+                  contentHash,
+                  at: now,
+                  createdOrder,
+                })
+                .run();
+            } else {
+              tx.update(plansTable)
+                .set({
+                  rev: nextRev,
+                  goal: input.goal ?? null,
+                  itemsJson,
+                  itemCount: input.items.length,
+                  openCount,
+                  revisionCount: head.revisionCount + 1,
+                  contentHash,
+                  at: now,
+                })
+                .where(eq(plansTable.of, input.of))
+                .run();
+            }
+
+            tx.insert(planOperationsTable)
+              .values({ operationId: String(ctx.operationId), of: input.of, rev: nextRev, revised: 1 })
+              .onConflictDoNothing()
+              .run();
+
+            return { kind: "revised" as const, of: input.of, basedOn, rev: nextRev };
+          });
+
+          if (outcome.kind === "replay") {
+            return { of: outcome.of, rev: outcome.rev, revised: outcome.revised };
           }
+          if (outcome.kind === "unchanged") {
+            await ctx.emit(PlanUnchanged, { of: outcome.of, basedOn: outcome.basedOn });
+            return { of: outcome.of, rev: outcome.rev, revised: false };
+          }
+          await ctx.emit(PlanRevised, {
+            of: outcome.of,
+            basedOn: outcome.basedOn,
+            rev: outcome.rev,
+            ...(input.goal === undefined ? {} : { goal: input.goal }),
+            items: input.items,
+          });
+          return { of: outcome.of, rev: outcome.rev, revised: true };
         },
       }),
     );
@@ -137,11 +274,25 @@ export function plan(): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: (input) => {
-          const list = historyOf(input.of);
-          const head = list.at(-1);
+        run: (input): PlanView => {
+          const db = requireDb(api.db);
+          const head = db.client.select().from(plansTable).where(eq(plansTable.of, input.of)).get();
           if (head === undefined) throw new PlanRefusal("unknown-plan", `there is no plan of "${input.of}"`);
-          return viewOf(list, input.rev ?? head.data.rev);
+          const targetRev = input.rev ?? head.rev;
+          const row = db.client
+            .select()
+            .from(planRevisionsTable)
+            .where(and(eq(planRevisionsTable.of, input.of), eq(planRevisionsTable.rev, targetRev)))
+            .get();
+          if (row === undefined) throw new PlanRefusal("unknown-revision", `the plan has no revision ${targetRev}`);
+          return {
+            of: row.of,
+            rev: row.rev,
+            ...(row.goal === null ? {} : { goal: row.goal }),
+            items: JSON.parse(row.itemsJson) as PlanItem[],
+            revisions: head.revisionCount,
+            at: row.at,
+          };
         },
       }),
     );
@@ -152,25 +303,23 @@ export function plan(): Plugin {
         effect: "read",
         world: "niwa",
         run: (input) => {
-          // Only the latest revision of each plan is kept while reading: the older ones are dropped.
-          const heads = new Map<string, PlanRevisedData>();
-          for (const row of journal().query(resolveQuery({ types: [PlanRevised] }))) {
-            const data = row.data as PlanRevisedData;
-            const kept = heads.get(data.of);
-            if (kept === undefined || data.rev > kept.rev) heads.set(data.of, data);
-          }
-          const plans: PlanSummary[] = [];
-          for (const head of heads.values()) {
-            const open = head.items.filter((item) => item.state === "open").length;
-            if (input.open === true && open === 0) continue;
-            plans.push({
-              of: head.of,
-              rev: head.rev,
-              ...(head.goal === undefined ? {} : { goal: head.goal }),
-              items: head.items.length,
-              open,
-            });
-          }
+          const db = requireDb(api.db);
+          const rows =
+            input.open === true
+              ? db.client
+                  .select()
+                  .from(plansTable)
+                  .where(gt(plansTable.openCount, 0))
+                  .orderBy(asc(plansTable.createdOrder))
+                  .all()
+              : db.client.select().from(plansTable).orderBy(asc(plansTable.createdOrder)).all();
+          const plans: PlanSummary[] = rows.map((row) => ({
+            of: row.of,
+            rev: row.rev,
+            ...(row.goal === null ? {} : { goal: row.goal }),
+            items: row.itemCount,
+            open: row.openCount,
+          }));
           return { plans };
         },
       }),

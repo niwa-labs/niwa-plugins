@@ -50,23 +50,11 @@ export const PlanSubject = z
   .min(1)
   .refine((text) => text.isWellFormed(), { message: "a plan is of text with no unpaired UTF-16 surrogate" });
 
-const planGuard = {
-  group: "plan", key: (data: { of: string }) => data.of,
-  initial: () => 0,
-};
-
-function stale(revision: number, data: { of: string; basedOn: number }) {
-  return { code: "stale", reason: `the plan of "${data.of}" is at revision ${revision}, not ${data.basedOn}: read it again before revising` };
-}
-
 /** A set observed identical contents at this revision. Replay returns that same result. */
 export const PlanUnchanged = record("plan.unchanged", z.object({
-  of: PlanSubject, basedOn: z.number().int().positive(),
-}), { guard: {
-  ...planGuard,
-  admit: (revision, data) => revision === data.basedOn ? undefined : stale(revision, data),
-  fold: revision => revision,
-} });
+  of: PlanSubject,
+  basedOn: z.number().int().positive(),
+}));
 
 /** A revision of a plan was written: the whole plan as it stands from `rev` on. */
 export const PlanRevised = record(
@@ -81,12 +69,6 @@ export const PlanRevised = record(
     goal: z.string().trim().min(1).optional(),
     items: PlanItems,
   }),
-  { guard: {
-    ...planGuard,
-    admit: (revision, data) => data.basedOn === revision && data.rev === revision + 1
-      ? undefined : stale(revision, data),
-    fold: (_revision, data) => data.rev,
-  } },
 );
 export type PlanRevisedData = z.infer<typeof PlanRevised.schema>;
 

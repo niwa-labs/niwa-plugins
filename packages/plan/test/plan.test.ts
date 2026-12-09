@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 
-import { CatchableError, IntegrityError, NotSent, effectPossibleAfter, isCallTarget, matchesQuery, recordId, stableJson } from "@niwa-labs/core";
-import type { Action, ActionContext, JournalReader, NewRecord, OperationId, ResolvedQuery, StoredRecord } from "@niwa-labs/core";
+import { CatchableError, NotSent, effectPossibleAfter, isCallTarget } from "@niwa-labs/core";
+import type { Action, ActionContext, OperationId, StoredRecord } from "@niwa-labs/core";
 import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
 import type { Plugin, PluginApi } from "@niwa-labs/plugin";
 
-import { PlanRefusal, plan } from "../src/index.ts";
-import { PlanRevised, planGet, planList, planSet, planTarget } from "../src/records.ts";
+import { PlanRefusal, plan, planRevisionsTable, plansTable } from "../src/index.ts";
+import { planGet, planList, planSet, planTarget } from "../src/records.ts";
 import type { PlanItem } from "../src/records.ts";
 
 const decide: PlanItem = { id: "shape", text: "Choose the storage shape", state: "open" };
@@ -135,8 +135,11 @@ test("the plan survives a restart of the host", async () => {
 function actionsOf(source: Plugin): Map<string, Action<any, any, any>> {
   const found = new Map<string, Action<any, any, any>>();
   const api = new Proxy({} as PluginApi, {
-    get: (_target, name) =>
-      name === "action" ? (one: Action<any, any, any>) => void found.set(one.name, one) : () => undefined,
+    get: (_target, name) => {
+      if (name === "action") return (one: Action<any, any, any>) => void found.set(one.name, one);
+      if (name === "db") return { migrate: () => undefined, open: false };
+      return () => undefined;
+    },
   });
   source.setup(api);
   return found;
@@ -165,7 +168,7 @@ test("a set equal to the latest revision still answers to expect", async () => {
   });
 });
 
-test("a stale write records its refusal and leaves the plan unchanged", async () => {
+test("a stale write is refused and leaves the plan unchanged", async () => {
   await withPlans(async (niwa) => {
     await niwa.call(planSet, { of: "p", items: [build] });
     const stale = await niwa.call(planSet, { of: "p", items: [decide], expect: 0 }).catch((error: unknown) => error);
@@ -173,7 +176,8 @@ test("a stale write records its refusal and leaves the plan unchanged", async ()
     expect(stale).toBeInstanceOf(CatchableError);
     expect(stale).toMatchObject({ code: "stale", effectPossible: false });
     expect(effectPossibleAfter(stale)).toBe(false);
-    expect(await niwa.records.read({ types: ["niwa.record.refused"] })).toHaveLength(1);
+    expect(await niwa.records.read({ types: ["plan.revised"] })).toHaveLength(1);
+    expect(await niwa.call(planGet, { of: "p" })).toMatchObject({ rev: 1, items: [build] });
     expect(await niwa.call(planGet, { of: "nothing" }).catch((error: unknown) => error)).toMatchObject({ code: "unknown-plan" });
     expect(await niwa.call(planGet, { of: "p", rev: 9 }).catch((error: unknown) => error)).toMatchObject({ code: "unknown-revision" });
   });
@@ -191,86 +195,46 @@ test("a subject is read the way a grant names it, and text that cannot be encode
   });
 });
 
-/** A journal in memory that keeps what the real one keeps: records in commit order, written once by id. */
-class MemoryJournal {
-  readonly rows: StoredRecord[] = [];
-
-  append(record: NewRecord): StoredRecord {
-    const same = this.rows.find((row) => row.id === record.id);
-    if (same !== undefined) {
-      if (stableJson(same.data) !== stableJson(record.data)) throw new IntegrityError(record.id);
-      return same;
-    }
-    const stored = { ...record, seq: this.rows.length + 1, at: 1_000_000 } as unknown as StoredRecord;
-    this.rows.push(stored);
-    return stored;
-  }
-
-  reader(): JournalReader {
-    return {
-      get: (id: string) => this.rows.find((row) => row.id === id),
-      query: (query: ResolvedQuery) => this.rows.filter((row) => matchesQuery(query, row)),
-    } as unknown as JournalReader;
-  }
-}
-
-/** The plan actions run by hand over a journal of their own, as the host would run them. */
-async function withJournal(
+/** Invoke plan actions directly against a serving host's SQLite DB with explicit operation IDs to test cut-off replay. */
+async function withDirectReplay(
   run: (probe: {
-    readonly journal: MemoryJournal;
-    write(rev: number, items: PlanItem[], id: string): void;
+    readonly emitted: Array<{ type: string; data: unknown }>;
     set(operation: string, input: Parameters<typeof planSet.input.parse>[0]): Promise<unknown>;
     get(input: Parameters<typeof planGet.input.parse>[0]): Promise<unknown>;
-    list(input?: Parameters<typeof planList.input.parse>[0]): Promise<unknown>;
   }) => Promise<void>,
 ): Promise<void> {
-  const journal = new MemoryJournal();
-  const reader = journal.reader();
-  const found = new Map<string, Action<any, any, any>>();
-  const api = new Proxy({} as PluginApi, {
-    get: (_target, name) => {
-      if (name === "action") return (one: Action<any, any, any>) => void found.set(one.name, one);
-      if (name === "journal") return () => reader;
-      return () => undefined;
-    },
-  });
-  plan().setup(api);
-  // The context of one call: a call made again is a new context under the same operation.
-  const context = (operationId: string): ActionContext => {
-    let ordinal = 0;
-    return {
-      operationId: operationId as OperationId,
-      caller: { kind: "host" },
-      emit: async (type: { name: string; version: number }, data: unknown) => {
-        ordinal += 1;
-        const id = recordId(`${operationId}/emit/${ordinal}`);
-        return journal.append({ id, stream: `input:${type.name}`, type: type.name, schema: type.version, data, actor: { kind: "host" }, cause: null, root: id } as unknown as NewRecord);
+  await withPlans(async (niwa) => {
+    const found = new Map<string, Action<any, any, any>>();
+    const emitted: Array<{ type: string; data: unknown }> = [];
+    const api = new Proxy({} as PluginApi, {
+      get: (_target, name) => {
+        if (name === "action") return (one: Action<any, any, any>) => void found.set(one.name, one);
+        if (name === "db") return { ...niwa.db, migrate: () => undefined };
+        return () => undefined;
       },
-    } as unknown as ActionContext;
-  };
-  const called = (name: string, input: unknown, operation: string): Promise<unknown> =>
-    Promise.resolve(found.get(name)?.run(input, context(operation)));
-  await run({
-    journal,
-    write: (rev, items, id) =>
-      void journal.append({
-        id: recordId(id),
-        stream: "input:plan.revised",
-        type: PlanRevised.name,
-        schema: PlanRevised.version,
-        data: { of: "p", rev, items },
-        actor: { kind: "host" },
-        cause: null,
-        root: recordId(id),
-      } as unknown as NewRecord),
-    set: (operation, input) => called("plan.set", planSet.input.parse(input), operation),
-    get: (input) => called("plan.get", planGet.input.parse(input), "op-get"),
-    list: (input = {}) => called("plan.list", planList.input.parse(input), "op-list"),
+    });
+    plan().setup(api);
+    const call = (name: string, input: unknown, operation: string): Promise<unknown> =>
+      Promise.resolve(
+        found.get(name)?.run(input, {
+          operationId: operation as OperationId,
+          caller: { kind: "host" },
+          emit: async (type: { name: string }, data: unknown) => {
+            emitted.push({ type: type.name, data });
+            return {} as StoredRecord;
+          },
+        } as unknown as ActionContext),
+      );
+    await run({
+      emitted,
+      set: (operation, input) => call("plan.set", planSet.input.parse(input), operation),
+      get: (input) => call("plan.get", planGet.input.parse(input), "op-get"),
+    });
   });
 }
 
 test("a set made again finds the revision it wrote, after another writer revised the plan", async () => {
-  await withJournal(async (probe) => {
+  await withDirectReplay(async (probe) => {
     expect(await probe.set("op-a", { of: "p", items: [build] })).toEqual({ of: "p", rev: 1, revised: true });
     // The call is made again at once: it is the same write, not a set that changes nothing.
     expect(await probe.set("op-a", { of: "p", items: [build] })).toEqual({ of: "p", rev: 1, revised: true });
@@ -278,40 +242,45 @@ test("a set made again finds the revision it wrote, after another writer revised
     // Made again after that, with and without the revision it was based on.
     expect(await probe.set("op-a", { of: "p", items: [build] })).toEqual({ of: "p", rev: 1, revised: true });
     expect(await probe.set("op-a", { of: "p", items: [build], expect: 0 })).toEqual({ of: "p", rev: 1, revised: true });
-    expect(probe.journal.rows).toHaveLength(2);
+    expect(probe.emitted.filter((row) => row.type === "plan.revised")).toHaveLength(2);
   });
 });
 
-test("a revision is read by the number it carries, and the first of a number written twice stands", async () => {
-  await withJournal(async (probe) => {
-    const write = probe.write;
-    write(7, [build], "seven");
-    write(7, [decide], "seven-again");
-    write(9, [decide], "nine");
-    write(8, [build, decide], "eight");
+test("a revision number is unique per plan and revisions are read by their number", async () => {
+  await withPlans(async (niwa) => {
+    await niwa.call(planSet, { of: "p", items: [build] });
+    await niwa.call(planSet, { of: "p", items: [build, decide] });
+    await niwa.call(planSet, { of: "p", items: [decide] });
 
-    expect(await probe.get({ of: "p" })).toMatchObject({ rev: 9, items: [decide], revisions: 3 });
-    expect(await probe.get({ of: "p", rev: 7 })).toMatchObject({ rev: 7, items: [build] });
-    expect(await probe.get({ of: "p", rev: 8 })).toMatchObject({ rev: 8, items: [build, decide] });
-    await expect(probe.get({ of: "p", rev: 1 })).rejects.toThrow(/no revision 1/);
-    expect(await probe.list()).toEqual({ plans: [{ of: "p", rev: 9, items: 1, open: 1 }] });
-    // The next revision follows the highest number, not the last record written.
-    expect(await probe.set("op-next", { of: "p", items: [build] })).toEqual({ of: "p", rev: 10, revised: true });
+    // Primary key on (of, rev) rejects duplicate revision rows.
+    expect(() =>
+      niwa.db.client
+        .insert(planRevisionsTable)
+        .values({ of: "p", rev: 1, goal: null, itemsJson: JSON.stringify([decide]), at: 1_000_000 })
+        .run(),
+    ).toThrow();
+    expect(niwa.db.client.select().from(plansTable).all()).toHaveLength(1);
+
+    expect(await niwa.call(planGet, { of: "p" })).toMatchObject({ rev: 3, items: [decide], revisions: 3 });
+    expect(await niwa.call(planGet, { of: "p", rev: 1 })).toMatchObject({ rev: 1, items: [build] });
+    expect(await niwa.call(planGet, { of: "p", rev: 2 })).toMatchObject({ rev: 2, items: [build, decide] });
+    await expect(niwa.call(planGet, { of: "p", rev: 9 })).rejects.toThrow(/no revision 9/);
+    expect(await niwa.call(planList, {})).toEqual({ plans: [{ of: "p", rev: 3, items: 1, open: 1 }] });
   });
 });
 
 test("another plan's records are not read for this one", async () => {
-  await withJournal(async (probe) => {
-    await probe.set("op-1", { of: "a", items: [build] });
-    await probe.set("op-2", { of: "b", items: [decide] });
-    expect(await probe.get({ of: "a" })).toMatchObject({ rev: 1, revisions: 1, items: [build] });
-    await expect(probe.get({ of: "c" })).rejects.toThrow(/no plan/);
+  await withPlans(async (niwa) => {
+    await niwa.call(planSet, { of: "a", items: [build] });
+    await niwa.call(planSet, { of: "b", items: [decide] });
+    expect(await niwa.call(planGet, { of: "a" })).toMatchObject({ rev: 1, revisions: 1, items: [build] });
+    await expect(niwa.call(planGet, { of: "c" })).rejects.toThrow(/no plan/);
   });
 });
 
-test("with no journal to read, the actions say so instead of showing no plans", async () => {
+test("with no database open, the actions say so instead of showing no plans", async () => {
   const found = actionsOf(plan());
-  const run = (name: string, input: unknown) => Promise.resolve(found.get(name)?.run(input, { operationId: "op" } as unknown as ActionContext));
+  const run = (name: string, input: unknown) => Promise.resolve(found.get(name)?.run(input, { operationId: "op" as OperationId } as unknown as ActionContext));
   for (const [name, input] of [
     ["plan.list", {}],
     ["plan.get", { of: "p" }],
@@ -333,7 +302,7 @@ test("two writers of the same expected revision cannot both commit", async () =>
 });
 
 test("an unchanged plan returns its original revision after another writer revises it", async () => {
-  await withJournal(async probe => {
+  await withDirectReplay(async (probe) => {
     await probe.set("create", { of: "p", items: [build] });
     const first = await probe.set("equal", { of: "p", items: [build] });
     await probe.set("change", { of: "p", items: [decide] });
