@@ -53,12 +53,12 @@ async function resultOf(host: ForgeHost, run: string): Promise<unknown> {
 }
 
 /** Wait until the run is suspended on a record. */
-const suspended = (host: ForgeHost) =>
+const suspended = (host: ForgeHost, count = 1) =>
   eventually(
     async () =>
-      (await host.niwa.records.read({ types: ["workflow.step.started"] })).some(
+      (await host.niwa.records.read({ types: ["workflow.step.started"] })).filter(
         (row) => (row.data as { action?: string }).action === "workflow.script.wait",
-      ),
+      ).length >= count,
     20_000,
     "the run should wait",
   );
@@ -73,10 +73,10 @@ test("a script reads a pipeline's records and waits for a pull request's merge b
   const file = await scriptIn(host, "merged.ts", [
     `import { pipelineOf, prMerged } from ${JSON.stringify(RECORDS)};`,
     `const repo = ${REPO};`,
-    'export default workflow({ uses: ["niwa.records.read"], output: z.json() }, async () => {',
-    `  const seen = await read.records(pipelineOf({ repo, sha: ${JSON.stringify(sha("topic-1"))} }));`,
+    'export default workflow({ uses: ["niwa.records.read"], output: z.json() }, async (_input, niwa) => {',
+    `  const seen = await niwa.read.records(pipelineOf({ repo, sha: ${JSON.stringify(sha("topic-1"))} }), { key: "read-ci" });`,
     "  const states: string[] = seen.records.map((row) => row.data.state);",
-    '  const merged = await wait(prMerged({ repo, number: 7 }), { from: seen.next, timeout: "5m" });',
+    '  const merged = await niwa.wait("wait-merged", prMerged({ repo, number: 7 }), { from: seen.next, timeout: "5m" });',
     '  if ("timedOut" in merged) return { states, merged: false, mergeSha: null };',
     "  const mergeSha: string | undefined = merged.data.mergeSha;",
     "  return { states, merged: true, mergeSha: mergeSha ?? null };",
@@ -121,8 +121,8 @@ test("the check of a script holds the data of a builder's wait to the record's s
     scriptIn(host, `check-${access.length}.ts`, [
       `import { prHead } from ${JSON.stringify(RECORDS)};`,
       `const repo = ${REPO};`,
-      "export default workflow({ output: z.json() }, async () => {",
-      '  const moved = await wait(prHead({ repo, number: 7 }), { timeout: "1m" });',
+      "export default workflow({ output: z.json() }, async (_input, niwa) => {",
+      '  const moved = await niwa.wait("head", prHead({ repo, number: 7 }), { timeout: "1m" });',
       `  return "timedOut" in moved ? null : ${access};`,
       "});",
     ]);
@@ -165,7 +165,7 @@ test("an automatic landing in a stored script ends when the merge is recorded, n
     `  land("land", { pr: { repo, number: 7 }, expectHead: ${JSON.stringify(sha("topic-1"))}, method: "merge", auto: true }));`,
   ]);
   const { run } = await call(host, "workflow.start", { id });
-  await suspended(host);
+  await suspended(host, 3);
   expect(mr.merge_when_pipeline_succeeds).toBe(true);
   Object.assign(mr, { state: "merged", merge_commit_sha: sha("merge-7") });
   host.server.event(host.billing, { action_name: "accepted", target_type: "MergeRequest", target_iid: 7, author: { username: "marge" } });
@@ -184,7 +184,7 @@ test("a stored script waits until a pull request is merged or closed, whichever 
     '  untilPrEnded("ended", { pr: { repo, number: 7 }, timeout: "1h" }));',
   ]);
   const { run } = await call(host, "workflow.start", { id });
-  await suspended(host);
+  await suspended(host, 2);
   mr.state = "closed";
   host.server.event(host.billing, { action_name: "closed", target_type: "MergeRequest", target_iid: 7, author: { username: "marge" } });
   await sync(host);

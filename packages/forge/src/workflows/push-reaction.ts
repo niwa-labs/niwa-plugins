@@ -27,10 +27,13 @@ interface Listed {
   remote?: { name: string; host: string; path: string };
 }
 
-declare const call: (name: string, input: unknown, opts?: { label?: string }) => Promise<any>;
+interface NiwaClient {
+  call(name: string, input: unknown, opts?: { key?: string; label?: string }): Promise<any>;
+}
+
 declare const workflow: (
   declaration: { on: Array<string | { type: string; filter?: Record<string, unknown> }>; uses: string[]; output: unknown },
-  run: (trigger: { data: Push }) => Promise<{ ref: string; behind: string[] }>,
+  run: (trigger: { data: Push }, niwa: NiwaClient) => Promise<{ ref: string; behind: string[] }>,
 ) => unknown;
 declare const z: { object(shape: Record<string, unknown>): unknown; string(): unknown; array(of: unknown): { optional(): unknown } & object };
 
@@ -40,11 +43,11 @@ export default workflow(
     uses: ["forge.push.config", "git.worktree.list"],
     output: z.object({ ref: z.string(), behind: z.array(z.string()) }),
   },
-  async ({ data }) => {
+  async ({ data }, niwa) => {
     if (data.after === undefined) return { ref: data.ref, behind: [] };
-    const { checkouts } = (await call("forge.push.config", {}, { label: "config" })) as { checkouts: Record<string, string[]> };
+    const { checkouts } = (await niwa.call("forge.push.config", {}, { key: "config" })) as { checkouts: Record<string, string[]> };
     const local = checkouts[`${data.repo.host}/${data.repo.path}`] ?? [];
-    const { items } = (await call("git.worktree.list", {}, { label: "worktrees" })) as { items: Listed[] };
+    const { items } = (await niwa.call("git.worktree.list", {}, { key: "worktrees" })) as { items: Listed[] };
     const behind = items
       .filter(
         (item) =>

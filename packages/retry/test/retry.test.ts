@@ -450,11 +450,11 @@ test("a stored workflow imports the SDK and receives a typed answer on its origi
     const file = join(home.path, "retry-flow.ts");
     await writeFile(file, [
       'import { retry } from "@niwa-labs/retry/flow";',
-      'export default workflow({ name: "retry-flow", description: "Retry a typed session turn", uses: ["session.start.retry-fixture", "session.turn-send", "session.turn-wait", "session.end"], output: z.boolean() }, async () => {',
-      '  const conversation = session({ harness: "retry-fixture", effects: [retry({ maxAttempts: 2 })] });',
-      '  const turn = await conversation.send("start", { schema: z.object({ ok: z.boolean() }) });',
-      '  const answer: { ok: boolean } = await turn.wait();',
-      '  await conversation.end();',
+      'export default workflow({ name: "retry-flow", description: "Retry a typed session turn", uses: ["session.start.retry-fixture", "session.turn-send", "session.turn-wait", "session.end"], output: z.boolean() }, async (_input, niwa) => {',
+      '  const conversation = await niwa.sessions.open({ harness: "retry-fixture", effects: [retry({ maxAttempts: 2 })], key: "session" });',
+      '  const turn = await conversation.startTurn("start", { key: "turn", schema: z.object({ ok: z.boolean() }) });',
+      '  const answer: { ok: boolean } = await turn.wait({ key: "wait" });',
+      '  await conversation.end({ key: "end" });',
       '  return answer.ok;',
       '});',
     ].join("\n"));
@@ -484,8 +484,8 @@ test("a prompt with retry is rejected by the workflow checker and the agent acti
     const file = join(home.path, "ask-with-retry.ts");
     await writeFile(file, [
       'import { retry } from "@niwa-labs/retry/flow";',
-      'export default workflow({ uses: ["session.start.retry-fixture"], output: z.boolean() }, async () => {',
-      '  await ask({ harness: "retry-fixture", effects: [retry({ maxAttempts: 3 })] }, "start");',
+      'export default workflow({ uses: ["session.start.retry-fixture"], output: z.boolean() }, async (_input, niwa) => {',
+      '  await niwa.ask({ harness: "retry-fixture", effects: [retry({ maxAttempts: 3 })] }, "start");',
       '  return true;',
       '});',
     ].join("\n"));

@@ -24,8 +24,8 @@ test("an attestation made by a workflow run has the run as its author", async ()
   const file = join(await tempDir("probe"), "attest.ts");
   writeFileSync(
     file,
-    `export default workflow({ on: ["probe.go"], uses: ["evidence.attest"] }, async ({ data }) => {
-  await call("evidence.attest", { subject: "plan/rev-1/node-1", claim: { kind: "verdict", name: "go", outcome: "pass", sha: data.sha } }, { label: "attest" });
+    `export default workflow({ on: ["probe.go"], uses: ["evidence.attest"] }, async ({ data }, niwa) => {
+  await niwa.call("evidence.attest", { subject: "plan/rev-1/node-1", claim: { kind: "verdict", name: "go", outcome: "pass", sha: data.sha } }, { key: "attest" });
 });
 `,
   );
