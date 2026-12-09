@@ -59,6 +59,24 @@ const FixtureRequestCreated = record(
 );
 const FixtureRequestAnswered = record("request.answered", z.object({ id: z.string(), answer: z.unknown() }));
 const FixtureRunStarted = record("workflow.run.started", z.object({ run: z.string(), file: z.string().optional(), label: z.string().optional() }));
+const FixtureStepStarted = record(
+  "workflow.step.started",
+  z.object({ run: z.string(), key: z.string(), attempt: z.number(), action: z.string(), inputHash: z.string(), operationId: z.string() }),
+);
+const FixtureStepSettled = record(
+  "workflow.step.settled",
+  z.object({
+    run: z.string(),
+    key: z.string(),
+    attempt: z.number(),
+    settledSeq: z.number(),
+    outcome: z.object({ status: z.string(), error: z.string().optional(), reason: z.string().optional() }),
+  }),
+);
+const FixtureStepResolved = record(
+  "workflow.step.resolved",
+  z.object({ run: z.string(), key: z.string().optional(), attempt: z.number(), choice: z.string() }),
+);
 const FixtureRunPauseRequested = record("workflow.run.pause-requested", z.object({ run: z.string(), kind: z.string().optional() }));
 const FixtureRunFinished = record("workflow.run.finished", z.object({ run: z.string(), outcome: z.object({ status: z.string() }) }));
 
@@ -109,6 +127,9 @@ function mockSessionsHarness(initialVerdict?: TriageVerdict): MockSessionsHarnes
       FixtureRequestAnswered,
       WatchStuck,
       FixtureRunStarted,
+      FixtureStepStarted,
+      FixtureStepSettled,
+      FixtureStepResolved,
       RunPaused,
       FixtureRunPauseRequested,
       FixtureRunFinished,
@@ -440,6 +461,39 @@ test("Tier 1 clears stale watch.stuck flag once session.ended is recorded", asyn
     expect(report.tier).toBe("deterministic");
     expect(report.verdict.category).toBe("recovered");
     expect(report.verdict.recommendedAction).toBe("none");
+    expect(mock.starts).toHaveLength(0);
+  });
+});
+
+test("Tier 1 reads workflow.step.* errors for paused runs and clears pause after workflow.step.resolved", async () => {
+  await withRig(triage({ harness: "ncode-flash", auto: false }), async ({ niwa, mock }) => {
+    await niwa.emit(FixtureRunStarted, { run: TARGET_RUN, file: "deploy.ts" });
+    await niwa.emit(FixtureStepStarted, {
+      run: TARGET_RUN,
+      key: "build",
+      attempt: 1,
+      action: "proc.run",
+      inputHash: "h1",
+      operationId: "op1",
+    });
+    await niwa.emit(FixtureStepSettled, {
+      run: TARGET_RUN,
+      key: "build",
+      attempt: 1,
+      settledSeq: 1,
+      outcome: { status: "failed", error: "sandbox blocked path /etc/secret" },
+    });
+    await niwa.emit(RunPaused, { run: TARGET_RUN as never, reason: "step failed", key: "build", choices: ["retry", "skip", "cancel"] });
+
+    const pausedReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN, mode: "deterministic" });
+    expect(pausedReport.verdict.category).toBe("workflow-error");
+    expect(pausedReport.verdict.evidence).toContain("step error: build: sandbox blocked path /etc/secret");
+
+    await niwa.emit(FixtureStepResolved, { run: TARGET_RUN, key: "build", attempt: 1, choice: "retry" });
+    const resumedReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN, mode: "deterministic" });
+    expect(resumedReport.verdict.category).toBe("unknown");
+    expect(resumedReport.verdict.evidence).toContain("step build: proc.run");
+    expect(resumedReport.verdict.evidence).toContain("pause resolved (retry)");
     expect(mock.starts).toHaveLength(0);
   });
 });

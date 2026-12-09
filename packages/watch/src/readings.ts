@@ -20,10 +20,6 @@ import type { Reading, StuckKind, WatchRecoveredData, WatchStuckData } from "./r
 
 function actorRunId(actor: StoredRecord["actor"]): string | undefined {
   if (actor.kind === "client" && actor.principal?.kind === "run") return actor.principal.id;
-  if (actor.kind === "handler") {
-    const inv = (actor as { invocation?: unknown }).invocation;
-    if (typeof inv === "string") return inv;
-  }
   return undefined;
 }
 
@@ -38,11 +34,7 @@ export const SOURCES: readonly string[] = [
   "workflow.run.*",
   "workflow.scope.*",
   "workflow.phase.*",
-  "niwa.invocation.resolved",
-  "niwa.step.intent",
-  "niwa.step.outcome",
-  "niwa.step.cancelled",
-  "niwa.invocation.state",
+  "workflow.step.*",
   "watch.*",
 ];
 
@@ -86,17 +78,35 @@ const HistoryEnded = z.object({ session: SessionNamed, certainty: z.string().opt
 const Activity = z.object({ session: SessionNamed, tool: z.string().optional(), permission: z.unknown().optional() });
 const OfRun = z.object({ run: RunName });
 const Scope = z.object({ run: RunName, scope: Text, shield: z.boolean().optional() });
-const OfInvocation = z.object({ invocation: Text });
-const Cancelled = z.object({ invocation: Text, prefixes: z.array(z.string()).optional(), except: z.array(z.string()).optional() });
-const Outcome = z.object({ invocation: Text, key: z.string() });
-const Intent = z.object({ invocation: Text, key: z.string(), action: z.string(), input: z.unknown() });
-/** The keys of the steps the workflow bridge writes beside the step of a call: `<key>~auth`, `~now`, `~mark`, `~arm`, `~ended`. */
-const ASIDE = /~(auth|now|mark|arm|ended)$/;
-/** The action a sleep records as its step. */
-const WAIT_ACTION = "niwa.wait";
-/** The action a wait of a script for a record, with or without a timeout, records as its step. */
-const SCRIPT_WAIT_ACTION = "workflow.script.wait";
-const InvocationState = z.object({ invocation: Text, state: z.string() });
+const StepWaitSpecRow = z.object({
+  kind: z.string(),
+  sources: z.array(z.object({ kind: z.string() })).optional(),
+});
+const StepStarted = z.object({
+  run: RunName,
+  key: Text,
+  action: z.string(),
+  input: z.unknown().optional(),
+  wait: StepWaitSpecRow.optional(),
+});
+const StepSettled = z.object({ run: RunName, key: z.string() });
+const StepResolved = z.object({ run: RunName, choice: z.string().optional() });
+const StepsStopped = z.object({
+  run: RunName,
+  prefixes: z.array(z.string()).optional(),
+  except: z.array(z.string()).optional(),
+});
+/** Internal step keys written for scope/race coordination or bridge wrappers around a step. */
+const INTERNAL_STEP = /~(?:auth|now|mark|arm|ended|winner|open|close|deadline|join)$/;
+const SLEEP_ACTIONS = new Set(["workflow.script.sleep", "niwa.wait"]);
+const WAIT_EVENT_ACTIONS = new Set([
+  "workflow.script.wait",
+  "workflow.wait.any",
+  "workflow.request.wait",
+  "session.turn-wait",
+  "session.turn-wait-many",
+]);
+const INTERNAL_ACTIONS = new Set(["workflow.race", "workflow.scope.snapshot"]);
 const Paused = z.object({ run: RunName, choices: z.array(z.string()).optional() });
 const PauseRequested = z.object({ run: RunName, kind: z.string().optional() });
 const Continued = z.object({ run: RunName, pause: z.string() });
@@ -126,6 +136,34 @@ interface Streak {
   readonly from: number;
 }
 
+interface OpenStep {
+  readonly action: string;
+  readonly kind: "work" | "sleep" | "wait-event";
+}
+
+function classifyStep(data: z.infer<typeof StepStarted>): OpenStep["kind"] {
+  const { wait, action } = data;
+  if (wait !== undefined) {
+    if (wait.kind === "timer") return "sleep";
+    if (wait.kind === "any") {
+      const sources = wait.sources ?? [];
+      return sources.length > 0 && sources.every((src) => src.kind === "timer") ? "sleep" : "wait-event";
+    }
+    if (
+      wait.kind === "record" ||
+      wait.kind === "request" ||
+      wait.kind === "child_run" ||
+      wait.kind === "session_turn" ||
+      wait.kind === "session_turns"
+    ) {
+      return "wait-event";
+    }
+  }
+  if (SLEEP_ACTIONS.has(action)) return "sleep";
+  if (WAIT_EVENT_ACTIONS.has(action)) return "wait-event";
+  return "work";
+}
+
 interface Track {
   readonly subject: Subject;
   readonly kind: "session" | "run";
@@ -139,19 +177,15 @@ interface Track {
   stuckAfter?: number;
   streak?: Streak;
   // A run only.
-  invocation?: string;
   started: boolean;
-  invocationState?: string;
   /** The pause of an error or of a script that cannot go on, until it is answered. */
   pause?: { readonly cancelOnly: boolean };
   /** The pause someone asked for, or the deadline that was reached, until the continue that names it. */
   manual?: { readonly id: string; readonly deadline: boolean };
   /** The requests the subject asked that are open, each with whether it is put to the owner. */
   asked: Map<string, boolean>;
-  /** The steps of the run's invocation that have begun and not ended, by key, with the action each calls. */
-  steps: Map<string, string>;
-  /** The keys of the wakes the run's invocation has asked for and not had. */
-  timers: Set<string>;
+  /** The steps of the run that have started and not settled, by key. */
+  steps: Map<string, OpenStep>;
   /** The shielded scopes that are open, each with the moment a cancel spared it, once one has. */
   shields: Map<string, number | undefined>;
 }
@@ -177,7 +211,6 @@ export class Model {
   private readonly tracks = new Map<Subject, Track>();
   /** The subjects that ended; a sign of life from one is not a reason to follow it again. */
   private readonly gone = new Set<Subject>();
-  private readonly byInvocation = new Map<string, Subject>();
   private readonly requests = new Map<string, Subject>();
   private readonly sleeps = new Map<string, Subject>();
   private readonly open = new Map<Subject, OpenFlag>();
@@ -344,15 +377,10 @@ export class Model {
         const track = this.revive(runSubject(data.data.run), "run", at);
         track.started = true;
         this.become(track, "working", at);
-        const actorInv = actorRunId(row.actor);
-        if (actorInv !== undefined && track.invocation !== actorInv) {
-          this.release(track);
-          track.invocation = actorInv;
-          this.byInvocation.set(track.invocation, track.subject);
-        }
         return;
       }
-      case "workflow.run.finished": {
+      case "workflow.run.finished":
+      case "workflow.run.superseded": {
         const data = OfRun.safeParse(row.data);
         if (data.success) this.end(runSubject(data.data.run));
         return;
@@ -416,29 +444,41 @@ export class Model {
         track.last = at;
         return;
       }
-      case "niwa.step.intent": {
-        const data = Intent.safeParse(row.data);
+      case "workflow.step.started": {
+        const data = StepStarted.safeParse(row.data);
         if (!data.success) return;
-        const track = this.ofInvocation(data.data.invocation);
+        const track = this.known(runSubject(data.data.run));
         if (track === undefined) return;
         track.last = at;
-        track.steps.set(data.data.key, data.data.action);
-        // The steps the bridge adds around a call (its permission, the clock, the arming of a wake) and the
-        // sleep itself are signs of life: they are not the script repeating a call.
-        if (!ASIDE.test(data.data.key) && data.data.action !== WAIT_ACTION) this.repeat(track, stableJson([data.data.action, data.data.input]), at);
+        const kind = classifyStep(data.data);
+        track.steps.set(data.data.key, { action: data.data.action, kind });
+        // Internal coordination steps and sleeps are signs of life: they are not the script repeating a call.
+        if (
+          kind !== "sleep" &&
+          !INTERNAL_STEP.test(data.data.key) &&
+          !INTERNAL_ACTIONS.has(data.data.action)
+        ) {
+          this.repeat(track, stableJson([data.data.action, data.data.input ?? null]), at);
+        }
         return;
       }
-      case "niwa.step.outcome": {
-        const data = Outcome.safeParse(row.data);
-        const track = data.success ? this.ofInvocation(data.data.invocation) : undefined;
+      case "workflow.step.settled": {
+        const data = StepSettled.safeParse(row.data);
+        const track = data.success ? this.known(runSubject(data.data.run)) : undefined;
         if (track === undefined || !data.success) return;
         track.steps.delete(data.data.key);
         track.last = at;
         return;
       }
-      case "niwa.step.cancelled": {
-        const data = Cancelled.safeParse(row.data);
-        const track = data.success ? this.ofInvocation(data.data.invocation) : undefined;
+      case "workflow.step.reused": {
+        const data = OfRun.safeParse(row.data);
+        const track = data.success ? this.known(runSubject(data.data.run)) : undefined;
+        if (track !== undefined) track.last = at;
+        return;
+      }
+      case "workflow.step.stopped": {
+        const data = StepsStopped.safeParse(row.data);
+        const track = data.success ? this.known(runSubject(data.data.run)) : undefined;
         if (track === undefined || !data.success) return;
         // The steps it holds are over, whether or not an outcome is ever written for them.
         const { prefixes = [], except = [] } = data.data;
@@ -452,23 +492,12 @@ export class Model {
         track.last = at;
         return;
       }
-      case "niwa.invocation.state": {
-        const data = InvocationState.safeParse(row.data);
-        const track = data.success ? this.ofInvocation(data.data.invocation) : undefined;
+      case "workflow.step.resolved": {
+        const data = StepResolved.safeParse(row.data);
+        const track = data.success ? this.known(runSubject(data.data.run)) : undefined;
         if (track === undefined || !data.success) return;
-        track.invocationState = data.data.state;
-        track.last = at;
-        if (data.data.state === "running") track.pause = undefined;
-        // An invocation that is done is the end of the run, unless the run waits for its script to be revised.
-        if (data.data.state === "done" && track.pause?.cancelOnly !== true) this.end(track.subject);
-        return;
-      }
-      case "niwa.invocation.resolved": {
-        const data = OfInvocation.safeParse(row.data);
-        const track = data.success ? this.ofInvocation(data.data.invocation) : undefined;
-        if (track === undefined) return;
-        // A retry, a skip or a cancel answers the pause of the invocation.
-        track.pause = undefined;
+        // A retry, skip, or recheck answers the pause of the run.
+        if (data.data.choice !== "cancel") track.pause = undefined;
         track.last = at;
         return;
       }
@@ -479,7 +508,9 @@ export class Model {
         const subject =
           from?.kind === "session" && from.harness !== undefined && from.id !== undefined
             ? trySessionSubject(from.harness, from.id)
-            : this.ofActor(row)?.subject;
+            : from?.kind === "client" && from.id !== undefined && from.id.startsWith("run:")
+              ? tryRunSubject(from.id.slice("run:".length))
+              : this.ofActor(row)?.subject;
         const track = subject === undefined ? undefined : this.tracks.get(subject);
         if (subject === undefined) return;
         this.requests.set(data.data.id, subject);
@@ -503,12 +534,10 @@ export class Model {
       case "timer.sleep.requested": {
         const data = OfKey.safeParse(row.data);
         if (!data.success) return;
-        // The key of a sleep is the invocation and the sleeping place: `<invocation>:<place>`.
-        const invocation = actorRunId(row.actor) ?? data.data.key.split(":")[0];
-        const track = invocation === undefined ? undefined : this.ofInvocation(invocation);
+        const run = actorRunId(row.actor) ?? data.data.key.split(":")[0];
+        const track = run === undefined ? undefined : this.known(runSubject(run));
         if (track === undefined) return;
         this.sleeps.set(data.data.key, track.subject);
-        track.timers.add(data.data.key);
         return;
       }
       case "timer.slept": {
@@ -518,7 +547,6 @@ export class Model {
         this.sleeps.delete(data.data.key);
         const track = subject === undefined ? undefined : this.tracks.get(subject);
         if (track === undefined) return;
-        track.timers.delete(data.data.key);
         track.last = at;
         return;
       }
@@ -599,30 +627,28 @@ export class Model {
     if (!track.started) return track.base === "idle" ? "idle" : undefined;
     // A deadline that was reached pauses the run from that moment; a pause someone asked for, when the run reaches a boundary.
     if (track.manual?.deadline === true) return "waiting-human";
-    if (track.pause !== undefined || track.invocationState === "paused") return "waiting-human";
-    if (track.manual !== undefined && track.invocationState === "waiting") return "waiting-human";
-    if (track.invocationState !== "waiting") return undefined;
+    if (track.pause !== undefined) return "waiting-human";
     if (person) return "waiting-human";
-    return this.sleeping(track) ? "sleeping" : "waiting-event";
-  }
 
-  /**
-   * Whether the run waits for a moment: a sleep of its own is open with its wake not yet come, and no wait for a record
-   * is. A wait with a timeout arms the same wake as a sleep, but a record can end it, and a wake left over from a wait
-   * that a record ended is not what a later wait waits for.
-   */
-  private sleeping(track: Track): boolean {
-    let asleep = false;
-    for (const [key, action] of track.steps) {
-      if (action === SCRIPT_WAIT_ACTION) return false;
-      if (action === WAIT_ACTION && track.invocation !== undefined && track.timers.has(`${track.invocation}:${key}`)) asleep = true;
+    let hasWork = false;
+    let hasEventWait = false;
+    let hasSleep = false;
+    for (const step of track.steps.values()) {
+      if (step.kind === "work") hasWork = true;
+      else if (step.kind === "wait-event") hasEventWait = true;
+      else hasSleep = true;
     }
-    return asleep;
+
+    if (track.manual !== undefined && !hasWork) return "waiting-human";
+    if (hasWork) return undefined;
+    if (asked || hasEventWait) return "waiting-event";
+    if (hasSleep) return "sleeping";
+    return undefined;
   }
 
   private create(subject: Subject, kind: Track["kind"], at: number): Track | undefined {
     if (this.gone.has(subject)) return undefined;
-    const track: Track = { subject, kind, base: "idle", managed: false, shown: "idle", since: at, last: at, started: kind === "session", asked: new Map(), steps: new Map(), timers: new Set(), shields: new Map() };
+    const track: Track = { subject, kind, base: "idle", managed: false, shown: "idle", since: at, last: at, started: kind === "session", asked: new Map(), steps: new Map(), shields: new Map() };
     this.tracks.set(subject, track);
     return track;
   }
@@ -640,35 +666,25 @@ export class Model {
     return this.tracks.get(subject);
   }
 
-  /** The track of the run a record is about, unless an invocation other than the run's current one wrote it. */
+  /** The track of the run a record is about, unless another run wrote it. */
   private attemptOf(row: StoredRecord, run: string): Track | undefined {
     const track = this.tracks.get(runSubject(run));
     if (track === undefined) return undefined;
-    const actorInv = actorRunId(row.actor);
-    if (actorInv !== undefined && track.invocation !== undefined && actorInv !== track.invocation) return undefined;
+    const actorRun = actorRunId(row.actor);
+    if (actorRun !== undefined && actorRun !== run) return undefined;
     return track;
   }
 
-  private ofInvocation(invocation: string): Track | undefined {
-    const subject = this.byInvocation.get(invocation);
-    const track = subject === undefined ? undefined : this.tracks.get(subject);
-    return track?.invocation === invocation ? track : undefined;
-  }
-
-  /** The invocation a run was in is over for it: what it said is not read for the run any more. */
+  /** Clear open steps and timers for a run attempt before starting fresh. */
   private release(track: Track): void {
-    if (track.invocation !== undefined) this.byInvocation.delete(track.invocation);
-    track.invocation = undefined;
-    track.invocationState = undefined;
     track.steps.clear();
-    track.timers.clear();
     for (const [key, owner] of this.sleeps) if (owner === track.subject) this.sleeps.delete(key);
   }
 
   /** The run whose actor wrote a record, when one did. */
   private ofActor(row: StoredRecord): Track | undefined {
-    const actorInv = actorRunId(row.actor);
-    return actorInv === undefined ? undefined : this.ofInvocation(actorInv);
+    const run = actorRunId(row.actor);
+    return run === undefined ? undefined : this.tracks.get(runSubject(run));
   }
 
   private become(track: Track, base: Base, at: number): void {
@@ -685,10 +701,8 @@ export class Model {
   }
 
   private end(subject: Subject): void {
-    const track = this.tracks.get(subject);
     this.tracks.delete(subject);
     this.gone.add(subject);
-    if (track?.invocation !== undefined) this.byInvocation.delete(track.invocation);
     for (const [key, owner] of this.requests) if (owner === subject) this.requests.delete(key);
     for (const [key, owner] of this.sleeps) if (owner === subject) this.sleeps.delete(key);
   }

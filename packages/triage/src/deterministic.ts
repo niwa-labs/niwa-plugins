@@ -20,10 +20,7 @@ export const TRIAGE_SOURCES: readonly string[] = [
   "workflow.run.*",
   "workflow.scope.*",
   "workflow.phase.*",
-  "niwa.step.intent",
-  "niwa.step.outcome",
-  "niwa.invocation.state",
-  "niwa.invocation.resolved",
+  "workflow.step.*",
 ];
 
 /** Error thrown when a caller passes a subject that cannot be resolved to a session or run. */
@@ -135,13 +132,17 @@ const RunFinishedRow = z.object({
   run: z.string().min(1),
   outcome: z.object({ status: z.string(), error: z.object({ code: z.string().optional(), message: z.string().optional() }).optional() }).passthrough(),
 });
-const StepIntentRow = z.object({ invocation: z.string(), key: z.string(), action: z.string() });
-const StepOutcomeRow = z.object({
-  invocation: z.string(),
+const StepStartedRow = z.object({ run: z.string().min(1), key: z.string(), action: z.string() });
+const StepSettledRow = z.object({
+  run: z.string().min(1),
   key: z.string(),
-  status: z.string().optional(),
-  error: z.object({ name: z.string().optional(), message: z.string().optional() }).passthrough().optional(),
+  outcome: z.object({
+    status: z.string(),
+    error: z.string().optional(),
+    reason: z.string().optional(),
+  }).passthrough(),
 });
+const StepResolvedRow = z.object({ run: z.string().min(1), choice: z.string().optional() });
 
 function formatHint(hint: z.infer<typeof DenialHintRow>): string {
   const parts = [hint.kind];
@@ -690,7 +691,6 @@ function analyzeRun(
   rows: readonly StoredRecord[],
   opts: { trigger: TriageTrigger; reason?: string; now: number },
 ): DeterministicAnalysis {
-  let invocationId: string | undefined;
   let finishedOutcome: { status: string; message?: string } | undefined;
   let latestPause: EvidencePacket["latestPause"] | undefined;
   let manualPause: { id: string; deadline: boolean } | undefined;
@@ -755,27 +755,28 @@ function analyzeRun(
       continue;
     }
 
-    if (type === "niwa.invocation.resolved" && invocationId !== undefined) {
-      const inv = (row.data as { invocation?: string }).invocation;
-      if (inv === invocationId) {
-        latestPause = undefined;
-        timeline.push("pause resolved");
+    if (type === "workflow.step.resolved") {
+      const data = StepResolvedRow.safeParse(row.data);
+      if (data.success && data.data.run === target.runId) {
+        if (data.data.choice !== "cancel") latestPause = undefined;
+        timeline.push(`pause resolved${data.data.choice ? ` (${data.data.choice})` : ""}`);
       }
       continue;
     }
 
-    if (type === "niwa.step.intent" && invocationId !== undefined) {
-      const data = StepIntentRow.safeParse(row.data);
-      if (data.success && data.data.invocation === invocationId) {
+    if (type === "workflow.step.started") {
+      const data = StepStartedRow.safeParse(row.data);
+      if (data.success && data.data.run === target.runId) {
         timeline.push(`step ${data.data.key}: ${data.data.action}`);
       }
       continue;
     }
 
-    if (type === "niwa.step.outcome" && invocationId !== undefined) {
-      const data = StepOutcomeRow.safeParse(row.data);
-      if (data.success && data.data.invocation === invocationId && data.data.error?.message) {
-        stepErrors.push(`${data.data.key}: ${truncate(data.data.error.message, 220)}`);
+    if (type === "workflow.step.settled") {
+      const data = StepSettledRow.safeParse(row.data);
+      if (data.success && data.data.run === target.runId) {
+        const message = data.data.outcome.error ?? (data.data.outcome.status === "denied" ? data.data.outcome.reason : undefined);
+        if (message) stepErrors.push(`${data.data.key}: ${truncate(message, 220)}`);
       }
       continue;
     }

@@ -29,8 +29,8 @@ function row(type: string, data: unknown, at: number, actor: Caller = HOST): Sto
   };
 }
 
-function handler(invocation: string): Caller {
-  return { kind: "client", id: invocation as never, principal: principalOf("run", invocation) };
+function runActor(runId: string): Caller {
+  return { kind: "client", id: runId as never, principal: principalOf("run", runId) };
 }
 
 function modelOf(rows: StoredRecord[], floor = 0): Model {
@@ -238,10 +238,18 @@ describe("sessions the history also follows", () => {
 
 describe("runs", () => {
   const run = runSubject("run-1");
-  const inv = handler("inv-1");
-  const started = (at = 0) => [row("workflow.run.requested", { run: "run-1", file: "f.ts" }, at), row("workflow.run.started", { run: "run-1", file: "f.ts" }, at, inv)];
-  const intent = (key: string, input: unknown, at: number, action = "git.status") =>
-    row("niwa.step.intent", { invocation: "inv-1", key, action, input, operationId: `op-${key}` }, at);
+  const actor = runActor("run-1");
+  const started = (at = 0) => [row("workflow.run.requested", { run: "run-1", file: "f.ts" }, at), row("workflow.run.started", { run: "run-1", file: "f.ts" }, at, actor)];
+  const stepStarted = (
+    key: string,
+    input: unknown,
+    at: number,
+    action = "git.status",
+    wait?: { kind: string; sources?: Array<{ kind: string }> },
+  ) =>
+    row("workflow.step.started", { run: "run-1", key, attempt: 1, action, input, inputHash: `h-${key}`, operationId: `op-${key}`, ...(wait === undefined ? {} : { wait }) }, at);
+  const stepSettled = (key: string, at: number) =>
+    row("workflow.step.settled", { run: "run-1", key, attempt: 1, settledSeq: 1, outcome: { status: "completed", value: null } }, at);
 
   test("a run asked for and not started is idle", () => {
     const model = modelOf([row("workflow.run.requested", { run: "run-1", file: "f.ts" }, 0)]);
@@ -249,114 +257,123 @@ describe("runs", () => {
   });
 
   test("a started run is working, and stuck when its steps stop for too long", () => {
-    const model = modelOf([...started(), intent("a", 1, MINUTE)]);
+    const model = modelOf([...started(), stepStarted("a", 1, MINUTE)]);
     expect(model.readingOf(run, 5 * MINUTE)).toMatchObject({ state: "working", last: MINUTE });
     expect(model.readingOf(run, 11 * MINUTE)).toEqual({ subject: run, state: "stuck", kind: "silent", since: 11 * MINUTE, last: MINUTE });
   });
 
   test("a run suspended on a record waits for an event; on a timer it sleeps; on a question it waits for a person", () => {
-    const model = modelOf([...started(), row("niwa.invocation.state", { invocation: "inv-1", state: "waiting" }, MINUTE)]);
+    const model = modelOf([
+      ...started(),
+      stepStarted("w1", { type: "x.done" }, MINUTE, "workflow.script.wait", { kind: "record" }),
+    ]);
     expect(model.readingOf(run, 60 * MINUTE)).toMatchObject({ state: "waiting-event" });
+    model.apply(stepSettled("w1", 2 * MINUTE));
 
-    model.apply(intent("nap", null, 2 * MINUTE, "niwa.wait"));
-    model.apply(row("timer.sleep.requested", { at: 90 * MINUTE, key: "inv-1:nap" }, 2 * MINUTE, inv));
+    model.apply(stepStarted("nap", null, 2 * MINUTE, "workflow.script.sleep", { kind: "timer" }));
     expect(model.readingOf(run, 60 * MINUTE)).toMatchObject({ state: "sleeping" });
-    model.apply(row("timer.slept", { key: "inv-1:nap" }, 90 * MINUTE));
-    model.apply(row("niwa.step.outcome", { invocation: "inv-1", key: "nap", outcome: {} }, 90 * MINUTE));
+    model.apply(stepSettled("nap", 90 * MINUTE));
+    model.apply(stepStarted("w2", { type: "y.done" }, 90 * MINUTE, "workflow.script.wait", { kind: "record" }));
     expect(model.readingOf(run, 91 * MINUTE)).toMatchObject({ state: "waiting-event" });
 
-    model.apply(row("request.created", { id: "req-9", to: { kind: "owner" } }, 92 * MINUTE, inv));
+    model.apply(row("request.created", { id: "req-9", to: { kind: "owner" } }, 92 * MINUTE, actor));
     expect(model.readingOf(run, 120 * MINUTE)).toMatchObject({ state: "waiting-human" });
     model.apply(row("request.expired", { id: "req-9" }, 121 * MINUTE));
-    model.apply(row("niwa.invocation.state", { invocation: "inv-1", state: "running" }, 121 * MINUTE));
+    model.apply(stepSettled("w2", 121 * MINUTE));
     expect(model.readingOf(run, 122 * MINUTE)).toMatchObject({ state: "working" });
   });
 
   test("a wait with a timeout waits for an event, and a timer left behind does not make a later wait a sleep", () => {
-    const outcome = (key: string, at: number) => row("niwa.step.outcome", { invocation: "inv-1", key, outcome: {} }, at);
     const model = modelOf([
       ...started(),
-      intent("w1", { type: "x.done", place: "inv-1:w1" }, MINUTE, "workflow.script.wait"),
-      row("timer.sleep.requested", { at: 90 * MINUTE, key: "inv-1:w1" }, MINUTE, inv),
-      row("niwa.invocation.state", { invocation: "inv-1", state: "waiting" }, MINUTE),
+      stepStarted("w1", { type: "x.done" }, MINUTE, "workflow.script.wait", { kind: "record" }),
+      row("timer.sleep.requested", { at: 90 * MINUTE, key: "run-1:w1" }, MINUTE, actor),
     ]);
     expect(model.readingOf(run, 30 * MINUTE)).toMatchObject({ state: "waiting-event" });
     // The record came before the timer ran out; its timer is still armed when the run waits again.
-    model.apply(outcome("w1", 2 * MINUTE));
-    model.apply(row("niwa.invocation.state", { invocation: "inv-1", state: "running" }, 2 * MINUTE));
-    model.apply(intent("w2", { type: "y.done" }, 3 * MINUTE, "workflow.script.wait"));
-    model.apply(row("niwa.invocation.state", { invocation: "inv-1", state: "waiting" }, 3 * MINUTE));
+    model.apply(stepSettled("w1", 2 * MINUTE));
+    model.apply(stepStarted("w2", { type: "y.done" }, 3 * MINUTE, "workflow.script.wait", { kind: "record" }));
     expect(model.readingOf(run, 30 * MINUTE)).toMatchObject({ state: "waiting-event" });
   });
 
   test("a sleep that is cancelled with its branch is no longer what the run waits for", () => {
     const model = modelOf([
       ...started(),
-      intent("nap", null, MINUTE, "niwa.wait"),
-      row("timer.sleep.requested", { at: 90 * MINUTE, key: "inv-1:nap" }, MINUTE, inv),
-      intent("w", { type: "x.done" }, MINUTE, "workflow.script.wait"),
-      row("niwa.step.cancelled", { invocation: "inv-1", prefixes: ["w"], reason: "enough" }, 2 * MINUTE),
-      row("niwa.invocation.state", { invocation: "inv-1", state: "waiting" }, 2 * MINUTE),
+      stepStarted("nap", null, MINUTE, "workflow.script.sleep", { kind: "timer" }),
+      stepStarted("w", { type: "x.done" }, MINUTE, "workflow.script.wait", { kind: "record" }),
+      row("workflow.step.stopped", { run: "run-1", prefixes: ["w"], reason: "enough" }, 2 * MINUTE),
     ]);
     expect(model.readingOf(run, 30 * MINUTE)).toMatchObject({ state: "sleeping" });
   });
 
+  test("wait.any sleeps only when every source is a timer, and waits for an event otherwise", () => {
+    const timerOnly = modelOf([
+      ...started(),
+      stepStarted("any-timer", null, MINUTE, "workflow.wait.any", { kind: "any", sources: [{ kind: "timer" }] }),
+    ]);
+    expect(timerOnly.readingOf(run, 30 * MINUTE)).toMatchObject({ state: "sleeping" });
+
+    const mixed = modelOf([
+      ...started(),
+      stepStarted("any-mixed", null, MINUTE, "workflow.wait.any", { kind: "any", sources: [{ kind: "timer" }, { kind: "event" }] }),
+    ]);
+    expect(mixed.readingOf(run, 30 * MINUTE)).toMatchObject({ state: "waiting-event" });
+  });
+
   test("a run that asked a session waits for an event; one that asked the owner waits for a person", () => {
-    const model = modelOf([...started(), row("niwa.invocation.state", { invocation: "inv-1", state: "waiting" }, MINUTE)]);
-    model.apply(row("request.created", { id: "req-s", to: { kind: "session", harness: "codex", id: "x1" } }, 2 * MINUTE, inv));
+    const model = modelOf([...started()]);
+    model.apply(row("request.created", { id: "req-s", to: { kind: "session", harness: "codex", id: "x1" } }, 2 * MINUTE, actor));
     expect(model.readingOf(run, 30 * MINUTE)).toMatchObject({ state: "waiting-event" });
-    model.apply(row("request.created", { id: "req-o", to: { kind: "owner" } }, 3 * MINUTE, inv));
+    model.apply(row("request.created", { id: "req-o", to: { kind: "owner" } }, 3 * MINUTE, actor));
     expect(model.readingOf(run, 30 * MINUTE)).toMatchObject({ state: "waiting-human" });
   });
 
-  const state = (value: string, at: number, invocation = "inv-1") => row("niwa.invocation.state", { invocation, state: value }, at);
-  const resolved = (at: number, choice = "retry") => row("niwa.invocation.resolved", { invocation: "inv-1", key: "a", choice }, at);
+  const resolved = (at: number, choice = "retry") => row("workflow.step.resolved", { run: "run-1", key: "a", attempt: 1, choice }, at);
 
   test("a run paused on an error waits for a person until the answer, whichever it is", () => {
-    const paused = [...started(), row("workflow.run.paused", { run: "run-1", reason: "a step failed", key: "a", choices: ["retry", "skip", "cancel"] }, MINUTE, inv), state("paused", MINUTE)];
+    const paused = [...started(), row("workflow.run.paused", { run: "run-1", reason: "a step failed", key: "a", choices: ["retry", "skip", "cancel"] }, MINUTE, actor)];
     const model = modelOf(paused);
     expect(model.readingOf(run, 60 * MINUTE)).toMatchObject({ state: "waiting-human" });
-    // A retry or a skip is an answer of the core; no `workflow.run.continued` comes with it.
     model.apply(resolved(61 * MINUTE));
-    model.apply(state("running", 61 * MINUTE));
     expect(model.readingOf(run, 62 * MINUTE)).toMatchObject({ state: "working" });
   });
 
   test("a run cancelled from a pause is over, and one that waits for its script to be revised is not", () => {
-    const failed = [...started(), row("workflow.run.paused", { run: "run-1", reason: "a step failed", key: "a", choices: ["retry", "skip", "cancel"] }, MINUTE, inv), state("paused", MINUTE)];
-    const cancelled = modelOf([...failed, resolved(2 * MINUTE, "cancel"), state("done", 2 * MINUTE)]);
+    const failed = [...started(), row("workflow.run.paused", { run: "run-1", reason: "a step failed", key: "a", choices: ["retry", "skip", "cancel"] }, MINUTE, actor)];
+    const cancelled = modelOf([...failed, resolved(2 * MINUTE, "cancel"), row("workflow.run.finished", { run: "run-1", outcome: { status: "cancelled" } }, 2 * MINUTE)]);
     expect(cancelled.readings(3 * MINUTE)).toEqual([]);
 
-    const edited = modelOf([...started(), row("workflow.run.paused", { run: "run-1", reason: "the script was edited", choices: ["cancel"] }, MINUTE, inv), state("done", MINUTE)]);
+    const edited = modelOf([...started(), row("workflow.run.paused", { run: "run-1", reason: "the script was edited", choices: ["cancel"] }, MINUTE, actor)]);
     expect(edited.readingOf(run, 60 * MINUTE)).toMatchObject({ state: "waiting-human" });
   });
 
-  test("a revised run starts clean: the pause of the attempt before does not carry over", () => {
-    const model = modelOf([...started(), row("workflow.run.paused", { run: "run-1", reason: "the script was edited", choices: ["cancel"] }, MINUTE, inv), state("done", MINUTE)]);
-    model.apply(row("workflow.run.requested", { run: "run-1", file: "f.ts" }, 2 * MINUTE));
-    expect(model.readingOf(run, 3 * MINUTE)).toMatchObject({ state: "idle" });
-    const next = handler("inv-2");
-    model.apply(row("workflow.run.started", { run: "run-1", file: "f.ts" }, 4 * MINUTE, next));
-    expect(model.readingOf(run, 5 * MINUTE)).toMatchObject({ state: "working" });
-    // What the first attempt's invocation writes afterwards is not the new attempt's.
-    model.apply(state("paused", 6 * MINUTE));
-    model.apply(row("workflow.run.paused", { run: "run-1", reason: "late" }, 6 * MINUTE, inv));
-    expect(model.readingOf(run, 7 * MINUTE)).toMatchObject({ state: "working" });
+  test("a superseded run ends and its replacement starts clean", () => {
+    const run2 = runSubject("run-2");
+    const actor2 = runActor("run-2");
+    const model = modelOf([...started(), row("workflow.run.paused", { run: "run-1", reason: "the script was edited", choices: ["cancel"] }, MINUTE, actor)]);
+    model.apply(row("workflow.run.superseded", { run: "run-1", by: "run-2", reason: "revised" }, 2 * MINUTE));
+    model.apply(row("workflow.run.requested", { run: "run-2", file: "f.ts" }, 2 * MINUTE));
+    expect(model.readingOf(run, 3 * MINUTE)).toBeUndefined();
+    expect(model.readingOf(run2, 3 * MINUTE)).toMatchObject({ state: "idle" });
+    model.apply(row("workflow.run.started", { run: "run-2", file: "f.ts" }, 4 * MINUTE, actor2));
+    expect(model.readingOf(run2, 5 * MINUTE)).toMatchObject({ state: "working" });
+    // Late records from the superseded run's actor do not affect the new run.
+    model.apply(row("workflow.run.paused", { run: "run-2", reason: "late" }, 6 * MINUTE, actor));
+    expect(model.readingOf(run2, 7 * MINUTE)).toMatchObject({ state: "working" });
   });
 
   test("a pause someone asked for holds the run at its next boundary, and only the matching continue releases it", () => {
-    const begun = [...started(), intent("a", 1, 30_000)];
+    const begun = [...started(), stepStarted("a", 1, 30_000)];
     const pause = row("workflow.run.pause-requested", { run: "run-1" }, MINUTE);
     const model = modelOf([...begun, pause]);
-    // Not yet at a boundary: the run goes on.
+    // Not yet at a boundary: the run goes on while step "a" is in flight.
     expect(model.readingOf(run, 2 * MINUTE)).toMatchObject({ state: "working" });
-    model.apply(state("waiting", 3 * MINUTE));
+    model.apply(stepSettled("a", 3 * MINUTE));
     expect(model.readingOf(run, 60 * MINUTE)).toMatchObject({ state: "waiting-human" });
     // Another pause's release (a hold shares the record) does not free it.
     model.apply(row("workflow.run.continued", { run: "run-1", pause: "some-hold" }, 4 * MINUTE));
     expect(model.readingOf(run, 60 * MINUTE)).toMatchObject({ state: "waiting-human" });
     model.apply(row("workflow.run.continued", { run: "run-1", pause: String(pause.id) }, 5 * MINUTE));
-    model.apply(state("running", 5 * MINUTE));
     expect(model.readingOf(run, 6 * MINUTE)).toMatchObject({ state: "working" });
   });
 
@@ -371,71 +388,70 @@ describe("runs", () => {
 
   test("the same step six times in a row is a loop; another step or a moved head ends it", () => {
     const rows = [...started()];
-    for (let n = 1; n <= 6; n += 1) rows.push(intent(`k${n}`, { repo: "r" }, n * 1000));
+    for (let n = 1; n <= 6; n += 1) rows.push(stepStarted(`k${n}`, { repo: "r" }, n * 1000));
     const model = modelOf(rows);
     expect(model.readingOf(run, 7000)).toEqual({ subject: run, state: "looping", kind: "looping", since: 1000, last: 6000 });
 
-    model.apply(row("git.head.moved", { repo: "r", head: "h2" }, 8000, inv));
+    model.apply(row("git.head.moved", { repo: "r", head: "h2" }, 8000, actor));
     expect(model.readingOf(run, 9000)?.state).toBe("working");
 
-    const other = modelOf([...rows.slice(0, 5), intent("odd", { repo: "x" }, 6000), intent("k7", { repo: "r" }, 7000)]);
+    const other = modelOf([...rows.slice(0, 5), stepStarted("odd", { repo: "x" }, 6000), stepStarted("k7", { repo: "r" }, 7000)]);
     expect(other.readingOf(run, 8000)?.state).toBe("working");
   });
 
-  test("the steps the bridge adds around a call do not hide a loop of the calls", () => {
+  test("internal coordination steps do not hide a loop of the calls", () => {
     const rows = [...started()];
     for (let n = 1; n <= 6; n += 1) {
-      rows.push(intent(`k${n}~auth`, { verb: "call", name: "git.status" }, n * 1000, "workflow.authorize"), intent(`k${n}`, { repo: "r" }, n * 1000 + 1));
+      rows.push(stepStarted(`k${n}~auth`, { verb: "call", name: "git.status" }, n * 1000, "workflow.authorize"), stepStarted(`k${n}`, { repo: "r" }, n * 1000 + 1));
     }
     expect(modelOf(rows).readingOf(run, 7000)).toEqual({ subject: run, state: "looping", kind: "looping", since: 1001, last: 6001 });
     // They are signs of life all the same.
-    const lone = modelOf([...started(), intent("k1~auth", { verb: "call", name: "x" }, 5 * MINUTE, "workflow.authorize")]);
+    const lone = modelOf([...started(), stepStarted("k1~auth", { verb: "call", name: "x" }, 5 * MINUTE, "workflow.authorize")]);
     expect(lone.readingOf(run, 6 * MINUTE)).toMatchObject({ state: "working", last: 5 * MINUTE });
   });
 
-  test("a loop of the same sleep is not counted by the clock and the arming around it", () => {
+  test("a loop of the same sleep is not counted as looping", () => {
     const rows = [...started()];
     for (let n = 1; n <= 6; n += 1) {
       rows.push(
-        intent(`nap${n}~now`, null, n * 1000, "niwa.now"),
-        intent(`nap${n}~arm`, { at: n * 5000, key: `inv-1:nap${n}` }, n * 1000, "timer.sleep.request"),
-        intent(`nap${n}`, null, n * 1000, "niwa.wait"),
+        stepStarted(`nap${n}`, { durationMs: 5000 }, n * 1000, "workflow.script.sleep", { kind: "timer" }),
+        stepSettled(`nap${n}`, n * 1000 + 500),
       );
     }
     expect(modelOf(rows).readingOf(run, 7000)).toMatchObject({ state: "working" });
   });
 
-  test("a line the run wrote to its log is a sign of life, a line of an attempt before is not", () => {
-    const model = modelOf([...started(), intent("a", 1, 0), row("workflow.run.log", { run: "run-1", text: "halfway" }, 9 * MINUTE + 50_000, inv)]);
+  test("a line the run wrote to its log is a sign of life, a line of another run actor is not", () => {
+    const model = modelOf([...started(), stepStarted("a", 1, 0), row("workflow.run.log", { run: "run-1", text: "halfway" }, 9 * MINUTE + 50_000, actor)]);
     expect(model.readingOf(run, 19 * MINUTE)).toMatchObject({ state: "working", last: 9 * MINUTE + 50_000 });
     expect(model.readingOf(run, 20 * MINUTE)).toMatchObject({ state: "stuck", kind: "silent" });
-    model.apply(row("workflow.run.log", { run: "run-1", text: "late" }, 15 * MINUTE, handler("inv-0")));
+    model.apply(row("workflow.run.log", { run: "run-1", text: "late" }, 15 * MINUTE, runActor("run-0")));
     expect(model.readingOf(run, 20 * MINUTE)).toMatchObject({ last: 9 * MINUTE + 50_000 });
   });
 
   test("a phase the script enters or leaves is progress: a loop before it is over", () => {
     const rows = [...started()];
-    for (let n = 1; n <= 6; n += 1) rows.push(intent(`k${n}`, { repo: "r" }, n * 1000));
+    for (let n = 1; n <= 6; n += 1) rows.push(stepStarted(`k${n}`, { repo: "r" }, n * 1000));
     const model = modelOf(rows);
     expect(model.readingOf(run, 7000)?.state).toBe("looping");
-    model.apply(row("workflow.phase.entered", { run: "run-1", branch: "", phase: "Review" }, 8000, inv));
+    model.apply(row("workflow.phase.entered", { run: "run-1", branch: "", phase: "Review" }, 8000, actor));
     expect(model.readingOf(run, 9000)).toMatchObject({ state: "working", last: 8000 });
-    for (let n = 7; n <= 12; n += 1) model.apply(intent(`k${n}`, { repo: "r" }, n * 1000));
+    for (let n = 7; n <= 12; n += 1) model.apply(stepStarted(`k${n}`, { repo: "r" }, n * 1000));
     expect(model.readingOf(run, 13_000)?.state).toBe("looping");
-    model.apply(row("workflow.phase.left", { run: "run-1", branch: "" }, 14_000, inv));
+    model.apply(row("workflow.phase.left", { run: "run-1", branch: "" }, 14_000, actor));
     expect(model.readingOf(run, 15_000)).toMatchObject({ state: "working", last: 14_000 });
   });
 
   test("since is when the state last changed: before a wait, inside it, and after it", () => {
     const model = modelOf(started(10));
     expect(model.readingOf(run, 50)).toMatchObject({ state: "working", since: 10 });
-    model.apply(row("niwa.invocation.state", { invocation: "inv-1", state: "waiting" }, 100));
+    model.apply(stepStarted("w1", { type: "x.done" }, 100, "workflow.script.wait", { kind: "record" }));
     expect(model.readingOf(run, 150)).toMatchObject({ state: "waiting-event", since: 100 });
-    model.apply(row("request.created", { id: "req-o", to: { kind: "owner" } }, 120, inv));
+    model.apply(row("request.created", { id: "req-o", to: { kind: "owner" } }, 120, actor));
     expect(model.readingOf(run, 150)).toMatchObject({ state: "waiting-human", since: 120 });
     model.apply(row("request.answered", { id: "req-o", answer: {} }, 180));
     expect(model.readingOf(run, 190)).toMatchObject({ state: "waiting-event", since: 180 });
-    model.apply(row("niwa.invocation.state", { invocation: "inv-1", state: "running" }, 200));
+    model.apply(stepSettled("w1", 200));
     expect(model.readingOf(run, 210)).toMatchObject({ state: "working", since: 200 });
   });
 
@@ -450,24 +466,24 @@ describe("runs", () => {
 
   test("a record read twice is counted once", () => {
     const rows = [...started()];
-    for (let n = 1; n <= 5; n += 1) rows.push(intent(`k${n}`, { repo: "r" }, n * 1000));
+    for (let n = 1; n <= 5; n += 1) rows.push(stepStarted(`k${n}`, { repo: "r" }, n * 1000));
     const model = new Model();
     for (const one of rows) model.apply(one);
     for (const one of rows) model.apply(one);
     expect(model.readingOf(run, 6000)).toMatchObject({ state: "working" });
-    model.apply(intent("k6", { repo: "r" }, 6000));
+    model.apply(stepStarted("k6", { repo: "r" }, 6000));
     expect(model.readingOf(run, 7000)).toMatchObject({ state: "looping" });
   });
 
   test("the input is compared as data, not as text: key order does not hide a loop", () => {
     const rows = [...started()];
-    for (let n = 1; n <= 6; n += 1) rows.push(intent(`k${n}`, n % 2 === 0 ? { a: 1, b: 2 } : { b: 2, a: 1 }, n * 1000));
+    for (let n = 1; n <= 6; n += 1) rows.push(stepStarted(`k${n}`, n % 2 === 0 ? { a: 1, b: 2 } : { b: 2, a: 1 }, n * 1000));
     expect(modelOf(rows).readingOf(run, 7000)?.state).toBe("looping");
   });
 
   const shield = (scope: string, at: number) => row("workflow.scope.opened", { run: "run-1", scope, onExit: "wait", shield: true }, at);
   const cancel = (at: number, except?: string[]) =>
-    row("niwa.step.cancelled", { invocation: "inv-1", prefixes: [""], ...(except === undefined ? {} : { except }), reason: "enough" }, at);
+    row("workflow.step.stopped", { run: "run-1", prefixes: [""], ...(except === undefined ? {} : { except }), reason: "enough" }, at);
 
   test("a cancel that spares a shielded scope makes the run stuck once the grace has passed, until the scope closes", () => {
     const model = modelOf([...started(), shield("safe", 1000), cancel(5000, ["safe"])]);
@@ -497,8 +513,8 @@ describe("runs", () => {
     expect(model.readings(2 * MINUTE)).toEqual([]);
   });
 
-  test("steps of an invocation that is no run of the model's are passed over", () => {
-    const model = modelOf([...started(), row("niwa.step.intent", { invocation: "inv-other", key: "a", action: "x", input: 1 }, 5000)]);
+  test("steps of another run are passed over", () => {
+    const model = modelOf([...started(), row("workflow.step.started", { run: "run-other", key: "a", attempt: 1, action: "x", input: 1, inputHash: "h", operationId: "op" }, 5000)]);
     expect(model.readingOf(run, 6000)).toMatchObject({ last: 0 });
   });
 });
@@ -567,11 +583,12 @@ describe("what the service reads", () => {
       "workflow.run.log",
       "workflow.phase.entered",
       "workflow.phase.left",
-      "niwa.invocation.state",
-      "niwa.invocation.resolved",
-      "niwa.step.intent",
-      "niwa.step.outcome",
-      "niwa.step.cancelled",
+      "workflow.run.superseded",
+      "workflow.step.started",
+      "workflow.step.settled",
+      "workflow.step.reused",
+      "workflow.step.resolved",
+      "workflow.step.stopped",
     ]) {
       expect(selectsType(query, type), type).toBe(true);
     }

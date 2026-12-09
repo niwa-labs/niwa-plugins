@@ -43,20 +43,18 @@ A script waits for or reads them with the data typed, through the builders of `@
 
 The model reads by type name and imports none of the plugins that write them, so it works with whichever are installed:
 `session.started`, `.turn-started`, `.turn-ended`, `.activity`, `.progress`, `.ended`; `history.session.*`;
-`workflow.run.*` (including its log lines and pauses), `workflow.phase.*` and `workflow.scope.*`; the steps, cancels, answers
-and state of the run's invocation (`niwa.step.*`, `niwa.invocation.resolved`, `niwa.invocation.state`); `request.*`;
+`workflow.run.*` (including its log lines and pauses), `workflow.phase.*`, `workflow.scope.*`, and `workflow.step.*`
+(step starts, settlements, stops, and pause resolutions); `request.*`;
 `timer.sleep.requested` and `timer.slept`; and `git.head.moved`, which counts as progress for the session its data names or
-the run whose handler wrote it.
+the run whose client wrote it.
 
 A turn of a session niwa runs is open until `session.turn-ended` or `session.ended`: a quiet transcript (`history.session.paused`)
 or a guessed end from the history does not close it. Only a session that the history alone follows goes idle on a pause, and
-it is dropped when it is unwatched. Activity that names no tool is a sign of life but not a repeated operation, and the steps
-the workflow bridge writes around a call (its permission check, the clock, the arming of a wake) are signs of life that
-neither add to a loop nor break one.
+it is dropped when it is unwatched. Activity that names no tool is a sign of life but not a repeated operation, and internal
+coordination steps or sleeps are signs of life that neither add to a loop nor break one.
 
 A service reads new records on a clock (`tick`, 15 seconds) rather than through `api.on`. Silence is the absence of a
-record, which no handler can be woken by, and a handler is an invocation that writes records of its own for every sign
-of life.
+record, which no handler can be woken by.
 
 ## Cockpit
 
