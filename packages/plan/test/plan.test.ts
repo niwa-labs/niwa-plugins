@@ -219,6 +219,24 @@ async function withDirectReplay(
         found.get(name)?.run(input, {
           operationId: operation as OperationId,
           caller: { kind: "host" },
+          db: {
+            ...niwa.db,
+            transaction: (fn: (tx: unknown) => unknown) =>
+              niwa.db.transaction((inner) =>
+                fn(
+                  Object.create(inner, {
+                    emit: {
+                      value: (type: { name: string }, data: unknown) => {
+                        emitted.push({ type: type.name, data });
+                        return {} as StoredRecord;
+                      },
+                      enumerable: true,
+                    },
+                    emitAll: { value: () => [], enumerable: true },
+                  }),
+                ) as never,
+              ),
+          },
           emit: async (type: { name: string }, data: unknown) => {
             emitted.push({ type: type.name, data });
             return {} as StoredRecord;

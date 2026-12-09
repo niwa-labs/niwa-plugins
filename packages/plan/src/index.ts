@@ -163,21 +163,21 @@ export function plan(): Plugin {
         effect: "record",
         world: "niwa",
         idempotent: true,
-        run: async (input, ctx) => {
-          const db = requireDb(api.db);
+        run: (input, ctx) => {
+          requireDb(api.db);
           const now = Math.trunc(clock());
           const contentHash = contentOf(input);
           const itemsJson = JSON.stringify(input.items);
           const openCount = input.items.filter((item) => item.state === "open").length;
 
-          const outcome = db.transaction((tx) => {
+          return ctx.db.transaction((tx) => {
             const prior = tx
               .select()
               .from(planOperationsTable)
               .where(eq(planOperationsTable.operationId, String(ctx.operationId)))
               .get();
             if (prior !== undefined && prior.of === input.of) {
-              return { kind: "replay" as const, of: prior.of, rev: prior.rev, revised: prior.revised !== 0 };
+              return { of: prior.of, rev: prior.rev, revised: prior.revised !== 0 };
             }
 
             const head = tx.select().from(plansTable).where(eq(plansTable.of, input.of)).get();
@@ -188,14 +188,23 @@ export function plan(): Plugin {
             }
 
             if (head !== undefined && head.contentHash === contentHash) {
+              tx.emit(PlanUnchanged, { of: input.of, basedOn });
               tx.insert(planOperationsTable)
                 .values({ operationId: String(ctx.operationId), of: input.of, rev, revised: 0 })
                 .onConflictDoNothing()
                 .run();
-              return { kind: "unchanged" as const, of: input.of, basedOn, rev };
+              return { of: input.of, rev, revised: false };
             }
 
             const nextRev = basedOn + 1;
+            tx.emit(PlanRevised, {
+              of: input.of,
+              basedOn,
+              rev: nextRev,
+              ...(input.goal === undefined ? {} : { goal: input.goal }),
+              items: input.items,
+            });
+
             tx.insert(planRevisionsTable)
               .values({
                 of: input.of,
@@ -247,24 +256,8 @@ export function plan(): Plugin {
               .onConflictDoNothing()
               .run();
 
-            return { kind: "revised" as const, of: input.of, basedOn, rev: nextRev };
+            return { of: input.of, rev: nextRev, revised: true };
           });
-
-          if (outcome.kind === "replay") {
-            return { of: outcome.of, rev: outcome.rev, revised: outcome.revised };
-          }
-          if (outcome.kind === "unchanged") {
-            await ctx.emit(PlanUnchanged, { of: outcome.of, basedOn: outcome.basedOn });
-            return { of: outcome.of, rev: outcome.rev, revised: false };
-          }
-          await ctx.emit(PlanRevised, {
-            of: outcome.of,
-            basedOn: outcome.basedOn,
-            rev: outcome.rev,
-            ...(input.goal === undefined ? {} : { goal: input.goal }),
-            items: input.items,
-          });
-          return { of: outcome.of, rev: outcome.rev, revised: true };
         },
       }),
     );

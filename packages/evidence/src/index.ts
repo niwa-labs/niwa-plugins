@@ -23,7 +23,7 @@ import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { CatchableError, action, seq, stableJson } from "@niwa-labs/core";
 import type { Address, Caller, JournalReader, StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
+import type { CallerBinding, DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { Attested, EVIDENCE_TYPES, evidenceAttest, evidenceCovers, evidenceList } from "./records.ts";
 import type { Attestation, Claim, Requirement, Uncovered } from "./records.ts";
@@ -200,11 +200,11 @@ export function coverage(all: readonly Attestation[], requirement: Requirement):
   return { covered: true, by: [last.one.id] };
 }
 
-function insertVerified(db: PluginDb, stored: StoredRecord, bind: CallerBinding): void {
-  if (!db.open || stored.type !== Attested.name) return;
+function insertVerifiedRow(client: DrizzleDb, stored: StoredRecord, bind: CallerBinding): void {
+  if (stored.type !== Attested.name) return;
   const parsed = Attested.schema.safeParse(stored.data);
   if (!parsed.success || !writtenBy(stored.actor, parsed.data.author, bind)) return;
-  db.client
+  client
     .insert(evidenceAttestations)
     .values({
       id: String(stored.id),
@@ -217,6 +217,11 @@ function insertVerified(db: PluginDb, stored: StoredRecord, bind: CallerBinding)
     })
     .onConflictDoNothing()
     .run();
+}
+
+function insertVerified(db: PluginDb, stored: StoredRecord, bind: CallerBinding): void {
+  if (!db.open) return;
+  insertVerifiedRow(db.client, stored, bind);
 }
 
 function queryAttestations(
@@ -283,12 +288,14 @@ export function evidence(options: EvidenceOptions = {}): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        async run(input, ctx) {
+        run(input, ctx) {
           const author = bind(ctx.caller);
           if (author === undefined) throw new EvidenceRefusal("no-author", "an attestation needs an author, and this caller speaks for nobody");
-          const stored = await ctx.emit(Attested, { subject: input.subject, claim: input.claim, author });
-          insertVerified(api.db, stored, bind);
-          return { id: stored.id, author };
+          return ctx.db.transaction((tx) => {
+            const stored = tx.emit(Attested, { subject: input.subject, claim: input.claim, author });
+            insertVerifiedRow(tx.client, stored, bind);
+            return { id: stored.id, author };
+          });
         },
       }),
     );
