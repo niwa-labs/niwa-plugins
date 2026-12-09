@@ -359,7 +359,6 @@ CREATE TABLE IF NOT EXISTS memory_operations (
 );
 `,
     up: ({ sqlite }) => {
-      sqlite.exec("PRAGMA secure_delete = ON;");
       sqlite.exec(`
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_search_fts USING fts5(
   memory UNINDEXED,
@@ -683,7 +682,6 @@ export function physicallyEraseNote(
   atSeq: number,
   whenMs: number,
 ): void {
-  sqlite.exec("PRAGMA secure_delete = ON;");
   const existing = client
     .select()
     .from(memoryNotesTable)

@@ -349,9 +349,6 @@ export function memory(options: MemoryOptions = {}): Plugin {
     let clock: () => number = Date.now;
     api.service((ctx) => {
       clock = () => ctx.now();
-      if (api.db.open) {
-        api.db.sqlite.exec("PRAGMA secure_delete = ON;");
-      }
       return () => {};
     });
 
