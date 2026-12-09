@@ -61,48 +61,31 @@ const Terms = {
   due: Moment.optional(),
 };
 
-type Phase = CommitmentStatus | "new";
-
-/** Check transitions against the last committed status of this promise. */
-function transition(next: CommitmentStatus, ...from: Phase[]) {
-  return { guard: {
-    group: "commitment",
-    key: (data: { id: string; basedOn?: Phase }) => data.id,
-    initial: (): Phase => "new",
-    admit: (phase: Phase, data: { id: string; basedOn?: Phase }) =>
-      from.includes(phase) && (data.basedOn === undefined || data.basedOn === phase)
-        ? undefined : { code: "commitment-closed", reason: `commitment ${data.id} is ${phase}` },
-    fold: (phase: Phase): Phase => next === "kept" && phase === "missed" ? "kept-late" : next,
-  } };
-}
-
 /** A commitment was made: it stands from now on. */
-export const CommitmentMade = record("commitment.made", z.object({ ...Terms, basis: CommitmentBasis }), transition("open", "new", "proposed"));
+export const CommitmentMade = record("commitment.made", z.object({ ...Terms, basis: CommitmentBasis }));
 
 /** An agent proposed a commitment for the owner: it stands only when he confirms it. */
-export const CommitmentProposed = record("commitment.proposed", z.object(Terms), transition("proposed", "new"));
+export const CommitmentProposed = record("commitment.proposed", z.object(Terms));
 
 /** The owner did not confirm a proposed commitment. */
-export const CommitmentDeclined = record("commitment.declined", z.object({ id: CommitmentId, request: RequestId.optional() }), transition("declined", "proposed"));
+export const CommitmentDeclined = record("commitment.declined", z.object({ id: CommitmentId, request: RequestId.optional() }));
 
 /** A commitment came due and was delivered to its agent's inbox. */
-export const CommitmentDelivered = record("commitment.delivered", z.object({ id: CommitmentId, due: Moment, at: Moment }), transition("due", "open"));
+export const CommitmentDelivered = record("commitment.delivered", z.object({ id: CommitmentId, due: Moment, at: Moment }));
 
 /** A commitment was done. */
 export const CommitmentKept = record(
   "commitment.kept",
   z.object({ id: CommitmentId, basedOn: z.enum(["open", "due", "missed"]), by: Address.optional(), note: z.string().min(1).optional() }),
-  transition("kept", "open", "due", "missed"),
 );
 
 /** A commitment was not done by its deadline and the grace after it. */
-export const CommitmentMissed = record("commitment.missed", z.object({ id: CommitmentId, due: Moment, at: Moment }), transition("missed", "open", "due"));
+export const CommitmentMissed = record("commitment.missed", z.object({ id: CommitmentId, due: Moment, at: Moment }));
 
 /** A commitment was cancelled: it is no longer promised. */
 export const CommitmentCancelled = record(
   "commitment.cancelled",
   z.object({ id: CommitmentId, basedOn: z.enum(["open", "due", "proposed"]), by: Address.optional(), reason: z.string().min(1).optional() }),
-  transition("cancelled", "open", "due", "proposed"),
 );
 
 /**
