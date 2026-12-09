@@ -349,6 +349,7 @@ CREATE TABLE IF NOT EXISTS memory_operations (
 );
 `,
     up: ({ sqlite }) => {
+      sqlite.exec("PRAGMA secure_delete = ON;");
       sqlite.exec(`
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_search_fts USING fts5(
   memory UNINDEXED,
@@ -358,6 +359,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_search_fts USING fts5(
   content,
   tokenize = 'unicode61'
 );
+INSERT INTO memory_search_fts(memory_search_fts, rank) VALUES('secure-delete', 1);
 `);
     },
   },
@@ -655,6 +657,7 @@ export function physicallyEraseNote(
   atSeq: number,
   whenMs: number,
 ): void {
+  sqlite.exec("PRAGMA secure_delete = ON;");
   const existing = client
     .select()
     .from(memoryNotesTable)
@@ -707,6 +710,18 @@ export function physicallyEraseNote(
     .run();
   deleteFts(sqlite, memory, "note", note);
   reindexPagesReferencingNote(client, sqlite, memory, note);
+}
+
+/**
+ * Truncate the WAL after an erase commits so earlier frames containing erased plaintext do not linger on disk.
+ * Skips cleanly on `:memory:` or non-WAL connections.
+ */
+export function checkpointAfterErase(sqlite: Database): void {
+  try {
+    sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  } catch {
+    // Non-WAL or in-memory databases do not have a WAL file to truncate.
+  }
 }
 
 /** Read one note as of `at` (or latest when `at` is undefined). */

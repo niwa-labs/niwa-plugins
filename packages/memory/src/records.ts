@@ -73,16 +73,16 @@ const NoteText = z.string().trim().min(1).max(NOTE_TEXT_MAX);
 const NoteDetail = z.string().trim().min(1).max(NOTE_DETAIL_MAX);
 
 /**
- * A note was written. `text` is the conclusion, the part that may leave the memory; `detail` is what
- * backs it and stays home. `by` is who wrote it, which never makes it the owner's word: only a source
- * of `owner` written by the owner is.
+ * A note was written. Plaintext `text` and `detail` live only in `memory_notes` / `memory_note_revisions`
+ * so `memory.erase` can physically remove them without leaving plaintext in the append-only journal.
+ * `by` is who wrote it, which never makes it the owner's word: only a source of `owner` written by the owner is.
  */
 export const NoteWritten = record(
   "memory.note.written",
   z.object({
     memory: MemoryName,
     note: NoteId,
-    text: NoteText,
+    text: NoteText.optional(),
     detail: NoteDetail.optional(),
     about: NoteAbout,
     project: Project.optional(),
@@ -104,12 +104,12 @@ export const NoteCorroborated = record(
 export const NoteConfirmed = record("memory.note.confirmed", z.object({ memory: MemoryName, note: NoteId, by: Address }));
 
 /**
- * A note was corrected: its text (and detail) are these from now on. The new text is a claim of its own: the
- * corrector is its only source, and a place in the top layer earned by the old text is not kept.
+ * A note was corrected. Plaintext `text` and `detail` are updated in `memory_notes` / `memory_note_revisions`
+ * rather than duplicated into the append-only journal so `memory.erase` can wipe every revision cleanly.
  */
 export const NoteCorrected = record(
   "memory.note.corrected",
-  z.object({ memory: MemoryName, note: NoteId, text: NoteText, detail: NoteDetail.optional(), by: TurnAuthor }),
+  z.object({ memory: MemoryName, note: NoteId, text: NoteText.optional(), detail: NoteDetail.optional(), by: TurnAuthor }),
 );
 
 /** A note was taken back: its conclusion no longer holds. It stays in the history, never in an answer. */
@@ -119,8 +119,8 @@ export const NoteRetracted = record(
 );
 
 /**
- * A note was erased: its text is never shown again, nor searched, nor told. The journal is written once,
- * so the record that first held the text is still there; a reader of the memory sees only that it was.
+ * A note was erased: its text and detail are physically deleted from `memory_notes`,
+ * `memory_note_revisions`, and `memory_search_fts` (with SQLite/FTS5 secure-delete and WAL truncation).
  */
 export const NoteErased = record("memory.note.erased", z.object({ memory: MemoryName, note: NoteId, by: TurnAuthor }));
 

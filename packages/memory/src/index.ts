@@ -15,7 +15,7 @@ import { and, asc, desc, eq, inArray } from "drizzle-orm";
 
 import { z } from "zod";
 
-import { action, actionRef, agent as agentAddress, addressText, confirmOptions, isYes, owner, recordId, recordTypeName, seq, stableJson } from "@niwa-labs/core";
+import { action, actionRef, agent as agentAddress, addressText, confirmOptions, isYes, owner, recordId, recordTypeName, stableJson } from "@niwa-labs/core";
 import type { ActionContext, Address, Caller, JournalReader, Step, StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginDb } from "@niwa-labs/plugin";
@@ -31,6 +31,7 @@ import type { Reader } from "./context.ts";
 import {
   MEMORY_MIGRATIONS,
   bumpChanges,
+  checkpointAfterErase,
   countLiveNotes,
   decodeNoteRow,
   deleteFts,
@@ -347,6 +348,9 @@ export function memory(options: MemoryOptions = {}): Plugin {
     let clock: () => number = Date.now;
     api.service((ctx) => {
       clock = () => ctx.now();
+      if (api.db.open) {
+        api.db.sqlite.exec("PRAGMA secure_delete = ON;");
+      }
       return () => {};
     });
 
@@ -552,8 +556,6 @@ export function memory(options: MemoryOptions = {}): Plugin {
             const stored = tx.emit(NoteWritten, {
               memory,
               note,
-              text: input.text,
-              ...(input.detail === undefined ? {} : { detail: input.detail }),
               about: input.about,
               ...(input.project === undefined ? {} : { project: input.project }),
               source: input.source,
@@ -695,8 +697,6 @@ export function memory(options: MemoryOptions = {}): Plugin {
             const stored = tx.emit(NoteCorrected, {
               memory,
               note: input.note,
-              text: input.text,
-              ...(input.detail === undefined ? {} : { detail: input.detail }),
               by,
             });
             const source: NoteSource = by.kind === "owner" ? { kind: "owner" } : { kind: "inferred" };
@@ -797,7 +797,8 @@ export function memory(options: MemoryOptions = {}): Plugin {
         destructive: true,
         run: (input, ctx) => {
           const { memory, by } = reach(ctx, input.memory);
-          return ctx.db.transaction((tx) => {
+          let erased = false;
+          const result = ctx.db.transaction((tx) => {
             const existing = tx
               .select()
               .from(memoryNotesTable)
@@ -808,9 +809,12 @@ export function memory(options: MemoryOptions = {}): Plugin {
               const stored = tx.emit(NoteErased, { memory, note: input.note, by });
               physicallyEraseNote(tx.client, tx.sqlite, memory, input.note, Number(stored.seq), Number(stored.at));
               bumpChanges(tx.client, memory);
+              erased = true;
             }
             return { note: input.note };
           });
+          if (erased) checkpointAfterErase(api.db.sqlite);
+          return result;
         },
       }),
     );
@@ -1150,12 +1154,11 @@ export function memory(options: MemoryOptions = {}): Plugin {
 
     /** The directory the session attached to an agent last works in. */
     const attachedLast = (agent: string): string | undefined => {
-      let cwd: string | undefined;
-      for (const stored of journal().since(seq(0), [recordTypeName(AgentAttached.name)])) {
-        const parsed = AgentAttached.schema.safeParse(stored.data);
-        if (parsed.success && parsed.data.agent === agent) cwd = parsed.data.cwd;
-      }
-      return directoryOf(cwd);
+      const latest = journal()
+        .find({ type: recordTypeName(AgentAttached.name), field: "agent", equals: agent })
+        .at(-1);
+      const parsed = latest === undefined ? undefined : AgentAttached.schema.safeParse(latest.data);
+      return directoryOf(parsed?.success === true ? parsed.data.cwd : undefined);
     };
 
     /**
@@ -1164,7 +1167,11 @@ export function memory(options: MemoryOptions = {}): Plugin {
      */
     const attachedAt = (agent: string, session: string, before: number): string | undefined => {
       let attached: { agent: string; cwd: string } | undefined;
-      for (const stored of journal().since(seq(0), [recordTypeName(AgentAttached.name), recordTypeName(AgentDetached.name)])) {
+      const events = [
+        ...journal().find({ type: recordTypeName(AgentAttached.name), field: "session", equals: session }),
+        ...journal().find({ type: recordTypeName(AgentDetached.name), field: "session", equals: session }),
+      ].sort((a, b) => Number(a.seq) - Number(b.seq));
+      for (const stored of events) {
         if (Number(stored.seq) >= before) break;
         const was = dataAs(stored, AgentAttached);
         if (was !== undefined && was.session === session) attached = { agent: was.agent, cwd: was.cwd };

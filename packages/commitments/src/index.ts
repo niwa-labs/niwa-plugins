@@ -19,14 +19,13 @@ import {
   confirmOptions,
   isYes,
   recordId,
-  seq,
   stableJson,
 } from "@niwa-labs/core";
-import type { ActionContext, Address, RecordId, Seq, Step, StoredRecord } from "@niwa-labs/core";
+import type { ActionContext, Address, RecordId, Step, StoredRecord } from "@niwa-labs/core";
 import { AGENT_BRIEFING, agentNotify } from "@niwa-labs/agent/records";
 import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
-import { REQUEST_TYPES, RequestCancelled, RequestCreated, RequestExpired, fold as foldRequest, requestAsk, requestCancel } from "@niwa-labs/requests/records";
+import { RequestCancelled, RequestCreated, RequestExpired, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/requests/records";
 import { TimerSlept, timerSleepRequest } from "@niwa-labs/timer/records";
 import { fileURLToPath } from "node:url";
 
@@ -675,25 +674,19 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
       }
     });
 
-    /** The question that confirms a proposal, when it was asked before `at` and is still open then. */
-    const openConfirmation = (proposal: RecordId, at: Seq): z.infer<typeof RequestCreated.schema> | undefined => {
-      const reader = journal();
-      const asked = reader?.since(seq(0), [RequestCreated.name]).find((row) => row.seq <= at && row.cause === proposal);
-      if (reader === undefined || asked === undefined) return undefined;
-      const created = RequestCreated.schema.parse(asked.data);
-      const ended = reader.since(asked.seq, REQUEST_TYPES.map((type) => type.name)).filter((row) => row.seq <= at && (row.data as { id?: string }).id === created.id);
-      return foldRequest([asked, ...ended], bind).get(created.id)?.status === "open" ? created : undefined;
-    };
-    const withdraw = async (step: Step, request: z.infer<typeof RequestCreated.schema>, by: Address) => {
-      await step.outcome(requestCancel, { id: request.id, reason: "the proposed commitment was cancelled", by });
+    const withdraw = async (step: Step, requestId: z.infer<typeof RequestCreated.schema>["id"], by: Address) => {
+      await step.outcome(requestCancel, { id: requestId, reason: "the proposed commitment was cancelled", by }, { key: "cancel" });
     };
 
     // A cancelled proposal takes its question with it, whether it was asked before the cancel ...
-    api.on(CommitmentCancelled, { id: "commitment-withdraw" }, async (data, step, at) => {
+    api.on(CommitmentCancelled, { id: "commitment-withdraw" }, async (data, step) => {
       const found = readById(data.id);
       if (found?.proposal === undefined || found.basis !== undefined) return;
-      const open = openConfirmation(found.proposal, at.seq);
-      if (open !== undefined) await withdraw(step, open, found.terms.by);
+      const asked = await step.outcome(requestFind, { cause: String(found.proposal), question: CONFIRM_QUESTION }, { key: "find" });
+      if (asked.status !== "completed" || asked.value.id === undefined) return;
+      const state = await step.outcome(requestGet, { id: asked.value.id }, { key: "get" });
+      if (state.status !== "completed" || state.value.status !== "open") return;
+      await withdraw(step, asked.value.id, found.terms.by);
     });
     // ... or asked after it.
     api.on(RequestCreated, { id: "commitment-withdraw-late", filter: { question: CONFIRM_QUESTION } }, async (created, step, at) => {
@@ -701,7 +694,7 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
       const proposal = journal()?.get(at.cause);
       if (proposal?.type !== CommitmentProposed.name) return;
       const found = readById(CommitmentProposed.schema.parse(proposal.data).id);
-      if (found?.status === "cancelled") await withdraw(step, created, found.terms.by);
+      if (found?.status === "cancelled") await withdraw(step, created.id, found.terms.by);
     });
 
     // A commitment with a deadline sleeps until it.

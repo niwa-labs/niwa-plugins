@@ -1,6 +1,8 @@
 // Search ranks the notes that hold and the pages by words, on the host, and never finds what was erased.
 
 import { afterEach, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { rank, words } from "../src/search.ts";
 import type { PageView } from "../src/records.ts";
@@ -115,5 +117,15 @@ test("memory.erase physically deletes sensitive text from memory_notes, memory_n
   for (const term of ["xylophone", "amethyst", "obsidian", "sapphire", "quartz"]) {
     const hits = host.host.db.sqlite.query("SELECT kind, entity_id FROM memory_search_fts WHERE memory_search_fts MATCH ?").all(`${term}*`);
     expect(hits).toEqual([]);
+  }
+
+  // Raw SQLite database and WAL bytes on disk hold zero trace of the erased note's plaintext.
+  const dbFiles = readdirSync(host.home).filter((name) => name.includes(".db"));
+  expect(dbFiles.length).toBeGreaterThan(0);
+  for (const file of dbFiles) {
+    const raw = readFileSync(join(host.home, file));
+    for (const secret of ["xylophone-9981", "amethyst-7742", "obsidian-5519", "sapphire-3310"]) {
+      expect(raw.includes(Buffer.from(secret, "utf8"))).toBe(false);
+    }
   }
 });

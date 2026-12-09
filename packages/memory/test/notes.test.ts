@@ -19,7 +19,7 @@ test("an agent writes a note to its own memory, and the owner reads it by naming
   expect(noted.note).toMatch(/^note-[0-9a-f]{12}$/);
   const written = dataOf(await host.records(), "memory.note.written");
   expect(written).toEqual([
-    { memory: "rin", note: noted.note, text: "The release goes out on Fridays.", detail: "Said in the planning session.", about: "work", source: { kind: "inferred" }, by: rin },
+    { memory: "rin", note: noted.note, about: "work", source: { kind: "inferred" }, by: rin },
   ]);
 
   const seen = await host.as<View>(owner, "memory.get", { memory: "rin", note: noted.note });
