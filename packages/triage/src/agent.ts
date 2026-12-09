@@ -60,9 +60,9 @@ export function buildDiagnosticPrompt(packet: EvidencePacket, maxToolCalls: numb
   const targetHint =
     packet.kind === "session"
       ? `Target session: ${packet.sessionId ?? packet.sessionRef} (subject: ${packet.subject}).
-Start by calling \`session_read\` with \`{ "session": ${JSON.stringify(packet.sessionId ?? packet.sessionRef)}, "from": "end", "window": { "count": 15 } }\` to see the latest tool calls, errors, or assistant output. You may also call \`niwa_records_search\` or \`request_open\` if needed.`
+Start by calling \`session_read\` with \`{ "session": ${JSON.stringify(packet.sessionId ?? packet.sessionRef)}, "window": { "limit": 15 } }\` to see the latest tool calls, errors, or assistant output. You may also call \`niwa_records_search\` or \`request_open\` if needed.`
       : `Target workflow run: ${packet.runId} (subject: ${packet.subject}).
-Start by calling \`niwa_records_search\` (e.g. searching for ${JSON.stringify(packet.runId)}) or \`niwa_records_read\` to inspect the run's steps, access decisions, errors, and child sessions. If a child session failed or stalled, call \`session_read\` on it with \`{ "from": "end", "window": { "count": 15 } }\`.`;
+Start by calling \`niwa_records_search\` (e.g. searching for ${JSON.stringify(packet.runId)}) or \`niwa_records_read\` to inspect the run's steps, access decisions, errors, and child sessions. If a child session failed or stalled, call \`session_read\` on it with \`{ "session": "<session-id>", "window": { "limit": 15 } }\`.`;
 
   const schemaJson = JSON.stringify(verdictJsonSchema());
 
