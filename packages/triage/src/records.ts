@@ -127,7 +127,6 @@ export const TRIAGE_READ_ONLY_ACTIONS = [
   "session.search",
   "session.running",
   "session.open-questions",
-  "session.recovery.inspect",
   "session.box-profiles",
   "harness.list",
   "harness.get",
