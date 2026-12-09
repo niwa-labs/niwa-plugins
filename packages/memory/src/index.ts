@@ -1493,6 +1493,68 @@ export function memory(options: MemoryOptions = {}): Plugin {
       }),
     );
 
+    type ShareTerminalEvent =
+      | { readonly type: typeof RequestAnswered.name; readonly data: z.output<typeof RequestAnswered.schema> }
+      | { readonly type: typeof RequestCancelledRecord.name; readonly data: z.output<typeof RequestCancelledRecord.schema> }
+      | { readonly type: typeof RequestExpiredRecord.name; readonly data: z.output<typeof RequestExpiredRecord.schema> };
+
+    const terminalShareEvent = (requestId: string): ShareTerminalEvent | undefined => {
+      const reader = api.journal?.();
+      if (reader === undefined) return undefined;
+      const answered = reader.find({ type: RequestAnswered.name, field: "id", equals: requestId })[0];
+      if (answered !== undefined) {
+        return { type: RequestAnswered.name, data: RequestAnswered.schema.parse(answered.data) };
+      }
+      const cancelled = reader.find({ type: RequestCancelledRecord.name, field: "id", equals: requestId })[0];
+      if (cancelled !== undefined) {
+        return { type: RequestCancelledRecord.name, data: RequestCancelledRecord.schema.parse(cancelled.data) };
+      }
+      const expired = reader.find({ type: RequestExpiredRecord.name, field: "id", equals: requestId })[0];
+      if (expired !== undefined) {
+        return { type: RequestExpiredRecord.name, data: RequestExpiredRecord.schema.parse(expired.data) };
+      }
+      return undefined;
+    };
+
+    const settlingShares = new Set<string>();
+    const settleShare = async (event: ShareTerminalEvent, ctx: HandlerContext): Promise<void> => {
+      if (!api.db.open || settlingShares.has(event.data.id)) return;
+      const pending = api.db.client
+        .select()
+        .from(memoryPendingSharesTable)
+        .where(eq(memoryPendingSharesTable.requestId, event.data.id))
+        .get();
+      if (pending === undefined) return;
+      settlingShares.add(event.data.id);
+      try {
+        const decided = {
+          memory: pending.memory as MemoryName,
+          note: pending.note as NoteId,
+          revision: pending.revision,
+          for: JSON.parse(pending.forJson) as Address,
+          ...(pending.purpose === null ? {} : { purpose: pending.purpose }),
+        };
+        if (event.type === RequestAnswered.name) {
+          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          await ctx.call(memoryRecordRef, {
+            kind: "share-answered",
+            data: { ...decided, allowed: isYes(answered.answer), request: answered.id },
+          });
+        } else {
+          await ctx.call(memoryRecordRef, {
+            kind: "share-answered",
+            data: { ...decided, allowed: false, reason: "unanswered" },
+          });
+        }
+        api.db.client
+          .delete(memoryPendingSharesTable)
+          .where(eq(memoryPendingSharesTable.requestId, event.data.id))
+          .run();
+      } finally {
+        settlingShares.delete(event.data.id);
+      }
+    };
+
     // A note about the owner that is wanted is asked of him non-blockingly; its resolution is recorded reactively.
     api.on(ShareWanted, { id: "share-ask", concurrency: Number.POSITIVE_INFINITY }, async (wanted, ctx) => {
       const note = readNote(api.db, wanted.memory, wanted.note);
@@ -1528,42 +1590,15 @@ export function memory(options: MemoryOptions = {}): Plugin {
           .onConflictDoNothing()
           .run();
       });
+      const already = terminalShareEvent(asked.value.id);
+      if (already !== undefined) await settleShare(already, ctx);
     });
 
     api.on(
       [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
       { id: "share-ask-resolved", concurrency: Number.POSITIVE_INFINITY },
       async (event, ctx) => {
-        if (!api.db.open) return;
-        const pending = api.db.client
-          .select()
-          .from(memoryPendingSharesTable)
-          .where(eq(memoryPendingSharesTable.requestId, event.data.id))
-          .get();
-        if (pending === undefined) return;
-        api.db.client
-          .delete(memoryPendingSharesTable)
-          .where(eq(memoryPendingSharesTable.requestId, event.data.id))
-          .run();
-        const decided = {
-          memory: pending.memory as MemoryName,
-          note: pending.note as NoteId,
-          revision: pending.revision,
-          for: JSON.parse(pending.forJson) as Address,
-          ...(pending.purpose === null ? {} : { purpose: pending.purpose }),
-        };
-        if (event.type === RequestAnswered.name) {
-          const answered = event.data as z.output<typeof RequestAnswered.schema>;
-          await ctx.call(memoryRecordRef, {
-            kind: "share-answered",
-            data: { ...decided, allowed: isYes(answered.answer), request: answered.id },
-          });
-          return;
-        }
-        await ctx.call(memoryRecordRef, {
-          kind: "share-answered",
-          data: { ...decided, allowed: false, reason: "unanswered" },
-        });
+        await settleShare(event as ShareTerminalEvent, ctx);
       },
     );
 

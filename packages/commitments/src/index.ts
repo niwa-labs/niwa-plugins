@@ -667,6 +667,62 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
     /** Whether a proposal still waits for the owner: an answer to one that ended decides nothing. */
     const stillProposed = (id: CommitmentId): boolean => readById(id)?.status === "proposed";
 
+    type ConfirmTerminalEvent =
+      | { readonly type: typeof RequestAnswered.name; readonly data: z.output<typeof RequestAnswered.schema> }
+      | { readonly type: typeof RequestCancelledRecord.name; readonly data: z.output<typeof RequestCancelledRecord.schema> }
+      | { readonly type: typeof RequestExpiredRecord.name; readonly data: z.output<typeof RequestExpiredRecord.schema> };
+
+    const terminalRequestEvent = (requestId: string): ConfirmTerminalEvent | undefined => {
+      const reader = journal();
+      if (reader === undefined) return undefined;
+      const answered = reader.find({ type: RequestAnswered.name, field: "id", equals: requestId })[0];
+      if (answered !== undefined) {
+        return { type: RequestAnswered.name, data: RequestAnswered.schema.parse(answered.data) };
+      }
+      const cancelled = reader.find({ type: RequestCancelledRecord.name, field: "id", equals: requestId })[0];
+      if (cancelled !== undefined) {
+        return { type: RequestCancelledRecord.name, data: RequestCancelledRecord.schema.parse(cancelled.data) };
+      }
+      const expired = reader.find({ type: RequestExpiredRecord.name, field: "id", equals: requestId })[0];
+      if (expired !== undefined) {
+        return { type: RequestExpiredRecord.name, data: RequestExpiredRecord.schema.parse(expired.data) };
+      }
+      return undefined;
+    };
+
+    const settlingConfirm = new Set<string>();
+    const settleConfirm = async (event: ConfirmTerminalEvent, ctx: HandlerContext): Promise<void> => {
+      if (!api.db.open || settlingConfirm.has(event.data.id)) return;
+      const pending = api.db.client
+        .select()
+        .from(commitmentPendingRequestsTable)
+        .where(eq(commitmentPendingRequestsTable.requestId, event.data.id))
+        .get();
+      if (pending === undefined) return;
+      settlingConfirm.add(event.data.id);
+      try {
+        const terms = CommitmentProposed.schema.parse(JSON.parse(pending.termsJson));
+        if (stillProposed(terms.id)) {
+          if (event.type === RequestAnswered.name) {
+            const answered = event.data as z.output<typeof RequestAnswered.schema>;
+            if (isYes(answered.answer)) {
+              await ctx.call(commitmentRecordRef, { kind: "made", data: { ...terms, basis: { kind: "owner-confirmed", request: answered.id } } });
+            } else {
+              await ctx.call(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: answered.id } });
+            }
+          } else {
+            await ctx.call(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: event.data.id } });
+          }
+        }
+        api.db.client
+          .delete(commitmentPendingRequestsTable)
+          .where(eq(commitmentPendingRequestsTable.requestId, event.data.id))
+          .run();
+      } finally {
+        settlingConfirm.delete(event.data.id);
+      }
+    };
+
     // A proposal is put to the owner non-blockingly; its outcome is settled reactively when the request ends.
     api.on(CommitmentProposed, { id: "commitment-confirm", concurrency: Infinity }, async (terms, ctx) => {
       if (!stillProposed(terms.id)) return;
@@ -690,35 +746,15 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
           .onConflictDoNothing()
           .run();
       });
+      const already = terminalRequestEvent(asked.id);
+      if (already !== undefined) await settleConfirm(already, ctx);
     });
 
     api.on(
       [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
       { id: "commitment-confirm-resolved", concurrency: Infinity },
       async (event, ctx) => {
-        if (!api.db.open) return;
-        const pending = api.db.client
-          .select()
-          .from(commitmentPendingRequestsTable)
-          .where(eq(commitmentPendingRequestsTable.requestId, event.data.id))
-          .get();
-        if (pending === undefined) return;
-        api.db.client
-          .delete(commitmentPendingRequestsTable)
-          .where(eq(commitmentPendingRequestsTable.requestId, event.data.id))
-          .run();
-        const terms = CommitmentProposed.schema.parse(JSON.parse(pending.termsJson));
-        if (!stillProposed(terms.id)) return;
-        if (event.type === RequestAnswered.name) {
-          const answered = event.data as z.output<typeof RequestAnswered.schema>;
-          if (isYes(answered.answer)) {
-            await ctx.call(commitmentRecordRef, { kind: "made", data: { ...terms, basis: { kind: "owner-confirmed", request: answered.id } } });
-          } else {
-            await ctx.call(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: answered.id } });
-          }
-          return;
-        }
-        await ctx.call(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: event.data.id } });
+        await settleConfirm(event as ConfirmTerminalEvent, ctx);
       },
     );
 

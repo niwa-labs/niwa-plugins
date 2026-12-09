@@ -670,6 +670,93 @@ export function delegate(opts: DelegateOptions): Plugin {
       return { items, withheld };
     };
 
+    type ForwardTerminalEvent =
+      | { readonly type: typeof RequestAnswered.name; readonly data: z.output<typeof RequestAnswered.schema> }
+      | { readonly type: typeof RequestCancelledRecord.name; readonly data: z.output<typeof RequestCancelledRecord.schema> }
+      | { readonly type: typeof RequestExpiredRecord.name; readonly data: z.output<typeof RequestExpiredRecord.schema> };
+
+    const terminalForwardRecord = (requestId: RequestId): { readonly event: ForwardTerminalEvent; readonly record: StoredRecord } | undefined => {
+      const hit = recordsAbout(requestId, [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord]).at(0);
+      if (hit === undefined) return undefined;
+      if (hit.type === RequestAnswered.name) {
+        return { event: { type: RequestAnswered.name, data: RequestAnswered.schema.parse(hit.data) }, record: hit };
+      }
+      if (hit.type === RequestCancelledRecord.name) {
+        return { event: { type: RequestCancelledRecord.name, data: RequestCancelledRecord.schema.parse(hit.data) }, record: hit };
+      }
+      return { event: { type: RequestExpiredRecord.name, data: RequestExpiredRecord.schema.parse(hit.data) }, record: hit };
+    };
+
+    const settlingForwards = new Set<string>();
+    const settleForward = async (event: ForwardTerminalEvent, ctx: HandlerContext, at: StoredRecord): Promise<void> => {
+      if (!api.db.open || settlingForwards.has(event.data.id)) return;
+      const pending = api.db.client
+        .select()
+        .from(delegatePendingForwardsTable)
+        .where(eq(delegatePendingForwardsTable.forwardRequestId, event.data.id))
+        .get();
+      if (pending === undefined) return;
+      settlingForwards.add(event.data.id);
+      try {
+        const original = createdOf(pending.originalRequestId as RequestId);
+        if (original !== undefined) {
+          const created = original.created;
+
+          if (pending.stage === "judge") {
+            const area = pending.area ?? created.input.area;
+            const judge = pending.judgeJson === null ? undefined : (JSON.parse(pending.judgeJson) as Address);
+            let done = false;
+            if (event.type === RequestAnswered.name && area !== undefined && judge !== undefined) {
+              const answered = event.data as z.output<typeof RequestAnswered.schema>;
+              const judged = { id: answered.id, answer: answered.answer };
+              const taken = await take(ctx, created, judged.answer, { how: "judged", area, source: judged.id });
+              if (taken.status === "over") done = true;
+              else if (taken.status === "answered") {
+                const decision = judge.kind === "owner"
+                  ? decided(created, "owner", judged.answer, ownerGrounds(judged.id), judge)
+                  : judgeDecision(created, judged, judge);
+                if (decision !== undefined) await ctx.call(delegateRecordRef, { kind: "decision", data: decision });
+                done = true;
+              }
+            } else if (stateAt(created.id, at.seq)?.status !== "open") {
+              done = true;
+            }
+            if (!done) {
+              await openForward(ctx, created, { kind: "owner" }, created.input, { stage: "owner", round: 1 });
+            }
+          } else {
+            // stage === "owner"
+            if (event.type !== RequestAnswered.name) {
+              if (stateAt(created.id, at.seq)?.status === "open") {
+                await ctx.outcome(requestCancel, { id: created.id, reason: "the owner cancelled the forward", by: self });
+              }
+            } else {
+              const answered = event.data as z.output<typeof RequestAnswered.schema>;
+              const taken = await take(ctx, created, answered.answer);
+              if (taken.status === "refused") {
+                if (pending.round < MAX_OWNER_ROUNDS) {
+                  const why = `Your answer was not accepted: ${taken.reason}`;
+                  const asking = { ...created.input, detail: [created.input.detail, why].filter((line) => line !== undefined).join("\n") } as Question;
+                  await openForward(ctx, created, { kind: "owner" }, asking, { stage: "owner", round: pending.round + 1 });
+                } else {
+                  await ctx.outcome(requestCancel, { id: created.id, reason: "the answers of the owner did not fit the question", by: self });
+                }
+              } else if (taken.status === "answered") {
+                const decision = decided(created, "owner", answered.answer, ownerGrounds(answered.id), { kind: "owner" });
+                if (decision !== undefined) await ctx.call(delegateRecordRef, { kind: "decision", data: decision });
+              }
+            }
+          }
+        }
+        api.db.client
+          .delete(delegatePendingForwardsTable)
+          .where(eq(delegatePendingForwardsTable.forwardRequestId, event.data.id))
+          .run();
+      } finally {
+        settlingForwards.delete(event.data.id);
+      }
+    };
+
     /** Open a non-blocking forwarded request and persist its continuation state. */
     const openForward = async (
       ctx: HandlerContext,
@@ -709,6 +796,11 @@ export function delegate(opts: DelegateOptions): Plugin {
       // If the original request already ended while the forward was being created, withdraw the forward now.
       if (endOf(created.id) !== undefined) {
         await withdraw(ctx, asked.value.id);
+      }
+      // If the forwarded request was answered/cancelled/expired synchronously before the pending row was persisted, settle it now.
+      const already = terminalForwardRecord(asked.value.id);
+      if (already !== undefined) {
+        await settleForward(already.event, ctx, already.record);
       }
     };
 
@@ -774,67 +866,7 @@ export function delegate(opts: DelegateOptions): Plugin {
       [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
       { id: "delegate-forward-resolved", concurrency: Infinity, requires: REQUIRED },
       async (event, ctx, at) => {
-        if (!api.db.open) return;
-        const pending = api.db.client
-          .select()
-          .from(delegatePendingForwardsTable)
-          .where(eq(delegatePendingForwardsTable.forwardRequestId, event.data.id))
-          .get();
-        if (pending === undefined) return;
-        api.db.client
-          .delete(delegatePendingForwardsTable)
-          .where(eq(delegatePendingForwardsTable.forwardRequestId, event.data.id))
-          .run();
-
-        const original = createdOf(pending.originalRequestId as RequestId);
-        if (original === undefined) return;
-        const created = original.created;
-
-        if (pending.stage === "judge") {
-          const area = pending.area ?? created.input.area;
-          const judge = pending.judgeJson === null ? undefined : (JSON.parse(pending.judgeJson) as Address);
-          if (event.type === RequestAnswered.name && area !== undefined && judge !== undefined) {
-            const answered = event.data as z.output<typeof RequestAnswered.schema>;
-            const judged = { id: answered.id, answer: answered.answer };
-            const taken = await take(ctx, created, judged.answer, { how: "judged", area, source: judged.id });
-            if (taken.status === "over") return;
-            if (taken.status === "answered") {
-              const decision = judge.kind === "owner"
-                ? decided(created, "owner", judged.answer, ownerGrounds(judged.id), judge)
-                : judgeDecision(created, judged, judge);
-              if (decision !== undefined) await ctx.call(delegateRecordRef, { kind: "decision", data: decision });
-              return;
-            }
-          } else if (stateAt(created.id, at.seq)?.status !== "open") {
-            return;
-          }
-          await openForward(ctx, created, { kind: "owner" }, created.input, { stage: "owner", round: 1 });
-          return;
-        }
-
-        // stage === "owner"
-        if (event.type !== RequestAnswered.name) {
-          if (stateAt(created.id, at.seq)?.status === "open") {
-            await ctx.outcome(requestCancel, { id: created.id, reason: "the owner cancelled the forward", by: self });
-          }
-          return;
-        }
-        const answered = event.data as z.output<typeof RequestAnswered.schema>;
-        const taken = await take(ctx, created, answered.answer);
-        if (taken.status === "refused") {
-          if (pending.round < MAX_OWNER_ROUNDS) {
-            const why = `Your answer was not accepted: ${taken.reason}`;
-            const asking = { ...created.input, detail: [created.input.detail, why].filter((line) => line !== undefined).join("\n") } as Question;
-            await openForward(ctx, created, { kind: "owner" }, asking, { stage: "owner", round: pending.round + 1 });
-            return;
-          }
-          await ctx.outcome(requestCancel, { id: created.id, reason: "the answers of the owner did not fit the question", by: self });
-          return;
-        }
-        if (taken.status === "answered") {
-          const decision = decided(created, "owner", answered.answer, ownerGrounds(answered.id), { kind: "owner" });
-          if (decision !== undefined) await ctx.call(delegateRecordRef, { kind: "decision", data: decision });
-        }
+        await settleForward(event as ForwardTerminalEvent, ctx, at);
       },
     );
 
