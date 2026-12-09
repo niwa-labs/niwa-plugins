@@ -8,16 +8,18 @@
  *   paused workflows) or explicit `mode: "agent"` calls, launches an ephemeral session restricted
  *   to `tools: "niwa-only"` and `TRIAGE_READ_ONLY_ACTIONS` so it can inspect transcripts and
  *   internal Niwa state without mutating anything, returning a structured `TriageVerdict`.
- * - **Shadow-only**: triage writes `triage.reported` records and never sends messages to, interrupts,
- *   retries, or cancels the subject being diagnosed.
+ * - **Shadow-only**: triage writes `triage.reported` records and persists reports, own ephemeral
+ *   sessions, and per-subject auto-triage cooldowns in indexed SQLite tables.
  */
 
 import { randomBytes } from "node:crypto";
+import { and, desc, eq, sql } from "drizzle-orm";
+import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import { action, resolveQuery } from "@niwa-labs/core";
+import { action } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
+import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 import { WatchStuck, runSubject } from "@niwa-labs/watch/records";
 import type { Subject } from "@niwa-labs/watch/records";
 import { RunPaused } from "@niwa-labs/workflow/records";
@@ -77,8 +79,104 @@ export class UnknownTriageReport extends Error {
   }
 }
 
+/** Drizzle table storing triage reports indexed for filtering and newest-first listing. */
+export const triageReportsTable = sqliteTable(
+  "triage_reports",
+  {
+    id: text("id").primaryKey(),
+    subject: text("subject").notNull(),
+    trigger: text("trigger").notNull(),
+    tier: text("tier").notNull(),
+    category: text("category").notNull(),
+    triageSession: text("triage_session"),
+    reportJson: text("report_json").notNull(),
+    at: integer("at").notNull(),
+    seq: integer("seq").notNull(),
+  },
+  (table) => [
+    index("triage_reports_subject_seq_idx").on(table.subject, table.seq),
+    index("triage_reports_category_idx").on(table.category),
+    index("triage_reports_tier_idx").on(table.tier),
+    index("triage_reports_seq_idx").on(table.seq),
+  ],
+);
+
+/** Drizzle table tracking ephemeral diagnostic sessions to prevent recursive triage. */
+export const triageOwnSessionsTable = sqliteTable("triage_own_sessions", {
+  key: text("key").primaryKey(),
+});
+
+/** Drizzle table persisting per-subject automatic triage cooldown timestamps. */
+export const triageCooldownsTable = sqliteTable("triage_cooldowns", {
+  subject: text("subject").primaryKey(),
+  lastAutoAt: integer("last_auto_at").notNull(),
+});
+
+const TRIAGE_MIGRATIONS: readonly PluginMigration[] = [
+  {
+    version: 1,
+    name: "create_triage_tables",
+    sql: `
+CREATE TABLE IF NOT EXISTS triage_reports (
+  id             TEXT    PRIMARY KEY,
+  subject        TEXT    NOT NULL,
+  trigger        TEXT    NOT NULL,
+  tier           TEXT    NOT NULL,
+  category       TEXT    NOT NULL,
+  triage_session TEXT,
+  report_json    TEXT    NOT NULL,
+  at             INTEGER NOT NULL,
+  seq            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS triage_reports_subject_seq_idx ON triage_reports (subject, seq);
+CREATE INDEX IF NOT EXISTS triage_reports_category_idx ON triage_reports (category);
+CREATE INDEX IF NOT EXISTS triage_reports_tier_idx ON triage_reports (tier);
+CREATE INDEX IF NOT EXISTS triage_reports_seq_idx ON triage_reports (seq);
+
+CREATE TABLE IF NOT EXISTS triage_own_sessions (
+  key TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS triage_cooldowns (
+  subject      TEXT    PRIMARY KEY,
+  last_auto_at INTEGER NOT NULL
+);
+`,
+  },
+];
+
 function nextTriageId(): TriageId {
   return TriageIdSchema.parse(`triage-${randomBytes(6).toString("hex")}`);
+}
+
+function insertReport(client: DrizzleDb, report: TriageReport, atSeq: number): void {
+  client
+    .insert(triageReportsTable)
+    .values({
+      id: report.id,
+      subject: report.subject,
+      trigger: report.trigger,
+      tier: report.tier,
+      category: report.verdict.category,
+      triageSession: report.triageSession ?? null,
+      reportJson: JSON.stringify(report),
+      at: report.at,
+      seq: atSeq,
+    })
+    .onConflictDoNothing()
+    .run();
+  if (report.triageSession !== undefined) {
+    client.insert(triageOwnSessionsTable).values({ key: report.triageSession }).onConflictDoNothing().run();
+  }
+}
+
+function applyCommittedReport(db: PluginDb, row: StoredRecord): void {
+  if (!db.open || row.type !== TriageReported.name) return;
+  const parsed = TriageReportSchema.safeParse(row.data);
+  if (!parsed.success) return;
+  db.transaction((tx) => {
+    insertReport(tx.client, parsed.data, Number(row.seq));
+  });
 }
 
 /** The shadow triage plugin. */
@@ -94,11 +192,15 @@ export function triage(options: TriageOptions = {}): Plugin {
   }
 
   return plugin("triage", (api) => {
+    api.db.migrate(TRIAGE_MIGRATIONS);
     api.declare(...TRIAGE_TYPES);
 
-    // Track ephemeral triage sessions (by Niwa id, ref, and watch subject) to prevent recursive triage.
-    const ownSessions = new Set<string>();
-    const lastAutoAt = new Map<string, number>();
+    api.onCommit((records) => {
+      for (const row of records) {
+        if (row.type === TriageReported.name) applyCommittedReport(api.db, row);
+      }
+    });
+
     let clock: (() => number) | undefined;
     const now = (): number => clock?.() ?? Date.now();
 
@@ -108,30 +210,49 @@ export function triage(options: TriageOptions = {}): Plugin {
     });
 
     const isOwnSession = (subject: string): boolean => {
-      if (ownSessions.has(subject)) return true;
-      if (subject.startsWith("session:") && ownSessions.has(subject.slice("session:".length))) return true;
+      if (!api.db.open) return false;
+      const direct = api.db.client
+        .select({ key: triageOwnSessionsTable.key })
+        .from(triageOwnSessionsTable)
+        .where(eq(triageOwnSessionsTable.key, subject))
+        .get();
+      if (direct !== undefined) return true;
+      if (subject.startsWith("session:")) {
+        const ref = subject.slice("session:".length);
+        const stripped = api.db.client
+          .select({ key: triageOwnSessionsTable.key })
+          .from(triageOwnSessionsTable)
+          .where(eq(triageOwnSessionsTable.key, ref))
+          .get();
+        if (stripped !== undefined) return true;
+      }
       return false;
     };
 
     const rememberOwnSession = (info: { id: string; ref: string }): void => {
-      ownSessions.add(info.id);
-      ownSessions.add(info.ref);
-      ownSessions.add(`session:${info.ref}`);
+      if (!api.db.open) return;
+      api.db.transaction((tx) => {
+        for (const key of [info.id, info.ref, `session:${info.ref}`]) {
+          tx.insert(triageOwnSessionsTable).values({ key }).onConflictDoNothing().run();
+        }
+      });
     };
 
-    const readReports = (): TriageReport[] => {
-      const journal = api.journal?.();
-      if (journal === undefined) return [];
-      const rows: StoredRecord[] = journal.query(resolveQuery({ types: [TriageReported.name] }));
-      const reports: TriageReport[] = [];
-      for (const row of rows) {
-        const parsed = TriageReportSchema.safeParse(row.data);
-        if (parsed.success) {
-          reports.push(parsed.data);
-          if (parsed.data.triageSession) ownSessions.add(parsed.data.triageSession);
-        }
-      }
-      return reports;
+    const claimAutoCooldown = (subject: string, current: number): boolean => {
+      if (!api.db.open) return true;
+      return api.db.transaction((tx) => {
+        const row = tx
+          .select({ lastAutoAt: triageCooldownsTable.lastAutoAt })
+          .from(triageCooldownsTable)
+          .where(eq(triageCooldownsTable.subject, subject))
+          .get();
+        if (row !== undefined && current - row.lastAutoAt < cooldownMs) return false;
+        tx.insert(triageCooldownsTable)
+          .values({ subject, lastAutoAt: current })
+          .onConflictDoUpdate({ target: triageCooldownsTable.subject, set: { lastAutoAt: current } })
+          .run();
+        return true;
+      });
     };
 
     const resolveCallerActions = (caller: Parameters<typeof api.narrow>[0]): string[] => {
@@ -234,7 +355,10 @@ export function triage(options: TriageOptions = {}): Plugin {
             }
           }
 
-          await ctx.emit(TriageReported, report);
+          ctx.db.transaction((tx) => {
+            const stored = tx.emit(TriageReported, report);
+            insertReport(tx.client, report, Number(stored.seq));
+          });
           return report;
         },
       }),
@@ -246,6 +370,7 @@ export function triage(options: TriageOptions = {}): Plugin {
         effect: "read",
         world: "niwa",
         run: (input) => {
+          if (!api.db.open) return { reports: [] };
           const journal = api.journal?.();
           let targetSubject: Subject | undefined;
           if (input.subject !== undefined && journal !== undefined) {
@@ -255,13 +380,21 @@ export function triage(options: TriageOptions = {}): Plugin {
               return { reports: [] };
             }
           }
-          const filtered = readReports()
-            .filter((r) => (targetSubject === undefined || r.subject === targetSubject))
-            .filter((r) => (input.category === undefined || r.verdict.category === input.category))
-            .filter((r) => (input.tier === undefined || r.tier === input.tier))
-            .reverse();
+          const conditions = [];
+          if (targetSubject !== undefined) conditions.push(eq(triageReportsTable.subject, targetSubject));
+          if (input.category !== undefined) conditions.push(eq(triageReportsTable.category, input.category));
+          if (input.tier !== undefined) conditions.push(eq(triageReportsTable.tier, input.tier));
           const limit = input.limit ?? 20;
-          return { reports: filtered.slice(0, limit) };
+          const query = api.db.client.select().from(triageReportsTable);
+          const rows = (
+            conditions.length === 0
+              ? query
+              : query.where(conditions.length === 1 ? conditions[0]! : and(...conditions))
+          )
+            .orderBy(desc(triageReportsTable.seq))
+            .limit(limit)
+            .all();
+          return { reports: rows.map((row) => JSON.parse(row.reportJson) as TriageReport) };
         },
       }),
     );
@@ -272,9 +405,14 @@ export function triage(options: TriageOptions = {}): Plugin {
         effect: "read",
         world: "niwa",
         run: (input) => {
-          const found = readReports().find((r) => r.id === input.id);
-          if (found === undefined) throw new UnknownTriageReport(input.id);
-          return found;
+          if (!api.db.open) throw new UnknownTriageReport(input.id);
+          const row = api.db.client
+            .select({ reportJson: triageReportsTable.reportJson })
+            .from(triageReportsTable)
+            .where(eq(triageReportsTable.id, input.id))
+            .get();
+          if (row === undefined) throw new UnknownTriageReport(input.id);
+          return JSON.parse(row.reportJson) as TriageReport;
         },
       }),
     );
@@ -289,10 +427,7 @@ export function triage(options: TriageOptions = {}): Plugin {
         },
         async (data, step) => {
           if (isOwnSession(data.subject)) return;
-          const current = now();
-          const previous = lastAutoAt.get(data.subject);
-          if (previous !== undefined && current - previous < cooldownMs) return;
-          lastAutoAt.set(data.subject, current);
+          if (!claimAutoCooldown(data.subject, now())) return;
           try {
             await step(
               triageAnalyze,
@@ -319,10 +454,7 @@ export function triage(options: TriageOptions = {}): Plugin {
         },
         async (data, step) => {
           const subject = runSubject(data.run);
-          const current = now();
-          const previous = lastAutoAt.get(subject);
-          if (previous !== undefined && current - previous < cooldownMs) return;
-          lastAutoAt.set(subject, current);
+          if (!claimAutoCooldown(subject, now())) return;
           try {
             await step(
               triageAnalyze,
@@ -342,12 +474,22 @@ export function triage(options: TriageOptions = {}): Plugin {
     }
 
     api.summarize(() => {
-      const reports = readReports();
-      const counts: Record<string, number> = { total: reports.length };
-      for (const report of reports) {
-        const tierKey = `tier:${report.tier}`;
-        counts[tierKey] = (counts[tierKey] ?? 0) + 1;
-        counts[report.verdict.category] = (counts[report.verdict.category] ?? 0) + 1;
+      if (!api.db.open) return { total: 0 };
+      const rows = api.db.client
+        .select({
+          tier: triageReportsTable.tier,
+          category: triageReportsTable.category,
+          total: sql<number>`count(*)`,
+        })
+        .from(triageReportsTable)
+        .groupBy(triageReportsTable.tier, triageReportsTable.category)
+        .all();
+      const counts: Record<string, number> = { total: 0 };
+      for (const row of rows) {
+        counts.total = (counts.total ?? 0) + row.total;
+        const tierKey = `tier:${row.tier}`;
+        counts[tierKey] = (counts[tierKey] ?? 0) + row.total;
+        counts[row.category] = (counts[row.category] ?? 0) + row.total;
       }
       return counts;
     });

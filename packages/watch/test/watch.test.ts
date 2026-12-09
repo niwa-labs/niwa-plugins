@@ -252,7 +252,11 @@ test("the limits must be whole numbers of milliseconds and of repeats", () => {
 function actionsOf(source: Plugin): Map<string, Action<any, any, any>> {
   const found = new Map<string, Action<any, any, any>>();
   const api = new Proxy({} as PluginApi, {
-    get: (_target, name) => (name === "action" ? (one: Action<any, any, any>) => void found.set(one.name, one) : () => undefined),
+    get: (_target, name) => {
+      if (name === "action") return (one: Action<any, any, any>) => void found.set(one.name, one);
+      if (name === "db") return { migrate: () => undefined, open: false };
+      return () => undefined;
+    },
   });
   source.setup(api);
   return found;

@@ -4,29 +4,51 @@
  *
  * - **watch.get** and **watch.list** read the state of subjects now.
  * - **watch.stuck** and **watch.recovered** are written by a service that looks at the journal on
- *   a clock. Reacting is not the watch's business: a workflow subscribes to those records
- *   (`on: [{ type: "watch.stuck", filter: { kind: "silent" } }]`) and decides what to do.
+ *   a clock, persisting active stuck flags atomically in `watch_flags` alongside journal records.
  *
- * Records are read with a query by type name (`readings.ts`) and not through `api.on`: silence is
- * the absence of a record, so a handler per record could not see it, and a handler is an
- * invocation, which would write several records for every sign of life it was woken by. The
- * sessions, the workflows and the history are not imported, so the watch works with whichever of
- * them the host has installed.
+ * Records are read with an incremental cursor query by type name (`readings.ts`) and not through
+ * `api.on`: silence is the absence of a record, so a handler per record could not see it.
  */
 
 import { fileURLToPath } from "node:url";
+import { eq } from "drizzle-orm";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import { action, resolveQuery } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
+import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
 
 import { DEFAULT_SETTINGS, Model, SOURCES, transitions } from "./readings.ts";
-import type { Settings } from "./readings.ts";
+import type { OpenFlag, Settings } from "./readings.ts";
 import { WATCH_TYPES, WatchRecovered, WatchStuck, watchGet, watchList } from "./records.ts";
+import type { StuckKind, Subject } from "./records.ts";
 
 export * from "./records.ts";
 export type { Settings } from "./readings.ts";
+
+/** Drizzle table persisting active stuck flags across host restarts. */
+export const watchFlagsTable = sqliteTable("watch_flags", {
+  subject: text("subject").primaryKey(),
+  kind: text("kind").notNull(),
+  since: integer("since").notNull(),
+  last: integer("last").notNull(),
+});
+
+const WATCH_MIGRATIONS: readonly PluginMigration[] = [
+  {
+    version: 1,
+    name: "create_watch_flags",
+    sql: `
+CREATE TABLE IF NOT EXISTS watch_flags (
+  subject TEXT    PRIMARY KEY,
+  kind    TEXT    NOT NULL,
+  since   INTEGER NOT NULL,
+  last    INTEGER NOT NULL
+);
+`,
+  },
+];
 
 /** The limits of the watch; what is not given is the default. Durations are milliseconds. */
 export interface WatchOptions extends Partial<Settings> {
@@ -47,7 +69,6 @@ const DEFAULT_TICK = 15_000;
 function settingsOf(options: WatchOptions): Settings {
   const settings: Settings = { ...DEFAULT_SETTINGS, ...stripped(options) };
   for (const [name, value] of Object.entries({ ...settings, tick: options.tick ?? DEFAULT_TICK })) {
-    // The times of a flag are whole milliseconds, which the records of a flag require.
     if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`the watch setting "${name}" must be a positive whole number, got ${String(value)}`);
   }
   return settings;
@@ -65,6 +86,7 @@ export function watch(options: WatchOptions = {}): Plugin {
   const tick = options.tick ?? DEFAULT_TICK;
 
   return plugin("watch", (api) => {
+    api.db.migrate(WATCH_MIGRATIONS);
     api.declare(...WATCH_TYPES);
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "watch", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
@@ -83,6 +105,16 @@ export function watch(options: WatchOptions = {}): Plugin {
       }
     };
 
+    const readOpenFlags = (): ReadonlyMap<Subject, OpenFlag> => {
+      if (!api.db.open) return model.flags();
+      const rows = api.db.client.select().from(watchFlagsTable).all();
+      const map = new Map<Subject, OpenFlag>();
+      for (const row of rows) {
+        map.set(row.subject as Subject, { kind: row.kind as StuckKind, since: row.since, last: row.last });
+      }
+      return map;
+    };
+
     api.service((ctx) => {
       clock = () => ctx.now();
       model.startedAt(ctx.now());
@@ -91,17 +123,28 @@ export function watch(options: WatchOptions = {}): Plugin {
 
       const look = async (): Promise<void> => {
         sync();
-        for (const next of transitions(model.flags(), model.readings(ctx.now(), settings))) {
-          if (next.type === "stuck") {
-            const data = next.data;
-            await ctx.emit(WatchStuck, data);
-          } else {
-            const data = next.data;
-            await ctx.emit(WatchRecovered, data);
-          }
+        const nextList = transitions(readOpenFlags(), model.readings(ctx.now(), settings));
+        if (nextList.length > 0 && api.db.open) {
+          api.db.transaction((tx) => {
+            for (const next of nextList) {
+              if (next.type === "stuck") {
+                const data = next.data;
+                tx.emit(WatchStuck, data);
+                tx.insert(watchFlagsTable)
+                  .values({ subject: data.subject, kind: data.kind, since: data.since, last: data.last })
+                  .onConflictDoUpdate({
+                    target: watchFlagsTable.subject,
+                    set: { kind: data.kind, since: data.since, last: data.last },
+                  })
+                  .run();
+              } else {
+                const data = next.data;
+                tx.emit(WatchRecovered, data);
+                tx.delete(watchFlagsTable).where(eq(watchFlagsTable.subject, data.subject)).run();
+              }
+            }
+          });
         }
-        // What was just written is read back, like any other record: the flags are those the journal holds,
-        // which is also what keeps a restart from writing one twice.
         sync();
       };
 
