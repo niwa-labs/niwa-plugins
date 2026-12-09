@@ -17,16 +17,58 @@
  */
 
 import { fileURLToPath } from "node:url";
+import { and, asc, gt, eq } from "drizzle-orm";
+import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import { CatchableError, action, seq, stableJson } from "@niwa-labs/core";
 import type { Address, Caller, JournalReader, StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
+import type { CallerBinding, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { Attested, EVIDENCE_TYPES, evidenceAttest, evidenceCovers, evidenceList } from "./records.ts";
-import type { Attestation, Requirement, Uncovered } from "./records.ts";
+import type { Attestation, Claim, Requirement, Uncovered } from "./records.ts";
 
 export * from "./records.ts";
+
+/** Drizzle table storing verified attestations indexed by subject and journal sequence. */
+export const evidenceAttestations = sqliteTable(
+  "evidence_attestations",
+  {
+    id: text("id").primaryKey(),
+    seq: integer("seq").notNull(),
+    subject: text("subject").notNull(),
+    claimJson: text("claim_json").notNull(),
+    authorJson: text("author_json").notNull(),
+    actorJson: text("actor_json").notNull(),
+    at: integer("at").notNull(),
+  },
+  (table) => [
+    index("evidence_attestations_subject_seq_idx").on(table.subject, table.seq),
+    index("evidence_attestations_seq_idx").on(table.seq),
+  ],
+);
+
+const EVIDENCE_MIGRATIONS: readonly PluginMigration[] = [
+  {
+    version: 1,
+    name: "create_evidence_attestations",
+    sql: `
+CREATE TABLE IF NOT EXISTS evidence_attestations (
+  id          TEXT    PRIMARY KEY,
+  seq         INTEGER NOT NULL,
+  subject     TEXT    NOT NULL,
+  claim_json  TEXT    NOT NULL,
+  author_json TEXT    NOT NULL,
+  actor_json  TEXT    NOT NULL,
+  at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evidence_attestations_subject_seq_idx
+  ON evidence_attestations (subject, seq);
+CREATE INDEX IF NOT EXISTS evidence_attestations_seq_idx
+  ON evidence_attestations (seq);
+`,
+  },
+];
 
 /** Why an attestation was not written, or a read was not answered. */
 export type EvidenceRefusalCode = "no-author" | "journal-unavailable";
@@ -158,15 +200,82 @@ export function coverage(all: readonly Attestation[], requirement: Requirement):
   return { covered: true, by: [last.one.id] };
 }
 
+function insertVerified(db: PluginDb, stored: StoredRecord, bind: CallerBinding): void {
+  if (!db.open || stored.type !== Attested.name) return;
+  const parsed = Attested.schema.safeParse(stored.data);
+  if (!parsed.success || !writtenBy(stored.actor, parsed.data.author, bind)) return;
+  db.client
+    .insert(evidenceAttestations)
+    .values({
+      id: String(stored.id),
+      seq: Number(stored.seq),
+      subject: parsed.data.subject,
+      claimJson: JSON.stringify(parsed.data.claim),
+      authorJson: JSON.stringify(parsed.data.author),
+      actorJson: JSON.stringify(stored.actor),
+      at: Number(stored.at),
+    })
+    .onConflictDoNothing()
+    .run();
+}
+
+function queryAttestations(
+  db: PluginDb,
+  bind: CallerBinding,
+  query: AttestationQuery,
+): { items: Attestation[]; next?: number } {
+  if (!db.open) {
+    throw new EvidenceRefusal("journal-unavailable", "the journal cannot be read now, so nothing can be said about what was attested");
+  }
+  const items: Attestation[] = [];
+  let cursor = query.after ?? 0;
+  for (;;) {
+    const cond =
+      query.subject === undefined
+        ? gt(evidenceAttestations.seq, cursor)
+        : and(eq(evidenceAttestations.subject, query.subject), gt(evidenceAttestations.seq, cursor));
+    const rows = db.client
+      .select()
+      .from(evidenceAttestations)
+      .where(cond)
+      .orderBy(asc(evidenceAttestations.seq))
+      .limit(BATCH)
+      .all();
+    for (const row of rows) {
+      cursor = row.seq;
+      const author = JSON.parse(row.authorJson) as Address;
+      const actor = JSON.parse(row.actorJson) as Caller;
+      if (!writtenBy(actor, author, bind)) continue;
+      items.push({
+        id: row.id,
+        seq: row.seq,
+        subject: row.subject,
+        claim: JSON.parse(row.claimJson) as Claim,
+        author,
+        at: row.at,
+      });
+      if (query.limit !== undefined && items.length === query.limit) return { items, next: row.seq };
+    }
+    if (rows.length < BATCH) return { items };
+  }
+}
+
 /** The evidence module. */
 export function evidence(options: EvidenceOptions = {}): Plugin {
   const bind = options.bind ?? principalBinding;
 
   return plugin("evidence", (api) => {
+    api.db.migrate(EVIDENCE_MIGRATIONS);
     api.declare(...EVIDENCE_TYPES);
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "evidence", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
-    const journal = (): JournalReader | undefined => api.journal?.();
+
+    // Index any verified `evidence.attested` record committed to the journal (including direct client emits).
+    api.onCommit((records) => {
+      for (const stored of records) {
+        if (stored.type === Attested.name) insertVerified(api.db, stored, bind);
+      }
+    });
 
     api.action(
       action(evidenceAttest, {
@@ -178,6 +287,7 @@ export function evidence(options: EvidenceOptions = {}): Plugin {
           const author = bind(ctx.caller);
           if (author === undefined) throw new EvidenceRefusal("no-author", "an attestation needs an author, and this caller speaks for nobody");
           const stored = await ctx.emit(Attested, { subject: input.subject, claim: input.claim, author });
+          insertVerified(api.db, stored, bind);
           return { id: stored.id, author };
         },
       }),
@@ -188,7 +298,7 @@ export function evidence(options: EvidenceOptions = {}): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: (input) => coverage(readAttestations(journal(), bind, { subject: input.requirement.subject }).items, input.requirement),
+        run: (input) => coverage(queryAttestations(api.db, bind, { subject: input.requirement.subject }).items, input.requirement),
       }),
     );
 
@@ -198,7 +308,7 @@ export function evidence(options: EvidenceOptions = {}): Plugin {
         effect: "read",
         world: "niwa",
         run: (input) =>
-          readAttestations(journal(), bind, {
+          queryAttestations(api.db, bind, {
             ...(input.subject === undefined ? {} : { subject: input.subject }),
             ...(input.after === undefined ? {} : { after: input.after }),
             limit: input.limit ?? PAGE,

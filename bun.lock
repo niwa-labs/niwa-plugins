@@ -59,6 +59,7 @@
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
         "@niwa-labs/ui-kit": "*",
+        "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
       },
       "devDependencies": {
@@ -228,6 +229,7 @@
     "@niwa-labs/timer": "link:../niwa/packages/timer",
     "@niwa-labs/ui-kit": "link:../niwa/packages/ui-kit",
     "@niwa-labs/workflow": "link:../niwa/packages/workflow",
+    "drizzle-orm": "link:../niwa/packages/plugin/node_modules/drizzle-orm",
   },
   "packages": {
     "@niwa-labs/agent": ["@niwa-labs/agent@link:../niwa/packages/agent", {}],
@@ -285,6 +287,8 @@
     "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
 
     "csstype": ["csstype@3.2.4", "", {}, "sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ=="],
+
+    "drizzle-orm": ["drizzle-orm@link:../niwa/packages/plugin/node_modules/drizzle-orm", {}],
 
     "react": ["react@19.3.1", "", {}, "sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw=="],
 

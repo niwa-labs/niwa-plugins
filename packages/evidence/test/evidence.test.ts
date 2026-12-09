@@ -290,3 +290,35 @@ test("the attestations are listed a page at a time, in the order they were writt
   expect(mine.next).toBeDefined();
   expect((await ci.call(evidenceList, { subject: PR, limit: 2, after: mine.next })).items.map((one) => one.id)).toEqual(ids.slice(4));
 });
+
+test("attestations survive a host restart and re-verify caller bindings on read", async () => {
+  const home = await tempHome();
+  try {
+    const first = createNiwa({ home: home.path });
+    first.use(evidence());
+    await first.serve();
+    const token = first.issueToken(principalOf("session", "ci-runner"), { grant: grant(["evidence.*"]) });
+    const ci = await connect({ home: home.path, id: "session:ci-runner", token });
+    const { id } = await ci.call(evidenceAttest, { subject: PR, claim: mergeResult(target) });
+    await ci.close();
+    await first.close();
+
+    const second = createNiwa({ home: home.path });
+    second.use(evidence());
+    await second.serve();
+    const requirement = { kind: "ci" as const, at: "merge-result" as const, subject: PR, sourceSha: source, targetSha: target };
+    expect(await second.call(evidenceCovers, { requirement })).toEqual({ covered: true, by: [id] });
+    expect((await second.call(evidenceList, { subject: PR })).items.map((one) => one.id)).toEqual([id]);
+    await second.close();
+
+    // Restart with a binding that no longer recognizes the recorded caller: attestation is excluded on read.
+    const third = createNiwa({ home: home.path });
+    third.use(evidence({ bind: () => undefined }));
+    await third.serve();
+    expect(await third.call(evidenceCovers, { requirement })).toEqual({ covered: false, by: [], why: "none" });
+    expect((await third.call(evidenceList, { subject: PR })).items).toEqual([]);
+    await third.close();
+  } finally {
+    await home.cleanup();
+  }
+});

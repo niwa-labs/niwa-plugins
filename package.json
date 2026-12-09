@@ -39,6 +39,7 @@
     "@niwa-labs/testing": "link:../niwa/packages/testing",
     "@niwa-labs/timer": "link:../niwa/packages/timer",
     "@niwa-labs/ui-kit": "link:../niwa/packages/ui-kit",
-    "@niwa-labs/workflow": "link:../niwa/packages/workflow"
+    "@niwa-labs/workflow": "link:../niwa/packages/workflow",
+    "drizzle-orm": "link:../niwa/packages/plugin/node_modules/drizzle-orm"
   }
 }
