@@ -2,7 +2,7 @@
 
 import type { WorkState } from "@niwa-labs/ui-kit";
 
-import type { ItemState, PlanItem, PlanSummary } from "./actions.ts";
+import type { ItemState, PlanItem, PlanSummary } from "../records.ts";
 
 /** The ring an item is drawn with: a decision still ahead is a wait for somebody. */
 export const ITEM_RING: Readonly<Record<ItemState, WorkState>> = {

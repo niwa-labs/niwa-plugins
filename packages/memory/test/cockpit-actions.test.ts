@@ -1,32 +1,12 @@
-// The copy of the actions the memory page keeps reads what the host answers, the host lists the module, and a share
-// question the memory asked is found among what waits for the owner.
+// The host lists the memory module and a share question is found among what waits for the owner.
 
 import { afterEach, expect, test } from "bun:test";
 import { actionName } from "@niwa-labs/core";
-import { agentList } from "@niwa-labs/agent/records";
-import { requestOpen } from "@niwa-labs/requests/records";
-import { unreadable, unsendable } from "@niwa-labs/testing";
 
-import { memoryGet, memoryList, memoryPageGet, memoryPageList } from "../src/records.ts";
-import { agentListAction, noteGetAction, noteListAction, openAction, pageGetAction, pageListAction } from "../src/cockpit/actions.ts";
 import { shareQuestions } from "../src/cockpit/notes.ts";
 import { bob, closeAll, memoryHost, owner, rin, until } from "./fixtures/host.ts";
 
 afterEach(closeAll);
-
-test.each([
-  ["agent.list", agentListAction, agentList],
-  ["memory.list", noteListAction, memoryList],
-  ["memory.get", noteGetAction, memoryGet],
-  ["memory.page.list", pageListAction, memoryPageList],
-  ["memory.page.get", pageGetAction, memoryPageGet],
-  ["request.open", openAction, requestOpen],
-] as const)("%s is sent as the host takes it and its answer is read", (name, copy, real) => {
-  expect(String(copy.name)).toBe(name);
-  expect(String(real.name)).toBe(name);
-  expect(unsendable(copy.input, real.input)).toEqual([]);
-  expect(unreadable(copy.output, real.output)).toEqual([]);
-});
 
 test("the plugin offers its page to the cockpit", async () => {
   const host = await memoryHost();

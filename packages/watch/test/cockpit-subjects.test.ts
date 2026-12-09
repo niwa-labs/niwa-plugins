@@ -5,11 +5,11 @@ import { expect, test } from "bun:test";
 import { decisionText } from "../src/cockpit/decisions.ts";
 import { matchRecord } from "@niwa-labs/cockpit-sdk";
 
-import type { Reading, WatchState } from "../src/cockpit/actions.ts";
+import type { Reading, WatchState } from "../src/records.ts";
 import { REFRESH_ON, agoText, countByState, incidents, ordered, subjectName, subjectText } from "../src/cockpit/subjects.ts";
 
 function reading(subject: string, state: WatchState, since = 0): Reading {
-  return { subject, state, since, last: since };
+  return { subject: subject as Reading["subject"], state, since, last: since };
 }
 
 test("troubles come first, then subjects that wait for a person, and the longest in a state first", () => {
@@ -21,7 +21,7 @@ test("troubles come first, then subjects that wait for a person, and the longest
     reading("run:loop", "looping"),
     reading("run:stuck", "stuck"),
   ]);
-  expect(list.map((one) => one.subject)).toEqual(["run:stuck", "run:loop", "session:claude a", "run:early", "run:late", "run:idle"]);
+  expect(list.map((one) => String(one.subject))).toEqual(["run:stuck", "run:loop", "session:claude a", "run:early", "run:late", "run:idle"]);
 });
 
 test("states are counted in the order of the page and the empty ones are left out", () => {

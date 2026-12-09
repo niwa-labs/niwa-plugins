@@ -2,14 +2,14 @@
 
 import { expect, test } from "bun:test";
 
-import type { Note, Open } from "../src/cockpit/actions.ts";
-import { memoryChoice, newestFirst, shareQuestions, shownText, sourceText, standingText, topParts } from "../src/cockpit/notes.ts";
+import type { NoteView as Note } from "../src/actions.ts";
+import { memoryChoice, newestFirst, shareQuestions, shownText, sourceText, standingText, topParts, type Open } from "../src/cockpit/notes.ts";
 import { shareDetail, shareReferenceOf } from "../src/share-question.ts";
 
 let counter = 0;
 function note(text: string, extra: Partial<Note> = {}): Note {
   counter += 1;
-  return { note: `note-${String(counter)}`, text, about: "work", source: { kind: "inferred" }, confirmed: false, sources: 1, top: false, pinned: false, revision: 1, written: counter, ...extra };
+  return { memory: "rin", note: `note-${String(counter)}`, text, about: "work", source: { kind: "inferred" }, by: { kind: "owner" }, status: "live", confirmed: false, sources: 1, top: false, pinned: false, revision: 1, changed: counter, written: counter, seq: counter, ...extra };
 }
 
 test("the top layer is by part: the owner first, then each project, then what holds in general, the newest first", () => {
@@ -42,7 +42,7 @@ test("notes are listed newest first", () => {
 test("a source and a note's standing read in a few words", () => {
   expect(sourceText({ kind: "owner" })).toBe("слова владельца");
   expect(sourceText({ kind: "inferred" })).toBe("вывод автора");
-  expect(sourceText({ kind: "session", session: "claude s-1" })).toBe("сессия claude s-1");
+  expect(sourceText({ kind: "session", session: "claude s-1", upto: "l-3" })).toBe("сессия claude s-1");
   expect(sourceText({ kind: "record", record: "r-9" })).toBe("запись r-9");
   expect(standingText({ confirmed: true, sources: 1 })).toBe("подтверждено владельцем");
   expect(standingText({ confirmed: false, sources: 1 })).toBe("один источник");
@@ -56,8 +56,8 @@ test("the memory asked for is shown when an agent has it, else the first", () =>
   expect(memoryChoice("rin", [])).toBeUndefined();
 });
 
-function request(id: string, question: string, from: { kind: string; id?: string } | undefined, title = "May bob be told?"): Open {
-  return { id, to: { kind: "owner" }, question, input: { kind: "confirm", title, detail: "why" }, ...(from === undefined ? {} : { from }) };
+function request(id: string, question: string, from: { kind: "agent" | "session"; id?: string } | undefined, title = "May bob be told?", detail = "why"): Open {
+  return { id, to: { kind: "owner" }, question, input: { kind: "confirm", title, detail }, ...(from === undefined ? {} : { from: from as Extract<Open, { id: string }>["from"] }) } as Open;
 }
 
 test("a share question is one the memory asked, and nothing else that waits is", () => {
@@ -68,7 +68,7 @@ test("a share question is one the memory asked, and nothing else that waits is",
       request("req-3", "deploy.approve", { kind: "agent", id: "rin" }),
       request("req-4", "memory.share", undefined),
       request("req-5", "memory.share", { kind: "session", id: "rin" }),
-      { kind: "paused", invocation: "inv-1" },
+      { kind: "paused", invocation: "inv-1", choices: [] },
     ],
     "rin",
   );
@@ -80,7 +80,7 @@ test("a share question names its note and revision and the purpose, and the text
   const detail = shareDetail(reference, "to plan the week.\nTwo lines");
   expect(shareReferenceOf(detail)).toEqual({ reference, purpose: "to plan the week.\nTwo lines" });
   expect(shareReferenceOf("why")).toBeUndefined();
-  const [found] = shareQuestions([{ ...request("req-1", "memory.share", { kind: "agent", id: "rin" }), input: { kind: "confirm", title: "May bob be told?", detail } }], "rin");
+  const [found] = shareQuestions([request("req-1", "memory.share", { kind: "agent", id: "rin" }, "May bob be told?", detail)], "rin");
   expect(found).toMatchObject({ reference, purpose: "to plan the week.\nTwo lines" });
   expect(shownText(reference, { text: "He is on leave.", revision: 2, status: "live" })).toBe("He is on leave.");
   expect(shownText(reference, { text: "He is on leave.", revision: 3, status: "live" })).toBeUndefined();

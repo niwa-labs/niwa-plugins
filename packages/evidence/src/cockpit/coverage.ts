@@ -1,6 +1,8 @@
 /** What the evidence page makes of attestations and of the requirement a person asks about. */
 
-import type { Address, Attestation, Claim, Requirement, Uncovered } from "./actions.ts";
+import type { Address } from "@niwa-labs/core";
+
+import type { Attestation, Claim, Requirement, Uncovered } from "../records.ts";
 
 /** A commit id as a person reads it. */
 export function shortSha(sha: string): string {
@@ -19,8 +21,8 @@ export function claimText(claim: Claim): string {
 export function who(address: Address): string {
   const kinds: Readonly<Record<string, string>> = { owner: "владелец", client: "клиент", session: "сессия", host: "хост", handler: "обработчик", agent: "агент" };
   const kind = kinds[address.kind] ?? address.kind;
-  if (address.harness !== undefined && address.id !== undefined) return `${kind} ${address.harness}/${address.id}`;
-  return address.id === undefined ? kind : `${kind} ${address.id}`;
+  if ("harness" in address && "id" in address) return `${kind} ${address.harness}/${address.id}`;
+  return "id" in address && address.id !== undefined ? `${kind} ${address.id}` : kind;
 }
 
 /** What it means that a requirement is not covered. */

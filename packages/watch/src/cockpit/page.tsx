@@ -4,7 +4,7 @@ import { EntityLink, recordList, useCall, useProjection } from "@niwa-labs/cockp
 import { CopyValue, StateRing } from "@niwa-labs/ui-kit";
 
 import { decisionText, decisionTypes } from "./decisions.ts";
-import { listAction, type Reading } from "./actions.ts";
+import { watchList, type Reading } from "../records.ts";
 import { KIND_LABEL, REFRESH_ON, RING, STATE_LABEL, agoText, incidents, ordered, subjectName, troubled, type Incident } from "./subjects.ts";
 
 /** The flags the live feed holds: recent ones, not the whole history. */
@@ -57,7 +57,7 @@ function IncidentRow({ incident, now }: { incident: Incident; now: number }) {
 }
 
 export function WatchPage() {
-  const subjects = useCall(listAction, {}, { refreshOn: { types: REFRESH_ON.types } });
+  const subjects = useCall(watchList, {}, { refreshOn: { types: REFRESH_ON.types } });
   const flags = incidents(useProjection(FLAGS));
   const decisions = useProjection(DECISIONS).flatMap(row => {
     const text = decisionText(row);

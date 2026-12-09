@@ -3,11 +3,11 @@
 import { useAction, useCall, useViewer } from "@niwa-labs/cockpit-sdk";
 import { Button, CopyValue, StateRing } from "@niwa-labs/ui-kit";
 
-import { cancelAction, listAction, type CommitmentItem } from "./actions.ts";
+import { commitmentCancel, commitmentList, type CommitmentItem } from "../actions.ts";
 import { RING, STATUS_LABEL, canCancel, commitmentsByStatus } from "./cards.ts";
 
 function CommitmentCard({ commitment }: { commitment: CommitmentItem }) {
-  const cancel = useAction(cancelAction);
+  const cancel = useAction(commitmentCancel);
   const viewer = useViewer();
   return (
     <li data-slot="commitment-card" data-status={commitment.status} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", gap: "0.3rem 0.75rem", paddingBlock: "0.6rem" }}>
@@ -29,7 +29,7 @@ function CommitmentCard({ commitment }: { commitment: CommitmentItem }) {
         ) : null}
       </div>
       <div className="desk-tools min-w-0 text-xs text-muted-foreground" style={{ gridColumn: 2 }}>
-        <span>Автор {commitment.by.kind === "owner" ? "владелец" : [commitment.by.harness, commitment.by.id].filter(Boolean).join("/") || commitment.by.kind}</span>
+        <span>Автор {commitment.by.kind === "owner" ? "владелец" : [("harness" in commitment.by ? commitment.by.harness : undefined), ("id" in commitment.by ? commitment.by.id : undefined)].filter(Boolean).join("/") || commitment.by.kind}</span>
         <CopyValue value={commitment.id} />
         {cancel.isError ? <span role="alert" className="text-destructive">{cancel.error.message}</span> : null}
       </div>
@@ -38,7 +38,7 @@ function CommitmentCard({ commitment }: { commitment: CommitmentItem }) {
 }
 
 export function CommitmentsPage() {
-  const commitments = useCall(listAction, {}, { refreshOn: { types: ["commitment.*"] } });
+  const commitments = useCall(commitmentList, {}, { refreshOn: { types: ["commitment.*"] } });
   const { open, history } = commitmentsByStatus(commitments.data?.items ?? []);
   const list = (items: CommitmentItem[]) => (
     <ul data-slot="commitments" className="divide-y rounded-lg border bg-card px-3">

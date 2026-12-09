@@ -3,8 +3,8 @@
 import type { Viewer } from "@niwa-labs/cockpit-sdk";
 import type { WorkState } from "@niwa-labs/ui-kit";
 
-import { cancelAction } from "./actions.ts";
-import type { CommitmentItem, CommitmentStatus } from "./actions.ts";
+import { commitmentCancel } from "../actions.ts";
+import type { CommitmentItem, CommitmentStatus } from "../actions.ts";
 
 export const RING: Record<CommitmentStatus, WorkState> = {
   proposed: "waiting",
@@ -41,5 +41,5 @@ export function cancellable(status: CommitmentStatus): boolean {
 
 /** Show the cancel control when both the caller's grant and the promise allow it. */
 export function canCancel(commitment: Pick<CommitmentItem, "canCancel">, viewer: Pick<Viewer, "can">): boolean {
-  return commitment.canCancel && viewer.can(cancelAction);
+  return commitment.canCancel && viewer.can(commitmentCancel);
 }

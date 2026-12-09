@@ -2,8 +2,10 @@
 
 import type { WorkState } from "@niwa-labs/ui-kit";
 
-import { cancelMergeAction } from "./actions.ts";
-import type { ChecksState, ObservedPr, PendingMerge, PipelineKind, PrPipeline, PrRef, Repo, RunState } from "./actions.ts";
+import { forgePrMergeCancel } from "../actions.ts";
+import type { ObservedPr, PendingMerge, PrPipeline } from "../actions.ts";
+import type { ChecksState, PipelineKind, PrRef, Repo, RunState } from "../record-types.ts";
+import type { RepoName } from "../targets.ts";
 
 /** A pull request as the server names it: `acme/billing!7`. */
 export function prLabel(pr: PrRef): string {
@@ -86,8 +88,8 @@ export const MODE_LABEL: Readonly<Record<PendingMerge["mode"], string>> = { "aut
  * What cancelling a merge sends: the input the host gave with it, as it is, and only when the action it names is the one
  * the page knows how to call. A merge held by another action is shown, not cancelled from here.
  */
-export function cancelInput(pending: PendingMerge): { repo: { host: string; path: string }; number: number } | undefined {
-  return pending.cancel.action === cancelMergeAction.name ? pending.cancel.input : undefined;
+export function cancelInput(pending: PendingMerge): { repo: RepoName; number: number } | undefined {
+  return pending.cancel.action === forgePrMergeCancel.name ? pending.cancel.input : undefined;
 }
 
 /** The pull requests by repository, in the order they came, and each repository where its first pull request stands. */

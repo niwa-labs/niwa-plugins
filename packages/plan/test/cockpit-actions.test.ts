@@ -1,22 +1,10 @@
-// The copy of the plan actions the cockpit module keeps reads what the host answers, and the host lists the module.
+// The host lists the plan cockpit module.
 
 import { expect, test } from "bun:test";
 import { actionName } from "@niwa-labs/core";
-import { createNiwa, tempHome, unreadable, unsendable } from "@niwa-labs/testing";
+import { createNiwa, tempHome } from "@niwa-labs/testing";
 
 import { plan } from "../src/index.ts";
-import { planGet, planList } from "../src/records.ts";
-import { getAction, listAction } from "../src/cockpit/actions.ts";
-
-test.each([
-  ["plan.list", listAction, planList],
-  ["plan.get", getAction, planGet],
-] as const)("%s is sent as the host takes it and its answer is read", (name, copy, real) => {
-  expect(String(copy.name)).toBe(name);
-  expect(String(real.name)).toBe(name);
-  expect(unsendable(copy.input, real.input)).toEqual([]);
-  expect(unreadable(copy.output, real.output)).toEqual([]);
-});
 
 test("the plugin offers its page to the cockpit", async () => {
   const home = await tempHome();

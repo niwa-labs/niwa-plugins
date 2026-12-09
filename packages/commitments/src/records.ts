@@ -12,54 +12,45 @@
  * so a promise that carries one, or that rewords what he said, is put to him as it stands.
  */
 
-import { Address, EntityDescription, IdText, actionRef, getRef, idSchema, listRef, queryOf, record } from "@niwa-labs/core";
-import type { Id, TypeQuery } from "@niwa-labs/core";
-import { AgentName, BriefingSectionInput, BriefingSectionOutput } from "@niwa-labs/agent/records";
+import { Address, actionRef, queryOf, record } from "@niwa-labs/core";
+import type { TypeQuery } from "@niwa-labs/core";
+import { BriefingSectionInput, BriefingSectionOutput } from "@niwa-labs/agent/records";
 import { QuestionName, RequestId } from "@niwa-labs/requests/records";
 import { z } from "zod";
 
-/** The id of a commitment, `com-3fa9c2`. */
-export const CommitmentId = idSchema("commitment");
-export type CommitmentId = Id<"commitment">;
-
-/** Who a promise binds: the one who makes it, or the owner. */
-export const CommitmentParty = z.enum(["self", "owner"]);
-export type CommitmentParty = z.infer<typeof CommitmentParty>;
-
-/** The last moment a date can hold, in milliseconds since the epoch. */
-export const MAX_MOMENT = 8_640_000_000_000_000;
-
-/** A moment in milliseconds since the epoch, one a date can hold. */
-export const Moment = z.number().int().nonnegative().max(MAX_MOMENT);
-
-/** Why a commitment stands: whose word made it. */
-export const CommitmentBasis = z.discriminatedUnion("kind", [
-  /** The one who made it promised it for itself. */
-  z.strictObject({ kind: z.literal("own") }),
-  /** The owner made it himself. */
-  z.strictObject({ kind: z.literal("owner") }),
-  /** An agent made it from a record of the owner's words: a message or a turn he wrote, which holds the promise as worded. */
-  z.strictObject({ kind: z.literal("owner-words"), record: z.string().min(1) }),
-  /** The owner confirmed what an agent proposed, by answering this request. */
-  z.strictObject({ kind: z.literal("owner-confirmed"), request: RequestId }),
-]);
-export type CommitmentBasis = z.infer<typeof CommitmentBasis>;
-
-/** What every commitment says about itself, proposed or made. */
-const Terms = {
-  id: CommitmentId,
-  /** What is promised. */
-  text: z.string().min(1),
-  /** A few words a person reads in a list. */
-  description: EntityDescription,
-  /** Who made it. */
-  by: Address,
-  /** The agent whose inbox it is delivered to when it comes due. */
-  to: AgentName,
-  party: CommitmentParty,
-  /** The deadline. A commitment without one is open until it is done or cancelled. */
-  due: Moment.optional(),
+import {
+  CommitmentBasis,
+  CommitmentEntity,
+  CommitmentId,
+  CommitmentParty,
+  CommitmentStatus,
+  CommitmentTerms,
+  ENDED,
+  MAX_MOMENT,
+  Moment,
+  commitmentCancel,
+  commitmentDone,
+  commitmentGet,
+  commitmentList,
+  commitmentMake,
+} from "./actions.ts";
+export {
+  CommitmentBasis,
+  CommitmentEntity,
+  CommitmentId,
+  CommitmentParty,
+  CommitmentStatus,
+  ENDED,
+  MAX_MOMENT,
+  Moment,
+  commitmentCancel,
+  commitmentDone,
+  commitmentGet,
+  commitmentList,
+  commitmentMake,
 };
+
+const Terms = CommitmentTerms;
 
 /** A commitment was made: it stands from now on. */
 export const CommitmentMade = record("commitment.made", z.object({ ...Terms, basis: CommitmentBasis }));
@@ -138,74 +129,8 @@ export const COMMITMENT_TYPES = [
   CommitmentCancelled,
 ] as const;
 
-/**
- * Where a commitment stands: proposed to the owner, open, due (delivered and waiting to be done),
- * or how it ended.
- */
-export const CommitmentStatus = z.enum(["proposed", "open", "due", "kept", "kept-late", "missed", "cancelled", "declined"]);
-export type CommitmentStatus = z.infer<typeof CommitmentStatus>;
-
-/** Commitments in these states have left the active list. A missed one can still be kept late. */
-export const ENDED: readonly CommitmentStatus[] = ["kept", "kept-late", "missed", "cancelled", "declined"];
-
 /** The name of the question that asks the owner to confirm a proposed commitment. */
 export const CONFIRM_QUESTION: QuestionName = QuestionName.parse("commitment.confirm");
-
-export const commitmentMake = actionRef("commitment.make", {
-  description:
-    "Makes a commitment: what is promised, the agent whose inbox it is delivered to at its deadline, and the deadline if it has one, in milliseconds since the epoch. Your own promise (party self) stands at once. A promise on the owner's behalf or one that sets him a deadline (party owner) stands only from his words: cite a record he wrote that holds the promise as you word it, with no deadline of your own (basis owner-words). Otherwise, including any promise with a deadline, it is proposed to him and stands once he confirms it himself. Every commitment is listed with a way to cancel it.",
-  input: z.strictObject({
-    text: z.string().min(1),
-    description: EntityDescription.optional(),
-    to: AgentName,
-    party: CommitmentParty.default("self"),
-    due: Moment.optional(),
-    /** The record of the owner's words a promise for him is made from. */
-    basis: z.strictObject({ kind: z.literal("owner-words"), record: z.string().min(1) }).optional(),
-  }),
-  output: z.object({ id: CommitmentId, status: z.enum(["open", "proposed"]) }),
-});
-
-export const commitmentDone = actionRef("commitment.done", {
-  description: "Says a commitment is done. Only the one who made it, or the owner, may.",
-  input: z.strictObject({ id: IdText, note: z.string().min(1).optional() }),
-  output: z.object({ id: CommitmentId, status: CommitmentStatus }),
-});
-
-export const commitmentCancel = actionRef("commitment.cancel", {
-  description:
-    "Cancels a commitment that has not ended. The owner may cancel any; the one who made it may cancel its own promise, not one made for the owner.",
-  input: z.strictObject({ id: IdText, reason: z.string().min(1).optional() }),
-  output: z.object({ id: CommitmentId, status: CommitmentStatus }),
-});
-
-export const commitmentList = listRef("commitment.list", {
-  kind: "commitment",
-  noun: "commitment",
-  detail: "Oldest first; the filters narrow by where it stands and by the agent it is delivered to.",
-  filter: { status: CommitmentStatus.optional(), to: AgentName.optional() },
-  item: { by: Address, canCancel: z.boolean(), status: CommitmentStatus, party: CommitmentParty, to: AgentName, due: Moment.optional() },
-});
-
-/** One commitment, whole. */
-export const CommitmentEntity = z.object({
-  ...Terms,
-  status: CommitmentStatus,
-  /** Whose word it stands on; absent while it is proposed. */
-  basis: CommitmentBasis.optional(),
-  /** Who ended it, when it was done or cancelled by an address. */
-  endedBy: Address.optional(),
-  /** What was said when it ended: the note of a done one, the reason of a cancelled one. */
-  note: z.string().optional(),
-});
-export type CommitmentEntity = z.infer<typeof CommitmentEntity>;
-
-export const commitmentGet = getRef("commitment.get", {
-  kind: "commitment",
-  noun: "commitment",
-  detail: "It carries what was promised, who made it, whose word it stands on and where it stands.",
-  entity: CommitmentEntity,
-});
 
 /** The section of an agent's briefing: the commitments delivered to it or made by it that have not ended. */
 export const commitmentBriefing = actionRef("commitment.briefing", {

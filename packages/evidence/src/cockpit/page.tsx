@@ -5,14 +5,14 @@ import { useState } from "react";
 import { useAction, useCall } from "@niwa-labs/cockpit-sdk";
 import { Button, CopyValue, DataValue, StateRing } from "@niwa-labs/ui-kit";
 
-import { coversAction, listAction, type Attestation } from "./actions.ts";
+import { evidenceCovers, evidenceList, type Attestation } from "../records.ts";
 import { EMPTY_FORM, UNCOVERED_TEXT, bySubject, claimText, requirementFromForm, requirementOf, who, type RequirementForm } from "./coverage.ts";
 
 const REFRESH = { refreshOn: { types: ["evidence.attested"] } };
 
 /** Whether what an attestation says still stands: the host answers for the requirement it stands for. */
 function Standing({ attestation }: { attestation: Attestation }) {
-  const covered = useCall(coversAction, { requirement: requirementOf(attestation) }, REFRESH);
+  const covered = useCall(evidenceCovers, { requirement: requirementOf(attestation) }, REFRESH);
   if (covered.isPending) return <span>Проверяем актуальность…</span>;
   if (covered.isError) return <span>Не удалось проверить актуальность</span>;
   if (!covered.data.covered) return <span>{UNCOVERED_TEXT[covered.data.why ?? "none"]}</span>;
@@ -48,7 +48,7 @@ function Field({ label, value, onChange }: { label: string; value: string; onCha
 
 function CoverageCheck() {
   const [form, setForm] = useState<RequirementForm>(EMPTY_FORM);
-  const covers = useAction(coversAction);
+  const covers = useAction(evidenceCovers);
   const parsed = requirementFromForm(form);
   const set = (change: Partial<RequirementForm>): void => setForm({ ...form, ...change });
   return (
@@ -83,7 +83,7 @@ function CoverageCheck() {
 }
 
 export function EvidencePage() {
-  const attestations = useCall(listAction, {}, REFRESH);
+  const attestations = useCall(evidenceList, {}, REFRESH);
   return (
     <div className="desk-page">
       {attestations.isPending ? (

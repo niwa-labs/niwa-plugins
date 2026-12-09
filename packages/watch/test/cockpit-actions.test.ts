@@ -1,18 +1,10 @@
-// The copy of the watch actions the cockpit module keeps reads what the host answers, and the host lists the module.
+// The host lists the watch cockpit module.
 
 import { expect, test } from "bun:test";
 import { actionName } from "@niwa-labs/core";
-import { createNiwa, tempHome, unreadable, unsendable } from "@niwa-labs/testing";
+import { createNiwa, tempHome } from "@niwa-labs/testing";
 
 import { watch } from "../src/index.ts";
-import { watchList } from "../src/records.ts";
-import { listAction } from "../src/cockpit/actions.ts";
-
-test("the subjects are read from what the host answers", () => {
-  expect(String(listAction.name)).toBe(String(watchList.name));
-  expect(unsendable(listAction.input, watchList.input)).toEqual([]);
-  expect(unreadable(listAction.output, watchList.output)).toEqual([]);
-});
 
 test("the plugin offers its page to the cockpit", async () => {
   const home = await tempHome();

@@ -2,7 +2,8 @@
 
 import { expect, test } from "bun:test";
 
-import type { ObservedPr, PendingMerge, PrPipeline, PrRef } from "../src/cockpit/actions.ts";
+import type { ObservedPr, PendingMerge, PrPipeline } from "../src/actions.ts";
+import type { PrRef } from "../src/record-types.ts";
 import { armedBy, byRepo, cancelInput, pipelineText, prKey, prLabel, repoLabel } from "../src/cockpit/pulls.ts";
 
 const A = "a".repeat(40);

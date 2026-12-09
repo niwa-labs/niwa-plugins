@@ -3,7 +3,7 @@
 import { PageLink, pathFor, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
 import { CopyValue, StateRing } from "@niwa-labs/ui-kit";
 
-import { getAction, listAction, type PlanSummary, type PlanView } from "./actions.ts";
+import { planGet, planList, type PlanSummary, type PlanView } from "../records.ts";
 import { ITEM_LABEL, ITEM_RING, changeText, changesBetween, plansInOrder, progressOf, revisionOf, type ItemChange } from "./revisions.ts";
 
 const REFRESH = { refreshOn: { types: ["plan.revised"] } };
@@ -47,10 +47,10 @@ function ItemRow({ change }: { change: ItemChange }) {
 }
 
 function PlanDetail({ of, asked }: { of: string; asked: string | undefined }) {
-  const latest = useCall(getAction, { of }, REFRESH);
+  const latest = useCall(planGet, { of }, REFRESH);
   const rev = latest.data === undefined ? undefined : (revisionOf(asked, latest.data.revisions) ?? latest.data.rev);
-  const shown = useCall(getAction, { of, rev }, { ...REFRESH, enabled: rev !== undefined && rev !== latest.data?.rev });
-  const earlier = useCall(getAction, { of, rev: rev === undefined ? undefined : rev - 1 }, { ...REFRESH, enabled: rev !== undefined && rev > 1 });
+  const shown = useCall(planGet, { of, rev }, { ...REFRESH, enabled: rev !== undefined && rev !== latest.data?.rev });
+  const earlier = useCall(planGet, { of, rev: rev === undefined ? undefined : rev - 1 }, { ...REFRESH, enabled: rev !== undefined && rev > 1 });
   if (latest.isPending) return <p className="text-sm text-muted-foreground">Загружаем план…</p>;
   if (latest.isError) return <p role="alert" className="text-sm text-destructive">Не удалось загрузить план. {latest.error.message}</p>;
   const plan: PlanView | undefined = rev === latest.data.rev ? latest.data : shown.data;
@@ -96,7 +96,7 @@ function PlanDetail({ of, asked }: { of: string; asked: string | undefined }) {
 }
 
 export function PlansPage({ search }: PageProps<"/plans">) {
-  const plans = useCall(listAction, {}, REFRESH);
+  const plans = useCall(planList, {}, REFRESH);
   const ordered = plansInOrder(plans.data?.plans ?? []);
   const selected = search["of"] ?? ordered[0]?.of;
   const requestedRevision = search["of"] === undefined ? undefined : search["rev"];

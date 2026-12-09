@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { createViewer } from "@niwa-labs/cockpit-sdk";
 
-import { CommitmentStatus } from "../src/cockpit/actions.ts";
+import { CommitmentStatus } from "../src/actions.ts";
 import { RING, canCancel, cancellable, commitmentsByStatus } from "../src/cockpit/cards.ts";
 
 test("a commitment can be cancelled until it ends", () => {

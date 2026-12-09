@@ -1,12 +1,18 @@
 /** What the memory page makes of notes and of the questions that wait: the top layer by part, sources, and share questions. */
 
+import type { requestOpen } from "@niwa-labs/requests/records";
+import type { z } from "zod";
+
 import { SHARE_QUESTION, shareReferenceOf } from "../share-question.ts";
 import type { ShareReference } from "../share-question.ts";
-import type { Note, NoteSource, Open, OpenRequest } from "./actions.ts";
+import type { NoteSource, NoteView as Note } from "../actions.ts";
 
 export { SHARE_QUESTION };
+export type Open = z.output<typeof requestOpen.output>["requests"][number];
+type OpenRequest = Extract<Open, { question: string }>;
 
-/** A part of the top layer: what it is called and the notes in it. */
+/** The top layer by part, as the memory shows it to an agent. */
+export type NoteStanding = Pick<Note, "confirmed" | "sources">;
 export type TopPart = { heading: string; notes: Note[] };
 
 /**

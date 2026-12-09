@@ -2,17 +2,17 @@
 
 import { expect, test } from "bun:test";
 
-import { evidenceCovers } from "../src/records.ts";
-import type { Attestation } from "../src/cockpit/actions.ts";
+import { evidenceCovers, type Attestation } from "../src/records.ts";
 import { EMPTY_FORM, bySubject, claimText, requirementFromForm, requirementKey, requirementOf, shortSha, who } from "../src/cockpit/coverage.ts";
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
 const C = "c".repeat(40);
-const OWNER = { kind: "owner" };
+const OWNER = { kind: "owner" } as const;
 
 const merge = (subject: string, at: number): Attestation => ({
   id: `e-${String(at)}`,
+  seq: at,
   subject,
   at,
   author: OWNER,

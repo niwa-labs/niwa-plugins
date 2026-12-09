@@ -1,10 +1,25 @@
 /** The memory of an agent: what is shown first, every note it holds, its pages, and the questions waiting for the owner. */
 
+import { requestOpen } from "@niwa-labs/requests/records";
+import type { agentList } from "@niwa-labs/agent/records";
 import { EntityLink, PageCommands, PageLink, pathFor, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
 import { CopyValue, DataValue, Markdown } from "@niwa-labs/ui-kit";
 
-import { MAX_NOTES, agentListAction, noteGetAction, noteListAction, openAction, pageGetAction, pageListAction, type Note, type NoteSource, type PageItem, type PageSummary } from "./actions.ts";
-import { memoryChoice, newestFirst, shareQuestions, shownText, sourceText, standingText, topParts, type ShareQuestion } from "./notes.ts";
+import {
+  MAX_NOTES,
+  memoryGet,
+  memoryList,
+  memoryPageGet,
+  memoryPageList,
+  type NoteSource,
+  type NoteView as Note,
+  type PageItemView as PageItem,
+  type PageSummary,
+} from "../actions.ts";
+import { memoryChoice, newestFirst, shareQuestions, shownText, sourceText, standingText, topParts, type Open, type ShareQuestion } from "./notes.ts";
+
+// `@niwa-labs/agent/records` pulls server-only `sessions` bindings, so keep only its wire contract type.
+const agentListAction = { name: "agent.list", input: { "~standard": {} }, output: { "~standard": {} } } as unknown as typeof agentList;
 
 const NOTES = { refreshOn: { types: ["memory.note.*", "memory.consolidated"] } };
 const PAGES = { refreshOn: { types: ["memory.page.*"] } };
@@ -84,7 +99,7 @@ function PageItemRow({ item }: { item: PageItem }) {
 }
 
 function PageBody({ memory, page }: { memory: string; page: string }) {
-  const got = useCall(pageGetAction, { memory, page }, PAGE_BODY);
+  const got = useCall(memoryPageGet, { memory, page }, PAGE_BODY);
   if (got.isPending) return <p className="text-sm text-muted-foreground">Загружаем страницу…</p>;
   if (got.isError) return <Failed what="страницу" message={got.error.message} />;
   const preset = { memory, page, revision: got.data.revision };
@@ -107,7 +122,7 @@ function PageBody({ memory, page }: { memory: string; page: string }) {
 }
 
 function Pages({ memory, open }: { memory: string; open: string | undefined }) {
-  const pages = useCall(pageListAction, { memory }, PAGES);
+  const pages = useCall(memoryPageList, { memory }, PAGES);
   if (pages.isPending) return <p className="text-sm text-muted-foreground">Загружаем страницы…</p>;
   if (pages.isError) return <Failed what="страницы" message={pages.error.message} />;
   if (pages.data.pages.length === 0) return <p className="text-sm text-muted-foreground">Для этой памяти пока нет страниц.</p>;
@@ -132,7 +147,7 @@ function Pages({ memory, open }: { memory: string; open: string | undefined }) {
 
 /** The note a question is about, read when it is shown: its text only while it holds as the question named it. */
 function QuestionNote({ reference }: { reference: NonNullable<ShareQuestion["reference"]> }) {
-  const got = useCall(noteGetAction, { memory: reference.memory, note: reference.note }, NOTES);
+  const got = useCall(memoryGet, { memory: reference.memory, note: reference.note }, NOTES);
   if (got.isPending) return <span className="text-xs text-muted-foreground">Загружаем заметку…</span>;
   if (got.isError) return <span className="text-xs text-muted-foreground">Заметка больше недоступна.</span>;
   const text = shownText(reference, got.data);
@@ -144,10 +159,10 @@ function QuestionNote({ reference }: { reference: NonNullable<ShareQuestion["ref
 }
 
 function ShareQuestions({ memory }: { memory: string }) {
-  const open = useCall(openAction, {}, SHARES);
+  const open = useCall(requestOpen, {}, SHARES);
   if (open.isPending) return <p className="text-sm text-muted-foreground">Загружаем вопросы…</p>;
   if (open.isError) return <Failed what="вопросы" message={open.error.message} />;
-  const questions = shareQuestions(open.data.requests, memory);
+  const questions = shareQuestions(open.data.requests as unknown as Open[], memory);
   if (questions.length === 0) return <p className="text-sm text-muted-foreground">Нет вопросов о доступе к этой памяти.</p>;
   return (
     <ul data-slot="share-questions" className="divide-y rounded-lg border bg-card px-3 text-card-foreground">
@@ -166,7 +181,7 @@ function ShareQuestions({ memory }: { memory: string }) {
 }
 
 function MemoryView({ memory, page }: { memory: string; page: string | undefined }) {
-  const notes = useCall(noteListAction, { memory, limit: MAX_NOTES }, NOTES);
+  const notes = useCall(memoryList, { memory, limit: MAX_NOTES }, NOTES);
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <section className="flex min-w-0 flex-col gap-2">

@@ -1,12 +1,9 @@
-// The copy of the forge actions the cockpit module keeps reads what the host answers and sends what it takes,
-// and the merge it shows can be called off with what the host gave.
+// The forge cockpit module uses canonical host action references directly and cancels armed merges cleanly.
 
 import { afterEach, expect, test } from "bun:test";
 import { actionName } from "@niwa-labs/core";
-import { unreadable, unsendable } from "@niwa-labs/testing";
 
-import { forgePrList, forgePrMerge, forgePrMergeCancel, forgePrMergePending, forgeRepoList, forgeRepoSync, forgeRepoWatch } from "../src/index.ts";
-import { cancelMergeAction, pendingAction, prListAction, repoListAction, repoSyncAction } from "../src/cockpit/actions.ts";
+import { forgePrMerge, forgePrMergeCancel, forgePrMergePending, forgeRepoWatch } from "../src/index.ts";
 import { cancelInput } from "../src/cockpit/pulls.ts";
 import { sha } from "./fake-gitlab.ts";
 import { BILLING, forgeHost, openMr } from "./support.ts";
@@ -15,19 +12,6 @@ import type { ForgeHost } from "./support.ts";
 const hosts: ForgeHost[] = [];
 afterEach(async () => {
   for (const host of hosts.splice(0)) await host.stop();
-});
-
-test.each([
-  ["forge.repo.list", repoListAction, forgeRepoList],
-  ["forge.repo.sync", repoSyncAction, forgeRepoSync],
-  ["forge.pr.list", prListAction, forgePrList],
-  ["forge.pr.merge.pending", pendingAction, forgePrMergePending],
-  ["forge.pr.merge.cancel", cancelMergeAction, forgePrMergeCancel],
-] as const)("%s is sent as the host takes it and its answer is read", (name, copy, real) => {
-  expect(String(copy.name)).toBe(name);
-  expect(String(real.name)).toBe(name);
-  expect(unsendable(copy.input, real.input)).toEqual([]);
-  expect(unreadable(copy.output, real.output)).toEqual([]);
 });
 
 test("the plugin offers its page to the cockpit", async () => {

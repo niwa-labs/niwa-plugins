@@ -2,7 +2,7 @@
 
 import type { WorkState } from "@niwa-labs/ui-kit";
 
-import type { Reading, StuckKind, WatchState } from "./actions.ts";
+import type { Reading, StuckKind, WatchState } from "../records.ts";
 
 /**
  * The records after which the list of subjects is read again: those that move a subject between states. A session's

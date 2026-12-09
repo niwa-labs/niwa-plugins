@@ -3,7 +3,8 @@
 import { HostCallError, useAction, useCall } from "@niwa-labs/cockpit-sdk";
 import { Button, CopyValue, DataValue, StateRing } from "@niwa-labs/ui-kit";
 
-import { cancelMergeAction, pendingAction, prListAction, repoListAction, repoSyncAction, type ObservedPr, type PendingMerge, type Repo } from "./actions.ts";
+import { forgePrMergeCancel, forgePrMergePending, forgePrList, forgeRepoList, forgeRepoSync, type ObservedPr, type PendingMerge } from "../actions.ts";
+import type { Repo } from "../record-types.ts";
 import { CHECKS_LABEL, CHECKS_RING, MODE_LABEL, PIPELINE_RING, PIPELINE_STATUS, PR_STATUS, armedBy, byRepo, cancelInput, pipelineText, prKey, prLabel, repoLabel } from "./pulls.ts";
 
 const REFRESH = { refreshOn: { types: ["forge.*"] } };
@@ -15,7 +16,7 @@ function errorStatus(error: Error): string {
 }
 
 function RepoRow({ repo }: { repo: Repo }) {
-  const sync = useAction(repoSyncAction);
+  const sync = useAction(forgeRepoSync);
   return (
     <li data-slot="repo-row" className="flex min-w-0 flex-wrap items-center gap-3 py-2">
       <DataValue value={repoLabel(repo)} />
@@ -29,7 +30,7 @@ function RepoRow({ repo }: { repo: Repo }) {
 }
 
 function ArmedCard({ pending, title }: { pending: PendingMerge; title: string | undefined }) {
-  const cancel = useAction(cancelMergeAction);
+  const cancel = useAction(forgePrMergeCancel);
   const input = cancelInput(pending);
   return (
     <li data-slot="armed-merge" data-mode={pending.mode} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.6rem" }}>
@@ -92,9 +93,9 @@ function Failed({ what, error }: { what: string; error: Error }) {
 }
 
 export function ForgePage() {
-  const repos = useCall(repoListAction, {}, REFRESH);
-  const pending = useCall(pendingAction, {}, REFRESH);
-  const prs = useCall(prListAction, {}, REFRESH);
+  const repos = useCall(forgeRepoList, {}, REFRESH);
+  const pending = useCall(forgePrMergePending, {}, REFRESH);
+  const prs = useCall(forgePrList, {}, REFRESH);
   const titles = new Map((prs.data?.items ?? []).map((one) => [prKey(one.pr), one.title]));
   const armed = armedBy(pending.data?.items ?? []);
   return (
