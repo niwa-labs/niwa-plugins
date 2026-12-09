@@ -54,7 +54,14 @@ async function resultOf(host: ForgeHost, run: string): Promise<unknown> {
 
 /** Wait until the run is suspended on a record. */
 const suspended = (host: ForgeHost) =>
-  eventually(async () => (await host.niwa.records.read({ types: ["niwa.invocation.state"], filter: { state: "waiting" } })).length > 0, 20_000, "the run should wait");
+  eventually(
+    async () =>
+      (await host.niwa.records.read({ types: ["workflow.step.started"] })).some(
+        (row) => (row.data as { action?: string }).action === "workflow.script.wait",
+      ),
+    20_000,
+    "the run should wait",
+  );
 
 const REPO = JSON.stringify({ host: BILLING.host, path: BILLING.path });
 
