@@ -219,8 +219,19 @@ function insertVerifiedRow(client: DrizzleDb, stored: StoredRecord, bind: Caller
     .run();
 }
 
+function hasAttestation(db: PluginDb, id: string): boolean {
+  if (!db.open) return false;
+  return (
+    db.client
+      .select({ id: evidenceAttestations.id })
+      .from(evidenceAttestations)
+      .where(eq(evidenceAttestations.id, id))
+      .get() !== undefined
+  );
+}
+
 function insertVerified(db: PluginDb, stored: StoredRecord, bind: CallerBinding): void {
-  if (!db.open) return;
+  if (!db.open || hasAttestation(db, String(stored.id))) return;
   insertVerifiedRow(db.client, stored, bind);
 }
 
@@ -275,11 +286,15 @@ export function evidence(options: EvidenceOptions = {}): Plugin {
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "evidence", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
 
-    // Index any verified `evidence.attested` record committed to the journal (including direct client emits).
+    // Index verified `evidence.attested` records written directly to the journal (skipping rows
+    // already committed atomically by `evidence.attest`), with a durable subscription for crash recovery.
     api.onCommit((records) => {
       for (const stored of records) {
         if (stored.type === Attested.name) insertVerified(api.db, stored, bind);
       }
+    });
+    api.on(Attested, { id: "evidence-index", from: "start" }, (_data, _step, stored) => {
+      insertVerified(api.db, stored, bind);
     });
 
     api.action(

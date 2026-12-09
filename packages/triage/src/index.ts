@@ -170,15 +170,6 @@ function insertReport(client: DrizzleDb, report: TriageReport, atSeq: number): v
   }
 }
 
-function applyCommittedReport(db: PluginDb, row: StoredRecord): void {
-  if (!db.open || row.type !== TriageReported.name) return;
-  const parsed = TriageReportSchema.safeParse(row.data);
-  if (!parsed.success) return;
-  db.transaction((tx) => {
-    insertReport(tx.client, parsed.data, Number(row.seq));
-  });
-}
-
 /** The shadow triage plugin. */
 export function triage(options: TriageOptions = {}): Plugin {
   const configuredActions = validateReadOnlyActions(options.readOnlyActions);
@@ -194,12 +185,6 @@ export function triage(options: TriageOptions = {}): Plugin {
   return plugin("triage", (api) => {
     api.db.migrate(TRIAGE_MIGRATIONS);
     api.declare(...TRIAGE_TYPES);
-
-    api.onCommit((records) => {
-      for (const row of records) {
-        if (row.type === TriageReported.name) applyCommittedReport(api.db, row);
-      }
-    });
 
     let clock: (() => number) | undefined;
     const now = (): number => clock?.() ?? Date.now();

@@ -15,6 +15,7 @@ import {
   IdIndex,
   UnknownId,
   action,
+  actionRef,
   confirmOptions,
   isYes,
   recordId,
@@ -29,7 +30,7 @@ import { REQUEST_TYPES, RequestCancelled, RequestCreated, RequestExpired, fold a
 import { TimerSlept, timerSleepRequest } from "@niwa-labs/timer/records";
 import { fileURLToPath } from "node:url";
 
-import type { z } from "zod";
+import { z } from "zod";
 
 import {
   COMMITMENT_TYPES,
@@ -254,122 +255,6 @@ function nextOrder(client: DrizzleDb): number {
   return (row?.maxOrder ?? 0) + 1;
 }
 
-function applyCommittedRecord(db: PluginDb, row: StoredRecord): void {
-  if (!db.open) return;
-  db.transaction((tx) => {
-    if (row.type === CommitmentProposed.name) {
-      const parsed = CommitmentProposed.schema.safeParse(row.data);
-      if (!parsed.success) return;
-      const terms = parsed.data;
-      const existing = tx.select().from(commitmentsTable).where(eq(commitmentsTable.id, terms.id)).get();
-      if (existing === undefined) {
-        tx.insert(commitmentsTable)
-          .values({
-            id: terms.id,
-            seed: String(row.id),
-            text: terms.text,
-            description: terms.description,
-            byJson: JSON.stringify(terms.by),
-            to: terms.to,
-            party: terms.party,
-            due: terms.due ?? null,
-            status: "proposed",
-            basisJson: null,
-            proposalRecordId: String(row.id),
-            endedByJson: null,
-            note: null,
-            createdOrder: nextOrder(tx.client),
-          })
-          .run();
-      } else if (existing.proposalRecordId === null) {
-        tx.update(commitmentsTable)
-          .set({ proposalRecordId: String(row.id) })
-          .where(eq(commitmentsTable.id, terms.id))
-          .run();
-      }
-      return;
-    }
-
-    if (row.type === CommitmentMade.name) {
-      const parsed = CommitmentMade.schema.safeParse(row.data);
-      if (!parsed.success) return;
-      const { basis, ...terms } = parsed.data;
-      const existing = tx.select().from(commitmentsTable).where(eq(commitmentsTable.id, terms.id)).get();
-      if (existing === undefined) {
-        tx.insert(commitmentsTable)
-          .values({
-            id: terms.id,
-            seed: String(row.id),
-            text: terms.text,
-            description: terms.description,
-            byJson: JSON.stringify(terms.by),
-            to: terms.to,
-            party: terms.party,
-            due: terms.due ?? null,
-            status: "open",
-            basisJson: JSON.stringify(basis),
-            proposalRecordId: null,
-            endedByJson: null,
-            note: null,
-            createdOrder: nextOrder(tx.client),
-          })
-          .run();
-      } else if (existing.status === "proposed") {
-        tx.update(commitmentsTable)
-          .set({
-            text: terms.text,
-            description: terms.description,
-            byJson: JSON.stringify(terms.by),
-            to: terms.to,
-            party: terms.party,
-            due: terms.due ?? null,
-            status: "open",
-            basisJson: JSON.stringify(basis),
-          })
-          .where(and(eq(commitmentsTable.id, terms.id), eq(commitmentsTable.status, "proposed")))
-          .run();
-      }
-      return;
-    }
-
-    const id = (row.data as { id?: string } | null)?.id;
-    if (typeof id !== "string") return;
-    const existing = tx.select().from(commitmentsTable).where(eq(commitmentsTable.id, id)).get();
-    if (existing === undefined) return;
-    const status = existing.status as CommitmentStatus;
-
-    if (row.type === CommitmentDelivered.name && status === "open") {
-      tx.update(commitmentsTable).set({ status: "due" }).where(eq(commitmentsTable.id, id)).run();
-    } else if (row.type === CommitmentMissed.name && (status === "due" || status === "open")) {
-      tx.update(commitmentsTable).set({ status: "missed" }).where(eq(commitmentsTable.id, id)).run();
-    } else if (row.type === CommitmentDeclined.name && status === "proposed") {
-      tx.update(commitmentsTable).set({ status: "declined" }).where(eq(commitmentsTable.id, id)).run();
-    } else if (row.type === CommitmentKept.name && (status === "open" || status === "due" || status === "missed")) {
-      const parsed = CommitmentKept.schema.safeParse(row.data);
-      if (!parsed.success) return;
-      tx.update(commitmentsTable)
-        .set({
-          status: status === "missed" ? "kept-late" : "kept",
-          endedByJson: parsed.data.by === undefined ? null : JSON.stringify(parsed.data.by),
-          note: parsed.data.note ?? null,
-        })
-        .where(eq(commitmentsTable.id, id))
-        .run();
-    } else if (row.type === CommitmentCancelled.name && !ENDED.includes(status)) {
-      const parsed = CommitmentCancelled.schema.safeParse(row.data);
-      if (!parsed.success) return;
-      tx.update(commitmentsTable)
-        .set({
-          status: "cancelled",
-          endedByJson: parsed.data.by === undefined ? null : JSON.stringify(parsed.data.by),
-          note: parsed.data.reason ?? null,
-        })
-        .where(eq(commitmentsTable.id, id))
-        .run();
-    }
-  });
-}
-
 /** The commitments plugin. */
 export function commitments(opts: CommitmentsOptions = {}): Plugin {
   const bind: CallerBinding = bindingOf(opts.messages);
@@ -383,12 +268,99 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
 
     const journal = () => api.journal?.();
 
-    const commitmentTypeNames = new Set<string>(COMMITMENT_TYPES.map((type) => type.name));
-    api.onCommit((records) => {
-      for (const row of records) {
-        if (commitmentTypeNames.has(row.type)) applyCommittedRecord(api.db, row);
-      }
+    const commitmentRecordRef = actionRef("commitment._record", {
+      description: "Internal atomic recorder for commitment handlers.",
+      input: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("made"), data: CommitmentMade.schema }),
+        z.object({ kind: z.literal("declined"), data: CommitmentDeclined.schema }),
+        z.object({ kind: z.literal("delivered"), data: CommitmentDelivered.schema }),
+        z.object({ kind: z.literal("missed"), data: CommitmentMissed.schema }),
+      ]),
+      output: z.object({ ok: z.literal(true) }),
     });
+    api.action(
+      action(commitmentRecordRef, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          if (ctx.caller.kind !== "handler" || !String(ctx.caller.handler).startsWith("commitments/")) {
+            throw new DeniedError("commitment._record is reserved for commitments handlers");
+          }
+          ctx.db.transaction((tx) => {
+            if (input.kind === "made") {
+              const { basis, ...terms } = input.data;
+              const existing = tx.select().from(commitmentsTable).where(eq(commitmentsTable.id, terms.id)).get();
+              if (existing !== undefined && existing.status !== "proposed") return;
+              const stored = tx.emit(CommitmentMade, input.data);
+              if (existing === undefined) {
+                tx.insert(commitmentsTable)
+                  .values({
+                    id: terms.id,
+                    seed: String(stored.id),
+                    text: terms.text,
+                    description: terms.description,
+                    byJson: JSON.stringify(terms.by),
+                    to: terms.to,
+                    party: terms.party,
+                    due: terms.due ?? null,
+                    status: "open",
+                    basisJson: JSON.stringify(basis),
+                    proposalRecordId: null,
+                    endedByJson: null,
+                    note: null,
+                    createdOrder: nextOrder(tx.client),
+                  })
+                  .run();
+              } else {
+                tx.update(commitmentsTable)
+                  .set({
+                    text: terms.text,
+                    description: terms.description,
+                    byJson: JSON.stringify(terms.by),
+                    to: terms.to,
+                    party: terms.party,
+                    due: terms.due ?? null,
+                    status: "open",
+                    basisJson: JSON.stringify(basis),
+                  })
+                  .where(and(eq(commitmentsTable.id, terms.id), eq(commitmentsTable.status, "proposed")))
+                  .run();
+              }
+              return;
+            }
+            if (input.kind === "declined") {
+              const existing = tx.select().from(commitmentsTable).where(eq(commitmentsTable.id, input.data.id)).get();
+              if (existing?.status !== "proposed") return;
+              tx.emit(CommitmentDeclined, input.data);
+              tx.update(commitmentsTable)
+                .set({ status: "declined" })
+                .where(and(eq(commitmentsTable.id, input.data.id), eq(commitmentsTable.status, "proposed")))
+                .run();
+              return;
+            }
+            if (input.kind === "delivered") {
+              const existing = tx.select().from(commitmentsTable).where(eq(commitmentsTable.id, input.data.id)).get();
+              if (existing?.status !== "open") return;
+              tx.emit(CommitmentDelivered, input.data);
+              tx.update(commitmentsTable)
+                .set({ status: "due" })
+                .where(and(eq(commitmentsTable.id, input.data.id), eq(commitmentsTable.status, "open")))
+                .run();
+              return;
+            }
+            const existing = tx.select().from(commitmentsTable).where(eq(commitmentsTable.id, input.data.id)).get();
+            if (existing === undefined || (existing.status !== "due" && existing.status !== "open")) return;
+            tx.emit(CommitmentMissed, input.data);
+            tx.update(commitmentsTable)
+              .set({ status: "missed" })
+              .where(eq(commitmentsTable.id, input.data.id))
+              .run();
+          });
+          return { ok: true as const };
+        },
+      }),
+    );
 
     const ids = new IdIndex("commitment", () => {
       if (!api.db.open) return [];
@@ -695,11 +667,11 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
         });
         if (!("answer" in asked)) return;
         if (!stillProposed(terms.id)) return;
-        if (isYes(asked.answer)) await step.emit(CommitmentMade, { ...terms, basis: { kind: "owner-confirmed", request: asked.id } });
-        else await step.emit(CommitmentDeclined, { id: terms.id, request: asked.id });
+        if (isYes(asked.answer)) await step(commitmentRecordRef, { kind: "made", data: { ...terms, basis: { kind: "owner-confirmed", request: asked.id } } });
+        else await step(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: asked.id } });
       } catch (error) {
         if (!(error instanceof RequestCancelled) && !(error instanceof RequestExpired)) throw error;
-        if (stillProposed(terms.id)) await step.emit(CommitmentDeclined, { id: terms.id, request: error.request });
+        if (stillProposed(terms.id)) await step(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: error.request } });
       }
     });
 
@@ -755,11 +727,11 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
         if (outrun()) return;
         const told = await step.outcome(agentNotify, { agent: found.terms.to, text: `Commitment ${found.terms.id} is due now: ${found.terms.text}` });
         if (outrun()) return;
-        if (told.status === "completed") await step.emit(CommitmentDelivered, { id: found.terms.id, due, at: at.at });
+        if (told.status === "completed") await step(commitmentRecordRef, { kind: "delivered", data: { id: found.terms.id, due, at: at.at } });
         await step(timerSleepRequest, { at: due + grace, key: sleepKeyOf(found.terms.id, "grace") });
       } else if (which === "grace" && (found.status === "due" || found.status === "open")) {
         if (outrun()) return;
-        await step.emit(CommitmentMissed, { id: found.terms.id, due, at: at.at });
+        await step(commitmentRecordRef, { kind: "missed", data: { id: found.terms.id, due, at: at.at } });
         await step.outcome(agentNotify, { agent: found.terms.to, text: `Commitment ${found.terms.id} was missed: ${found.terms.text}` });
       }
     });

@@ -6,8 +6,6 @@
  * replaces is taken without a restart.
  */
 
-import { seq } from "@niwa-labs/core";
-import type { JournalReader } from "@niwa-labs/core";
 import type { PluginDb } from "@niwa-labs/plugin";
 
 import type { SecretRef } from "./actions.ts";
@@ -15,7 +13,6 @@ import { forgeReposTable } from "./db.ts";
 import { GitHub } from "./github.ts";
 import { ForgeError, GitLab } from "./gitlab.ts";
 import type { FetchLike } from "./gitlab.ts";
-import { RepoUnwatched, RepoWatched } from "./record-types.ts";
 import type { Repo } from "./record-types.ts";
 import { resolveSecret } from "./secrets.ts";
 import type { RepoName } from "./targets.ts";
@@ -68,27 +65,6 @@ export function watchingDb(db: PluginDb): Map<string, Watched> {
 /** The repositories watched now, by `<host>/<path>`, read from `forge_repos`. */
 export function watchedReposDb(db: PluginDb): Map<string, Repo> {
   return new Map([...watchingDb(db)].map(([key, one]) => [key, one.repo]));
-}
-
-/** The repositories watched now, by `<host>/<path>`, folded from the journal. */
-export function watching(journal: JournalReader | undefined): Map<string, Watched> {
-  const watched = new Map<string, Watched>();
-  if (journal === undefined) return watched;
-  for (const stored of journal.since(seq(0), [RepoWatched.name, RepoUnwatched.name])) {
-    if (stored.type === RepoWatched.name) {
-      const parsed = RepoWatched.schema.safeParse(stored.data);
-      if (parsed.success) watched.set(repoKey(parsed.data.repo), parsed.data);
-      continue;
-    }
-    const parsed = RepoUnwatched.schema.safeParse(stored.data);
-    if (parsed.success) watched.delete(repoKey(parsed.data.repo));
-  }
-  return watched;
-}
-
-/** The repositories watched now, by `<host>/<path>`. */
-export function watchedRepos(journal: JournalReader | undefined): Map<string, Repo> {
-  return new Map([...watching(journal)].map(([key, one]) => [key, one.repo]));
 }
 
 /** The key of a repository: `<host>/<path>`. */
@@ -160,11 +136,8 @@ export class Servers {
   }
 
   /** The repository of a name: as it is watched, else as the server says now. */
-  async repo(name: RepoName, dbOrJournal: PluginDb | JournalReader | undefined): Promise<Repo> {
-    const watched =
-      dbOrJournal !== undefined && "client" in dbOrJournal
-        ? watchedReposDb(dbOrJournal).get(repoKey(name))
-        : watchedRepos(dbOrJournal).get(repoKey(name));
+  async repo(name: RepoName, db: PluginDb): Promise<Repo> {
+    const watched = watchedReposDb(db).get(repoKey(name));
     if (watched !== undefined) return watched;
     return await this.lookup(name);
   }

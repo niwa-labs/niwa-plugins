@@ -22,6 +22,7 @@ import {
   UnknownId,
   ValidationError,
   action,
+  actionRef,
   answerMismatch,
   issueId,
   pickedOptions,
@@ -48,7 +49,7 @@ import {
   requestResolve,
 } from "@niwa-labs/requests/records";
 import type { RequestState } from "@niwa-labs/requests/records";
-import type { z } from "zod";
+import { z } from "zod";
 
 import {
   ContextAnswer,
@@ -339,44 +340,6 @@ function recordDecisionRevoked(
   }
 }
 
-function applyCommittedRecord(db: PluginDb, row: StoredRecord): void {
-  if (!db.open) return;
-  const atSeq = Number(row.seq);
-  db.transaction((tx) => {
-    if (row.type === DecisionMade.name) {
-      const parsed = DecisionMade.schema.safeParse(row.data);
-      if (parsed.success) recordDecisionMade(tx.client, parsed.data, atSeq);
-      return;
-    }
-    if (row.type === DecisionRevoked.name) {
-      const parsed = DecisionRevoked.schema.safeParse(row.data);
-      if (parsed.success) recordDecisionRevoked(tx.client, parsed.data.decision, atSeq, parsed.data.by, parsed.data.reason);
-      return;
-    }
-    if (row.type === HandlingStarted.name) {
-      const parsed = HandlingStarted.schema.safeParse(row.data);
-      if (parsed.success) {
-        tx.insert(delegateHandlingsTable).values({ request: parsed.data.request, seq: atSeq }).onConflictDoNothing().run();
-      }
-      return;
-    }
-    if (row.type === RequestForwarded.name && row.actor.kind === "handler") {
-      const parsed = RequestForwarded.schema.safeParse(row.data);
-      if (parsed.success) {
-        tx.insert(delegateForwardsTable)
-          .values({
-            request: parsed.data.request,
-            invocation: String(row.actor.invocation),
-            toJson: JSON.stringify(parsed.data.to),
-            seq: atSeq,
-          })
-          .onConflictDoNothing()
-          .run();
-      }
-    }
-  });
-}
-
 /** How an answer given to a request was found, as `request.resolve` keeps it. */
 interface Found {
   readonly how: string;
@@ -399,38 +362,12 @@ export function questionKey(question: string, input: Question): string {
   return `${question}|${stableJson(rest)}`;
 }
 
-/** The decisions in the order they were made, each with whether it was revoked. */
-function decisionsOf(rows: readonly StoredRecord[]): Array<{ decision: Decision; revoked: boolean }> {
-  const revoked = new Set(rows.filter((row) => row.type === DecisionRevoked.name).map((row) => DecisionRevoked.schema.parse(row.data).decision));
-  return rows
-    .filter((row) => row.type === DecisionMade.name)
-    .map((row) => {
-      const decision = DecisionMade.schema.parse(row.data);
-      return { decision, revoked: revoked.has(decision.id) };
-    });
-}
-
 /** What choosing an option is worth for one time only. */
 const ONE_TIME: ReadonlySet<OptionFlavor> = new Set(["allow_once", "reject_once"]);
 
 /** Whether an answer holds for this one request only: it picks an option that allows or refuses once. */
 export function isOneTime(input: Question, answer: Answer): boolean {
   return pickedOptions(input, answer).some((option) => ONE_TIME.has(option.flavor));
-}
-
-/**
- * The owner's decision that answers a question, when one stands: the last one made for the same key
- * in the same area and not revoked. A question without an area names no decision, and neither does
- * a decision that was good for one time only: the next request is put to the owner again.
- */
-export function recallOf(rows: readonly StoredRecord[], question: string, input: Question): Decision | undefined {
-  const area = input.area;
-  if (area === undefined) return undefined;
-  const key = questionKey(question, input);
-  const last = decisionsOf(rows)
-    .filter((one) => !one.revoked && one.decision.kind === "owner" && one.decision.question === key && one.decision.area === area)
-    .at(-1)?.decision;
-  return last === undefined || isOneTime(input, last.answer) ? undefined : last;
 }
 
 function recallFromDb(db: PluginDb, question: string, input: Question, asOf?: number): Decision | undefined {
@@ -515,12 +452,60 @@ export function delegate(opts: DelegateOptions): Plugin {
     api.db.migrate(DELEGATE_MIGRATIONS);
     api.declare(...DELEGATE_TYPES);
 
-    const delegateTypeNames = new Set<string>(DELEGATE_TYPES.map((type) => type.name));
-    api.onCommit((records) => {
-      for (const row of records) {
-        if (delegateTypeNames.has(row.type)) applyCommittedRecord(api.db, row);
-      }
+    const delegateRecordRef = actionRef("delegate._record", {
+      description: "Internal atomic recorder for delegate handlers.",
+      input: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("forward"), data: RequestForwarded.schema }),
+        z.object({ kind: z.literal("handling"), data: HandlingStarted.schema }),
+        z.object({ kind: z.literal("decision"), data: DecisionMade.schema }),
+        z.object({ kind: z.literal("revoked"), data: DecisionRevoked.schema }),
+      ]),
+      output: z.object({ ok: z.literal(true) }),
     });
+    api.action(
+      action(delegateRecordRef, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          if (ctx.caller.kind !== "handler" || !String(ctx.caller.handler).startsWith("delegate/")) {
+            throw new DeniedError("delegate._record is reserved for delegate handlers");
+          }
+          const invocation = String(ctx.caller.invocation);
+          ctx.db.transaction((tx) => {
+            if (input.kind === "forward") {
+              const stored = tx.emit(RequestForwarded, input.data);
+              tx.insert(delegateForwardsTable)
+                .values({
+                  request: input.data.request,
+                  invocation,
+                  toJson: JSON.stringify(input.data.to),
+                  seq: Number(stored.seq),
+                })
+                .onConflictDoNothing()
+                .run();
+              return;
+            }
+            if (input.kind === "handling") {
+              const stored = tx.emit(HandlingStarted, input.data);
+              tx.insert(delegateHandlingsTable)
+                .values({ request: input.data.request, seq: Number(stored.seq) })
+                .onConflictDoNothing()
+                .run();
+              return;
+            }
+            if (input.kind === "decision") {
+              const stored = tx.emit(DecisionMade, input.data);
+              recordDecisionMade(tx.client, input.data, Number(stored.seq));
+              return;
+            }
+            const stored = tx.emit(DecisionRevoked, input.data);
+            recordDecisionRevoked(tx.client, input.data.decision, Number(stored.seq), input.data.by, input.data.reason);
+          });
+          return { ok: true as const };
+        },
+      }),
+    );
 
     const journal = (): JournalReader | undefined => api.journal?.();
 
@@ -652,7 +637,7 @@ export function delegate(opts: DelegateOptions): Plugin {
 
     /** Pass a request on to an address, and give back what it answers. Undefined when it ended unanswered. */
     const passOn = async (step: Step, created: Created, to: Address, input: Question, key: string, deadline?: number) => {
-      await step.emit(RequestForwarded, { request: created.id, to }, { key });
+      await step(delegateRecordRef, { kind: "forward", data: { request: created.id, to } }, { key });
       try {
         const asked = await step(requestAsk, {
           to, question: created.question, input, from: self,
@@ -705,7 +690,7 @@ export function delegate(opts: DelegateOptions): Plugin {
       RequestCreated,
       { id: "delegate-answer", filter: { "to.kind": "agent", "to.id": opts.agent }, concurrency: { by: data => data.id }, requires: REQUIRED },
       async (created, step, at) => {
-        await step.emit(HandlingStarted, { request: created.id }, { key: "claim" });
+        await step(delegateRecordRef, { kind: "handling", data: { request: created.id } }, { key: "claim" });
         const recalled = recallFromDb(api.db, created.question, created.input, Number(at.seq));
         if (recalled !== undefined) {
           const taken = await take(step, created, recalled.answer, { how: "recalled", area: recalled.area, source: recalled.id });
@@ -725,7 +710,7 @@ export function delegate(opts: DelegateOptions): Plugin {
               const decision = judge.kind === "owner"
                 ? decided(created, "owner", judged.answer, ownerGrounds(judged.id), judge)
                 : judgeDecision(created, judged, judge);
-              if (decision !== undefined) await step.emit(DecisionMade, decision, { key: "decided" });
+              if (decision !== undefined) await step(delegateRecordRef, { kind: "decision", data: decision }, { key: "decided" });
               return;
             }
           } else {
@@ -751,7 +736,7 @@ export function delegate(opts: DelegateOptions): Plugin {
             continue;
           }
           const decision = decided(created, "owner", forwarded.answer, ownerGrounds(forwarded.id), { kind: "owner" });
-          if (decision !== undefined) await step.emit(DecisionMade, decision, { key: "decided" });
+          if (decision !== undefined) await step(delegateRecordRef, { kind: "decision", data: decision }, { key: "decided" });
           return;
         }
         await step.outcome(requestCancel, { id: created.id, reason: "the answers of the owner did not fit the question", by: self });
@@ -789,7 +774,7 @@ export function delegate(opts: DelegateOptions): Plugin {
       const outcome = await step.outcome(requestResolve, { id: decision.request, answer: decision.answer, info: { how: "decided", area: decision.area, source: decision.id } });
       if (outcome.status === "completed" && outcome.value.answered) return;
       const reason = outcome.status === "failed" ? outcome.error : "the request did not take the answer";
-      await step.emit(DecisionRevoked, { decision: decision.id, reason }, { key: "revoked" });
+      await step(delegateRecordRef, { kind: "revoked", data: { decision: decision.id, reason } }, { key: "revoked" });
     });
 
     api.action(
