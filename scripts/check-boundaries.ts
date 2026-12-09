@@ -113,7 +113,6 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   "@niwa-labs/sessions": basePlugin({
     "@niwa-labs/history": "*",
     "@niwa-labs/requests": "*",
-    "@niwa-labs/git": "*",
     "@niwa-labs/harness": "*",
     "@niwa-labs/sandbox": "*",
     "@niwa-labs/signal": "*",
