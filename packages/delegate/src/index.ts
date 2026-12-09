@@ -8,15 +8,17 @@
  * unless it was given for this time only. Whatever was passed on for a request is withdrawn when the
  * request is over without it.
  *
- * Nothing is kept in memory: decisions are folded from the journal. A handler reads the journal as
- * of the record that woke it, so a replay decides the same.
+ * Decisions, their revision history, handling claims, and forwards are stored in indexed SQLite
+ * tables (`delegate_decisions`, `delegate_decision_revisions`, `delegate_handlings`,
+ * `delegate_forwards`) alongside emitted journal records.
  */
 
+import { and, asc, desc, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import {
   DeniedError,
   EntityDescription,
   IdIndex,
-  RecordRefused,
   UnknownId,
   ValidationError,
   action,
@@ -24,13 +26,12 @@ import {
   issueId,
   pickedOptions,
   recordId,
-  seq,
   stableJson,
   timestamp,
 } from "@niwa-labs/core";
 import type { Address, Answer, JournalReader, OptionFlavor, Question, Seq, Step, StoredRecord } from "@niwa-labs/core";
 import { bindingOf, plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, MessagesOptions, Plugin } from "@niwa-labs/plugin";
+import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 import {
   REQUEST_TYPES,
   RequestAnswered,
@@ -95,6 +96,287 @@ const DESCRIPTION_MIN_CHARS = 3;
 type Created = z.infer<typeof RequestCreated.schema>;
 type Decision = z.infer<typeof DecisionMade.schema>;
 
+/** Drizzle table holding decisions indexed for recall (including `asOf`), listing, and lookup. */
+export const delegateDecisionsTable = sqliteTable(
+  "delegate_decisions",
+  {
+    id: text("id").primaryKey(),
+    seed: text("seed").notNull(),
+    description: text("description").notNull(),
+    question: text("question").notNull(),
+    area: text("area").notNull(),
+    kind: text("kind").notNull(),
+    answerJson: text("answer_json").notNull(),
+    request: text("request").notNull(),
+    groundsJson: text("grounds_json").notNull(),
+    byJson: text("by_json"),
+    madeSeq: integer("made_seq").notNull(),
+    revoked: integer("revoked").notNull(),
+    revokedSeq: integer("revoked_seq"),
+    revokedByJson: text("revoked_by_json"),
+    revokedReason: text("revoked_reason"),
+  },
+  (table) => [
+    uniqueIndex("delegate_decisions_request_kind_uidx").on(table.request, table.kind),
+    index("delegate_decisions_recall_idx").on(table.kind, table.area, table.question, table.madeSeq),
+    index("delegate_decisions_area_seq_idx").on(table.area, table.madeSeq),
+    index("delegate_decisions_seq_idx").on(table.madeSeq),
+  ],
+);
+
+/** Drizzle table holding per-decision lifecycle revisions (`made`, `revoked`) with journal seq. */
+export const delegateDecisionRevisionsTable = sqliteTable(
+  "delegate_decision_revisions",
+  {
+    decisionId: text("decision_id").notNull(),
+    rev: integer("rev").notNull(),
+    seq: integer("seq").notNull(),
+    event: text("event").notNull(),
+    byJson: text("by_json"),
+    reason: text("reason"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.decisionId, table.rev] }),
+    index("delegate_decision_revisions_seq_idx").on(table.decisionId, table.seq),
+  ],
+);
+
+/** Drizzle table recording which requests have been claimed by a delegate handler. */
+export const delegateHandlingsTable = sqliteTable("delegate_handlings", {
+  request: text("request").primaryKey(),
+  seq: integer("seq").notNull(),
+});
+
+/** Drizzle table indexing forwarded requests by original request and handler invocation. */
+export const delegateForwardsTable = sqliteTable(
+  "delegate_forwards",
+  {
+    request: text("request").notNull(),
+    invocation: text("invocation").notNull(),
+    toJson: text("to_json").notNull(),
+    seq: integer("seq").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.request, table.invocation, table.seq] }),
+    index("delegate_forwards_request_idx").on(table.request),
+  ],
+);
+
+const DELEGATE_MIGRATIONS: readonly PluginMigration[] = [
+  {
+    version: 1,
+    name: "create_delegate_tables",
+    sql: `
+CREATE TABLE IF NOT EXISTS delegate_decisions (
+  id              TEXT    PRIMARY KEY,
+  seed            TEXT    NOT NULL,
+  description     TEXT    NOT NULL,
+  question        TEXT    NOT NULL,
+  area            TEXT    NOT NULL,
+  kind            TEXT    NOT NULL,
+  answer_json     TEXT    NOT NULL,
+  request         TEXT    NOT NULL,
+  grounds_json    TEXT    NOT NULL,
+  by_json         TEXT,
+  made_seq        INTEGER NOT NULL,
+  revoked         INTEGER NOT NULL DEFAULT 0,
+  revoked_seq     INTEGER,
+  revoked_by_json TEXT,
+  revoked_reason  TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS delegate_decisions_request_kind_uidx
+  ON delegate_decisions (request, kind);
+CREATE INDEX IF NOT EXISTS delegate_decisions_recall_idx
+  ON delegate_decisions (kind, area, question, made_seq);
+CREATE INDEX IF NOT EXISTS delegate_decisions_area_seq_idx
+  ON delegate_decisions (area, made_seq);
+CREATE INDEX IF NOT EXISTS delegate_decisions_seq_idx
+  ON delegate_decisions (made_seq);
+
+CREATE TABLE IF NOT EXISTS delegate_decision_revisions (
+  decision_id TEXT    NOT NULL,
+  rev         INTEGER NOT NULL,
+  seq         INTEGER NOT NULL,
+  event       TEXT    NOT NULL,
+  by_json     TEXT,
+  reason      TEXT,
+  PRIMARY KEY (decision_id, rev)
+);
+CREATE INDEX IF NOT EXISTS delegate_decision_revisions_seq_idx
+  ON delegate_decision_revisions (decision_id, seq);
+
+CREATE TABLE IF NOT EXISTS delegate_handlings (
+  request TEXT    PRIMARY KEY,
+  seq     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delegate_forwards (
+  request    TEXT    NOT NULL,
+  invocation TEXT    NOT NULL,
+  to_json    TEXT    NOT NULL,
+  seq        INTEGER NOT NULL,
+  PRIMARY KEY (request, invocation, seq)
+);
+CREATE INDEX IF NOT EXISTS delegate_forwards_request_idx
+  ON delegate_forwards (request);
+`,
+  },
+];
+
+type DecisionRow = typeof delegateDecisionsTable.$inferSelect;
+
+function decodeDecision(row: DecisionRow): Decision {
+  return {
+    id: row.id as DecisionId,
+    description: row.description as EntityDescription,
+    question: row.question,
+    area: row.area,
+    kind: row.kind as DecisionKind,
+    answer: JSON.parse(row.answerJson) as Answer,
+    request: row.request as RequestId,
+    grounds: JSON.parse(row.groundsJson) as string[],
+    ...(row.byJson === null ? {} : { by: JSON.parse(row.byJson) as Address }),
+  };
+}
+
+function recordDecisionMade(client: DrizzleDb, decision: Decision, atSeq: number): void {
+  const existing = client
+    .select({ id: delegateDecisionsTable.id })
+    .from(delegateDecisionsTable)
+    .where(eq(delegateDecisionsTable.id, decision.id))
+    .get();
+  if (existing !== undefined) return;
+  client
+    .insert(delegateDecisionsTable)
+    .values({
+      id: decision.id,
+      seed: `decision:${decision.request}:${decision.kind}`,
+      description: decision.description,
+      question: decision.question,
+      area: decision.area,
+      kind: decision.kind,
+      answerJson: JSON.stringify(decision.answer),
+      request: decision.request,
+      groundsJson: JSON.stringify(decision.grounds),
+      byJson: decision.by === undefined ? null : JSON.stringify(decision.by),
+      madeSeq: atSeq,
+      revoked: 0,
+      revokedSeq: null,
+      revokedByJson: null,
+      revokedReason: null,
+    })
+    .onConflictDoNothing()
+    .run();
+  client
+    .insert(delegateDecisionRevisionsTable)
+    .values({
+      decisionId: decision.id,
+      rev: 1,
+      seq: atSeq,
+      event: "made",
+      byJson: decision.by === undefined ? null : JSON.stringify(decision.by),
+      reason: null,
+    })
+    .onConflictDoNothing()
+    .run();
+}
+
+function recordDecisionRevoked(
+  client: DrizzleDb,
+  decisionId: DecisionId,
+  atSeq: number,
+  by: Address | undefined,
+  reason: string | undefined,
+): void {
+  const existing = client
+    .select({ revoked: delegateDecisionsTable.revoked, revokedSeq: delegateDecisionsTable.revokedSeq })
+    .from(delegateDecisionsTable)
+    .where(eq(delegateDecisionsTable.id, decisionId))
+    .get();
+  if (existing === undefined) return;
+  if (existing.revoked === 0) {
+    client
+      .update(delegateDecisionsTable)
+      .set({
+        revoked: 1,
+        revokedSeq: atSeq,
+        revokedByJson: by === undefined ? null : JSON.stringify(by),
+        revokedReason: reason ?? null,
+      })
+      .where(eq(delegateDecisionsTable.id, decisionId))
+      .run();
+  }
+  const revRow = client
+    .select({ maxRev: sql<number>`coalesce(max(${delegateDecisionRevisionsTable.rev}), 0)` })
+    .from(delegateDecisionRevisionsTable)
+    .where(eq(delegateDecisionRevisionsTable.decisionId, decisionId))
+    .get();
+  const nextRev = (revRow?.maxRev ?? 0) + 1;
+  const alreadyAtSeq = client
+    .select({ rev: delegateDecisionRevisionsTable.rev })
+    .from(delegateDecisionRevisionsTable)
+    .where(
+      and(
+        eq(delegateDecisionRevisionsTable.decisionId, decisionId),
+        eq(delegateDecisionRevisionsTable.seq, atSeq),
+        eq(delegateDecisionRevisionsTable.event, "revoked"),
+      ),
+    )
+    .get();
+  if (alreadyAtSeq === undefined) {
+    client
+      .insert(delegateDecisionRevisionsTable)
+      .values({
+        decisionId,
+        rev: nextRev,
+        seq: atSeq,
+        event: "revoked",
+        byJson: by === undefined ? null : JSON.stringify(by),
+        reason: reason ?? null,
+      })
+      .onConflictDoNothing()
+      .run();
+  }
+}
+
+function applyCommittedRecord(db: PluginDb, row: StoredRecord): void {
+  if (!db.open) return;
+  const atSeq = Number(row.seq);
+  db.transaction((tx) => {
+    if (row.type === DecisionMade.name) {
+      const parsed = DecisionMade.schema.safeParse(row.data);
+      if (parsed.success) recordDecisionMade(tx.client, parsed.data, atSeq);
+      return;
+    }
+    if (row.type === DecisionRevoked.name) {
+      const parsed = DecisionRevoked.schema.safeParse(row.data);
+      if (parsed.success) recordDecisionRevoked(tx.client, parsed.data.decision, atSeq, parsed.data.by, parsed.data.reason);
+      return;
+    }
+    if (row.type === HandlingStarted.name) {
+      const parsed = HandlingStarted.schema.safeParse(row.data);
+      if (parsed.success) {
+        tx.insert(delegateHandlingsTable).values({ request: parsed.data.request, seq: atSeq }).onConflictDoNothing().run();
+      }
+      return;
+    }
+    if (row.type === RequestForwarded.name && row.actor.kind === "handler") {
+      const parsed = RequestForwarded.schema.safeParse(row.data);
+      if (parsed.success) {
+        tx.insert(delegateForwardsTable)
+          .values({
+            request: parsed.data.request,
+            invocation: String(row.actor.invocation),
+            toJson: JSON.stringify(parsed.data.to),
+            seq: atSeq,
+          })
+          .onConflictDoNothing()
+          .run();
+      }
+    }
+  });
+}
+
 /** How an answer given to a request was found, as `request.resolve` keeps it. */
 interface Found {
   readonly how: string;
@@ -151,6 +433,37 @@ export function recallOf(rows: readonly StoredRecord[], question: string, input:
   return last === undefined || isOneTime(input, last.answer) ? undefined : last;
 }
 
+function recallFromDb(db: PluginDb, question: string, input: Question, asOf?: number): Decision | undefined {
+  const area = input.area;
+  if (area === undefined || !db.open) return undefined;
+  const key = questionKey(question, input);
+  const cond =
+    asOf === undefined
+      ? and(
+          eq(delegateDecisionsTable.kind, "owner"),
+          eq(delegateDecisionsTable.area, area),
+          eq(delegateDecisionsTable.question, key),
+          eq(delegateDecisionsTable.revoked, 0),
+        )
+      : and(
+          eq(delegateDecisionsTable.kind, "owner"),
+          eq(delegateDecisionsTable.area, area),
+          eq(delegateDecisionsTable.question, key),
+          lte(delegateDecisionsTable.madeSeq, asOf),
+          or(isNull(delegateDecisionsTable.revokedSeq), gt(delegateDecisionsTable.revokedSeq, asOf)),
+        );
+  const row = db.client
+    .select()
+    .from(delegateDecisionsTable)
+    .where(cond)
+    .orderBy(desc(delegateDecisionsTable.madeSeq))
+    .limit(1)
+    .get();
+  if (row === undefined) return undefined;
+  const last = decodeDecision(row);
+  return isOneTime(input, last.answer) ? undefined : last;
+}
+
 /** A description a person reads in a list, from the title of a question: one line, cut to what a list shows. */
 function describe(title: string): EntityDescription {
   const line = title.replace(/\s+/g, " ").trim();
@@ -199,30 +512,47 @@ export function delegate(opts: DelegateOptions): Plugin {
   const bind: CallerBinding = bindingOf(opts.messages);
 
   return plugin("delegate", (api) => {
+    api.db.migrate(DELEGATE_MIGRATIONS);
     api.declare(...DELEGATE_TYPES);
+
+    const delegateTypeNames = new Set<string>(DELEGATE_TYPES.map((type) => type.name));
+    api.onCommit((records) => {
+      for (const row of records) {
+        if (delegateTypeNames.has(row.type)) applyCommittedRecord(api.db, row);
+      }
+    });
+
     const journal = (): JournalReader | undefined => api.journal?.();
-    /** The records of delegate, up to a position when one is given. */
-    const rowsOf = (upto?: Seq): StoredRecord[] => {
-      const rows = journal()?.since(seq(0), DELEGATE_TYPES.map((type) => type.name)) ?? [];
-      return upto === undefined ? rows : rows.filter((row) => row.seq <= upto);
+
+    const decisionSeeds = (client: DrizzleDb = api.db.client): Array<{ id: string; seed: string }> =>
+      client
+        .select({ id: delegateDecisionsTable.id, seed: delegateDecisionsTable.seed })
+        .from(delegateDecisionsTable)
+        .orderBy(asc(delegateDecisionsTable.madeSeq))
+        .all();
+
+    const ids = new IdIndex("decision", () => (api.db.open ? decisionSeeds() : []));
+
+    const resolveDecisionId = (text: string): DecisionId => {
+      if (api.db.open) {
+        const exact = api.db.client
+          .select({ id: delegateDecisionsTable.id })
+          .from(delegateDecisionsTable)
+          .where(eq(delegateDecisionsTable.id, text))
+          .get();
+        if (exact !== undefined) return exact.id as DecisionId;
+      }
+      return ids.require(text);
     };
-    const ids = new IdIndex("decision", () =>
-      rowsOf()
-        .filter((row) => row.type === DecisionMade.name)
-        .map((row) => ({ id: DecisionMade.schema.parse(row.data).id, seed: String(row.id) })),
-    );
+
     /** The id a decision of a request gets: one request is decided once by each kind of decider. */
-    const decisionIdOf = (request: RequestId, kind: DecisionKind): DecisionId =>
+    const decisionIdOf = (request: RequestId, kind: DecisionKind, client?: DrizzleDb): DecisionId =>
       issueId(
         "decision",
         recordId(`decision:${request}:${kind}`),
-        rowsOf()
-          .filter((row) => row.type === DecisionMade.name)
-          .map((row) => {
-            const made = DecisionMade.schema.parse(row.data);
-            return { id: made.id, seed: `decision:${made.request}:${made.kind}` };
-          }),
+        api.db.open ? decisionSeeds(client) : [],
       );
+
     /** The ids of the requests put to the agent, to name one by a short text. */
     const requestIds = new IdIndex("request", () =>
       (journal()?.find({ type: RequestCreated.name }) ?? [])
@@ -250,17 +580,17 @@ export function delegate(opts: DelegateOptions): Plugin {
     /** Where a request stands as of a position: the records about it written up to then. */
     const stateAt = (id: string, at: Seq): RequestState | undefined =>
       foldRequests(recordsAbout(id, REQUEST_TYPES).filter((row) => row.seq <= at), bind).get(id as RequestId);
-    /**
-     * The invocations of delegate-answer that passed a request on: the forwards they wrote name
-     * them, and what they asked is what was passed on. Another handler's question, asked for the
-     * same request, is its own.
-     */
-    const forwardersOf = (request: RequestId): ReadonlySet<string> =>
-      new Set(
-        (journal()?.find({ type: RequestForwarded.name, field: "request", equals: request }) ?? []).flatMap((row) =>
-          row.actor.kind === "handler" ? [String(row.actor.invocation)] : [],
-        ),
-      );
+
+    /** The invocations of delegate-answer that passed a request on. */
+    const forwardersOf = (request: RequestId): ReadonlySet<string> => {
+      if (!api.db.open) return new Set();
+      const rows = api.db.client
+        .select({ invocation: delegateForwardsTable.invocation })
+        .from(delegateForwardsTable)
+        .where(eq(delegateForwardsTable.request, request))
+        .all();
+      return new Set(rows.map((row) => row.invocation));
+    };
     const askedBy = (row: StoredRecord, invocations: ReadonlySet<string>): boolean => row.actor.kind === "handler" && invocations.has(String(row.actor.invocation));
     /** The requests delegate passed on for a request, as of a position. */
     const passedOn = (request: RequestId, created: Seq, at: Seq): Created[] => {
@@ -271,16 +601,22 @@ export function delegate(opts: DelegateOptions): Plugin {
         .map((row) => RequestCreated.schema.parse(row.data));
     };
     const withdraw = async (step: Step, request: RequestId) => {
-      // The one it was passed to may end it at the same moment: then there is nothing to withdraw.
       await step.outcome(requestCancel, { id: request, reason: "the request it was passed on for is over", by: self });
     };
 
     /** The decision of a request, written once, as the request is answered. */
-    const decided = (created: Created, kind: DecisionKind, answer: Answer, grounds: readonly string[], by: Address | undefined): Decision | undefined => {
+    const decided = (
+      created: Created,
+      kind: DecisionKind,
+      answer: Answer,
+      grounds: readonly string[],
+      by: Address | undefined,
+      client?: DrizzleDb,
+    ): Decision | undefined => {
       const area = created.input.area;
       if (area === undefined) return undefined;
       return {
-        id: decisionIdOf(created.id, kind),
+        id: decisionIdOf(created.id, kind, client),
         description: describe(created.input.title),
         question: questionKey(created.question, created.input),
         area,
@@ -306,7 +642,6 @@ export function delegate(opts: DelegateOptions): Plugin {
       for (const source of sources) {
         const outcome = await step.outcome(source, asked);
         if (outcome.status !== "completed") continue;
-        // The owner of the action checked its own answer; delegate reads the part it knows.
         const answer = ContextAnswer.safeParse(outcome.value);
         if (!answer.success) continue;
         items.push(...answer.data.items);
@@ -344,7 +679,6 @@ export function delegate(opts: DelegateOptions): Plugin {
     /** Where the record that ended a request is. */
     const endOf = (request: RequestId): Seq | undefined => recordsAbout(request, [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord]).at(0)?.seq;
 
-    // The owner-only ask identifies its accepted request even when its surface binding lives in requests.
     const ownerGrounds = (id: RequestId): string[] => {
       const request = createdOf(id);
       return request === undefined ? [] : [String(request.row.id)];
@@ -353,7 +687,6 @@ export function delegate(opts: DelegateOptions): Plugin {
     const judgeDecision = (created: Created, judged: { id: RequestId; answer: Answer }, judge: Address) => {
       const birth = createdOf(judged.id);
       if (birth === undefined) return undefined;
-      // The ordinary judge ask returns the first answer after its creation, including on replay.
       const row = journal()?.query({ types: [RequestAnswered.name], filter: { id: judged.id }, from: birth.row.seq }, 1)[0];
       if (row === undefined) return undefined;
       const receipt = RequestAnswered.schema.parse(row.data);
@@ -373,9 +706,8 @@ export function delegate(opts: DelegateOptions): Plugin {
       { id: "delegate-answer", filter: { "to.kind": "agent", "to.id": opts.agent }, concurrency: { by: data => data.id }, requires: REQUIRED },
       async (created, step, at) => {
         await step.emit(HandlingStarted, { request: created.id }, { key: "claim" });
-        const recalled = recallOf(rowsOf(at.seq), created.question, created.input);
+        const recalled = recallFromDb(api.db, created.question, created.input, Number(at.seq));
         if (recalled !== undefined) {
-          // An answer the question refuses today is not an answer: the request goes on as if nothing was recalled.
           const taken = await take(step, created, recalled.answer, { how: "recalled", area: recalled.area, source: recalled.id });
           if (taken.status !== "refused") return;
         }
@@ -390,17 +722,13 @@ export function delegate(opts: DelegateOptions): Plugin {
             const taken = await take(step, created, judged.answer, { how: "judged", area, source: judged.id });
             if (taken.status === "over") return;
             if (taken.status === "answered") {
-              // Whoever answered the judge's question decided: the judge, or the owner in its place.
               const decision = judge.kind === "owner"
                 ? decided(created, "owner", judged.answer, ownerGrounds(judged.id), judge)
                 : judgeDecision(created, judged, judge);
               if (decision !== undefined) await step.emit(DecisionMade, decision, { key: "decided" });
               return;
             }
-            // The question refused the judge's answer: the owner is asked.
           } else {
-            // The judge's question ended unanswered. When the request ended first, it was withdrawn
-            // with it and nothing goes on; otherwise the owner is asked.
             const ended = judged === undefined ? undefined : endOf(judged.ended);
             if (ended !== undefined && stateAt(created.id, ended)?.status !== "open") return;
           }
@@ -410,8 +738,6 @@ export function delegate(opts: DelegateOptions): Plugin {
           const forwarded = await passOn(step, created, { kind: "owner" }, asking, round === 1 ? "owner" : `owner-${String(round)}`);
           if (forwarded === undefined) return;
           if (!("answer" in forwarded)) {
-            // The owner cancelled the forward, so nobody is left to answer the request. One that ended
-            // by itself cannot be cancelled, and that is not a failure.
             const ended = endOf(forwarded.ended);
             if (ended !== undefined && stateAt(created.id, ended)?.status === "open") {
               await step.outcome(requestCancel, { id: created.id, reason: "the owner cancelled the forward", by: self });
@@ -420,12 +746,10 @@ export function delegate(opts: DelegateOptions): Plugin {
           }
           const taken = await take(step, created, forwarded.answer);
           if (taken.status === "refused") {
-            // The owner answered the copy; the question of the original refuses the answer. He is asked again, with why.
             const why = `Your answer was not accepted: ${taken.reason}`;
             asking = { ...created.input, detail: [created.input.detail, why].filter((line) => line !== undefined).join("\n") } as Question;
             continue;
           }
-          // What the owner answered is his decision in the area, whether or not the request still waited.
           const decision = decided(created, "owner", forwarded.answer, ownerGrounds(forwarded.id), { kind: "owner" });
           if (decision !== undefined) await step.emit(DecisionMade, decision, { key: "decided" });
           return;
@@ -434,8 +758,7 @@ export function delegate(opts: DelegateOptions): Plugin {
       },
     );
 
-    // A request put to the agent that is over takes with it what was passed on for it and still waits:
-    // nothing stale is left for the owner or the judge. Decided as of the record that ended it.
+    // A request put to the agent that is over takes with it what was passed on for it and still waits.
     const closePassedOn = async (ended: { id: RequestId }, step: Step, at: StoredRecord) => {
       const found = createdOf(ended.id);
       if (found === undefined || !same(found.created.to, self)) return;
@@ -469,50 +792,44 @@ export function delegate(opts: DelegateOptions): Plugin {
       await step.emit(DecisionRevoked, { decision: decision.id, reason }, { key: "revoked" });
     });
 
-    /** The decision the agent made of a request, revoked or not. */
-    const agentDecisionOf = (request: RequestId): { decision: Decision; revoked: boolean } | undefined => {
-      const reader = journal();
-      const made = reader?.find({ type: DecisionMade.name, field: "request", equals: request }).map((row) => DecisionMade.schema.parse(row.data)).find((one) => one.kind === "agent");
-      if (reader === undefined || made === undefined) return undefined;
-      return { decision: made, revoked: reader.find({ type: DecisionRevoked.name, field: "decision", equals: made.id }).length > 0 };
-    };
-
     api.action(
       action(delegateDecide, {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const { created } = requestNamed(input.request);
           if (!same(created.to, self)) throw new DeniedError(`the request "${created.id}" is not put to ${opts.agent}`);
-          // The grant was checked against the area the caller named; it must be the request's own.
           if (created.input.area !== input.area) {
             throw new DeniedError(`the request "${created.id}" is about the area "${created.input.area ?? "(none)"}", not "${input.area}"`);
           }
-          // A request is decided once. The same answer again, as a call made again, is the decision it made.
-          const prior = agentDecisionOf(created.id);
-          if (prior !== undefined) {
-            if (prior.revoked) throw new DeniedError(`the decision of the request "${created.id}" was revoked: the request did not take it`);
-            if (stableJson(prior.decision.answer) !== stableJson(input.answer)) throw new DeniedError(`the request "${created.id}" is already decided otherwise`);
-            return { decision: prior.decision.id };
-          }
           const mismatch = answerMismatch(created.input, input.answer);
           if (mismatch !== undefined) throw new ValidationError(`the answer is not one the question of "${created.id}" takes: ${mismatch}`);
-          const state = journal() === undefined ? undefined : stateAt(created.id, journal()!.last());
-          if (state?.status !== "open") throw new DeniedError(`the request "${created.id}" is ${state?.status ?? "unknown"}`);
-          const decision = decided(created, "agent", input.answer, input.grounds, bind(ctx.caller));
-          if (decision === undefined) throw new DeniedError(`the request "${created.id}" names no area to decide in`);
-          try {
-            await ctx.emit(DecisionMade, decision);
-            return { decision: decision.id };
-          } catch (error) {
-            if (!(error instanceof RecordRefused) || error.code !== "decided") throw error;
-            const winner = agentDecisionOf(created.id);
-            if (winner !== undefined && !winner.revoked && stableJson(winner.decision.answer) === stableJson(input.answer)) {
-              return { decision: winner.decision.id };
+
+          return ctx.db.transaction((tx) => {
+            const priorRow = tx
+              .select()
+              .from(delegateDecisionsTable)
+              .where(and(eq(delegateDecisionsTable.request, created.id), eq(delegateDecisionsTable.kind, "agent")))
+              .get();
+            if (priorRow !== undefined) {
+              if (priorRow.revoked !== 0) {
+                throw new DeniedError(`the decision of the request "${created.id}" was revoked: the request did not take it`);
+              }
+              const priorAnswer = JSON.parse(priorRow.answerJson) as Answer;
+              if (stableJson(priorAnswer) !== stableJson(input.answer)) {
+                throw new DeniedError(`the request "${created.id}" is already decided otherwise`);
+              }
+              return { decision: priorRow.id as DecisionId };
             }
-            throw error;
-          }
+            const state = journal() === undefined ? undefined : stateAt(created.id, journal()!.last());
+            if (state?.status !== "open") throw new DeniedError(`the request "${created.id}" is ${state?.status ?? "unknown"}`);
+            const decision = decided(created, "agent", input.answer, input.grounds, bind(ctx.caller), tx.client);
+            if (decision === undefined) throw new DeniedError(`the request "${created.id}" names no area to decide in`);
+            const stored = tx.emit(DecisionMade, decision);
+            recordDecisionMade(tx.client, decision, Number(stored.seq));
+            return { decision: decision.id };
+          });
         },
       }),
     );
@@ -522,8 +839,8 @@ export function delegate(opts: DelegateOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => {
-          const found = recallOf(rowsOf(input.asOf === undefined ? undefined : seq(input.asOf)), input.question, input.input);
+        run: (input) => {
+          const found = recallFromDb(api.db, input.question, input.input, input.asOf);
           return found === undefined ? { found: false as const } : { found: true as const, answer: found.answer, area: found.area, decision: found.id };
         },
       }),
@@ -534,12 +851,15 @@ export function delegate(opts: DelegateOptions): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: async (input, ctx) => {
+        run: (input, ctx) => {
           const by = bind(ctx.caller);
           if (by?.kind !== "owner") throw new DeniedError("only the owner may revoke a decision");
-          const id = ids.require(input.decision);
-          await ctx.emit(DecisionRevoked, { decision: id, by, ...(input.reason === undefined ? {} : { reason: input.reason }) });
-          return { decision: id };
+          const id = resolveDecisionId(input.decision);
+          return ctx.db.transaction((tx) => {
+            const stored = tx.emit(DecisionRevoked, { decision: id, by, ...(input.reason === undefined ? {} : { reason: input.reason }) });
+            recordDecisionRevoked(tx.client, id, Number(stored.seq), by, input.reason);
+            return { decision: id };
+          });
         },
       }),
     );
@@ -549,24 +869,48 @@ export function delegate(opts: DelegateOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => ({
-          items: decisionsOf(rowsOf())
-            .filter(({ decision }) => (input.area === undefined || decision.area === input.area) && (input.kind === undefined || decision.kind === input.kind))
-            .map(({ decision, revoked }) => ({
-              id: decision.id,
-              description: decision.description,
-              area: decision.area,
-              kind: decision.kind,
-              request: decision.request,
-              revoked,
+        run: (input) => {
+          if (!api.db.open) return { items: [] };
+          const conditions = [];
+          if (input.area !== undefined) conditions.push(eq(delegateDecisionsTable.area, input.area));
+          if (input.kind !== undefined) conditions.push(eq(delegateDecisionsTable.kind, input.kind));
+          const rows =
+            conditions.length === 0
+              ? api.db.client.select().from(delegateDecisionsTable).orderBy(asc(delegateDecisionsTable.madeSeq)).all()
+              : api.db.client
+                  .select()
+                  .from(delegateDecisionsTable)
+                  .where(conditions.length === 1 ? conditions[0]! : and(...conditions))
+                  .orderBy(asc(delegateDecisionsTable.madeSeq))
+                  .all();
+          return {
+            items: rows.map((row) => ({
+              id: row.id as DecisionId,
+              description: row.description as EntityDescription,
+              area: row.area,
+              kind: row.kind as DecisionKind,
+              request: row.request as RequestId,
+              revoked: row.revoked !== 0,
             })),
-        }),
+          };
+        },
       }),
     );
 
     api.summarize(() => {
-      const all = decisionsOf(rowsOf());
-      return { decisions: all.filter((one) => !one.revoked).length, revoked: all.filter((one) => one.revoked).length };
+      if (!api.db.open) return { decisions: 0, revoked: 0 };
+      const rows = api.db.client
+        .select({ revoked: delegateDecisionsTable.revoked, total: sql<number>`count(*)` })
+        .from(delegateDecisionsTable)
+        .groupBy(delegateDecisionsTable.revoked)
+        .all();
+      let decisions = 0;
+      let revoked = 0;
+      for (const row of rows) {
+        if (row.revoked === 0) decisions = row.total;
+        else revoked = row.total;
+      }
+      return { decisions, revoked };
     });
   });
 }
