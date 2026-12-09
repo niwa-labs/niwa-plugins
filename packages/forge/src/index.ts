@@ -20,9 +20,9 @@
 
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { eq } from "drizzle-orm";
 
-import { IntegrityError, RecordRefused, action } from "@niwa-labs/core";
-import type { JournalReader } from "@niwa-labs/core";
+import { action } from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, COCKPIT_MODULE, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
 import type { Plugin } from "@niwa-labs/plugin";
 
@@ -57,6 +57,11 @@ import {
   forgeRepoWatch,
 } from "./actions.ts";
 import type { RepoStatus } from "./actions.ts";
+import {
+  FORGE_MIGRATIONS,
+  forgeReposTable,
+  queryObservedPrs,
+} from "./db.ts";
 import { ForgeError } from "./gitlab.ts";
 import type { FetchLike, GitLab } from "./gitlab.ts";
 import { cancelMerge, checkCancel, checkMerge, merge, pendingMerges, settleMerges, unresolvedClaims } from "./merge.ts";
@@ -64,12 +69,12 @@ import type { CheckPlace } from "./merge.ts";
 import { checksOf, lookupsOf, pipelineOf, pullRequestOf, runStateOf } from "./normalize.ts";
 import { DEFAULT_INTERVALS, Poller, Seen, sync } from "./observe.ts";
 import type { PollIntervals } from "./observe.ts";
-import { observedPrs } from "./prs.ts";
+import { PIPELINES_SHOWN } from "./prs.ts";
 import type { GitLabJob, GitLabMr, GitLabPipeline } from "./normalize.ts";
 import { FORGE_TYPES, MergeStarted, Pushed, RepoUnwatched, RepoWatched } from "./record-types.ts";
 import type { Pipeline, Repo } from "./record-types.ts";
 import { resolveSecret } from "./secrets.ts";
-import { Servers, projectPath, repoKey, watchedRepos, watching } from "./servers.ts";
+import { Servers, projectPath, repoKey, watchedReposDb, watchingDb } from "./servers.ts";
 import type { ForgeServer } from "./servers.ts";
 
 export * from "./records.ts";
@@ -152,6 +157,7 @@ export function forge(options: ForgeOptions): Plugin {
   );
 
   return plugin("forge", (api) => {
+    api.db.migrate(FORGE_MIGRATIONS);
     api.declare(...FORGE_TYPES);
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "forge", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
@@ -166,15 +172,11 @@ export function forge(options: ForgeOptions): Plugin {
       });
       api.action(action(forgePushConfig, { recovery: "repeat", effect: "read", world: "niwa", run: () => ({ checkouts }) }));
     }
-    const journal = (): JournalReader | undefined => api.journal?.();
     const servers = new Servers(options.servers, { home: () => api.home(), now: () => Date.now(), fetch: fetchOf, env });
     const gitlab = (host: string): GitLab => servers.client(host);
     const intervals: PollIntervals = options.poll === false ? DEFAULT_INTERVALS : { ...DEFAULT_INTERVALS, ...options.poll };
     const poller = new Poller(intervals);
-    const mergeCheck: CheckPlace = {
-      journal, gitlab,
-      write: async (type, data, id) => { await api.emit(type, data, { id }); },
-    };
+    const mergeCheck: CheckPlace = { db: api.db, gitlab };
     const active = new Set<string>();
     const during = async <T>(operation: string, work: () => Promise<T>): Promise<T> => {
       active.add(operation);
@@ -182,7 +184,7 @@ export function forge(options: ForgeOptions): Plugin {
       finally { active.delete(operation); }
     };
     const reconcile = async (repo: Repo) => {
-      for (const claim of unresolvedClaims(journal())) {
+      for (const claim of unresolvedClaims(api.db)) {
         if (active.has(claim.operation) || claim.pr.repo.host !== repo.host || claim.pr.repo.projectId !== repo.projectId) continue;
         const check = claim.cancel ? checkCancel : checkMerge;
         await check(mergeCheck, claim.operation);
@@ -191,32 +193,30 @@ export function forge(options: ForgeOptions): Plugin {
     /** The repository of a name; a caller that reads it is waited on, so it is polled more often. */
     const repoOf = (name: { host: string; path: string }) => {
       poller.touch(repoKey(name), Date.now());
-      return servers.repo(name, journal());
+      return servers.repo(name, api.db);
     };
-    /** What each repository's records hold, kept from pass to pass: a pass takes only what was written since. */
+    /** What each repository's records hold, kept from pass to pass and hydrated from Drizzle on restart. */
     const projections = new Map<string, Seen>();
     /** How the polls of each repository have gone since the host started, by `<host>/<path>`. */
     const statuses = new Map<string, Omit<RepoStatus, "repo">>();
     /** One pass over a watched repository at a time, so a version is never claimed twice. */
     const passes = new Map<string, Promise<number>>();
     const pass = (key: string): Promise<number> => {
-      const watched = watching(journal()).get(key);
-      const reader = journal();
-      if (watched === undefined || reader === undefined) return Promise.reject(new ForgeError("not-watched", `${key} is not watched`));
+      const watched = watchingDb(api.db).get(key);
+      if (watched === undefined || !api.db.open) return Promise.reject(new ForgeError("not-watched", `${key} is not watched`));
       const before = passes.get(key) ?? Promise.resolve(0);
       let missed = false;
       const next = before
         .catch(() => 0)
         .then(async () => {
           await reconcile(watched.repo);
-          const now = journal();
-          if (now === undefined) throw new ForgeError("not-watched", "the host is not serving");
+          if (!api.db.open) throw new ForgeError("not-watched", "the host is not serving");
           // A path that names another project than before (a rename, a new project under the old path) starts afresh.
           const known = projections.get(key);
-          const seen = known?.repo.projectId === watched.repo.projectId ? known : new Seen(watched.repo);
+          const seen = known?.repo.projectId === watched.repo.projectId ? known : Seen.fromDb(api.db, watched.repo);
           projections.set(key, seen);
           return sync(
-            { gitlab: gitlab(watched.repo.host), journal: now, emit: (type, data, opts) => api.emit(type, data, opts), seen, gap: () => (missed = true) },
+            { gitlab: gitlab(watched.repo.host), db: api.db, seen, gap: () => (missed = true) },
             watched.repo,
             watched.since,
           );
@@ -240,26 +240,9 @@ export function forge(options: ForgeOptions): Plugin {
 
     /** Settle the pending merges of a repository that is not watched: the server is asked, nothing else is read. */
     const settle = async (key: string, repo: Repo | undefined): Promise<number> => {
-      const reader = journal();
-      if (repo === undefined || reader === undefined) return 0;
+      if (repo === undefined || !api.db.open) return 0;
       await reconcile(repo);
-      let written = 0;
-      await settleMerges(
-        {
-          gitlab: gitlab(repo.host),
-          journal: reader,
-          write: async (type, data, id) => {
-            try {
-              await api.emit(type, data, { id });
-              written += 1;
-            } catch (error) {
-              // The same id with other content: an earlier pass wrote this one already.
-              if (!(error instanceof IntegrityError) && !(error instanceof RecordRefused && error.code === "stale-merge")) throw error;
-            }
-          },
-        },
-        repo,
-      );
+      const written = await settleMerges({ gitlab: gitlab(repo.host), db: api.db }, repo);
       const at = Date.now();
       statuses.set(key, { lastPassAt: at, lastOkAt: at });
       return written;
@@ -271,10 +254,10 @@ export function forge(options: ForgeOptions): Plugin {
         let cancel = () => {};
         const tick = async (): Promise<void> => {
           const now = Date.now();
-          const watchedNow = watching(journal());
+          const watchedNow = watchingDb(api.db);
           // A merge armed in a repository nobody watches is still settled against the server.
           const unwatched = new Map<string, Repo>();
-          for (const one of [...pendingMerges(journal()), ...unresolvedClaims(journal())]) {
+          for (const one of [...pendingMerges(api.db), ...unresolvedClaims(api.db)]) {
             const key = repoKey(one.pr.repo);
             if (!watchedNow.has(key)) unwatched.set(key, one.pr.repo);
           }
@@ -313,12 +296,23 @@ export function forge(options: ForgeOptions): Plugin {
         world: "niwa",
         idempotent: true,
         async run(input, ctx) {
-          const known = watchedRepos(journal()).get(repoKey(input.repo));
+          const key = repoKey(input.repo);
+          const known = watchedReposDb(api.db).get(key);
           if (known !== undefined) return known;
           const repo = await servers.lookup(input.repo);
           const latest = await gitlab(repo.host).get<Array<{ id: number }>>(projectPath(repo, "/events"), { sort: "desc", per_page: 1 });
-          await ctx.emit(RepoWatched, { repo, since: latest[0]?.id ?? 0 });
-          return repo;
+          const since = latest[0]?.id ?? 0;
+          return ctx.db.transaction((tx) => {
+            const again = tx.select().from(forgeReposTable).where(eq(forgeReposTable.repoKey, key)).get();
+            if (again !== undefined) {
+              return { host: again.host, path: again.path, projectId: again.projectId };
+            }
+            tx.emit(RepoWatched, { repo, since });
+            tx.insert(forgeReposTable)
+              .values({ repoKey: key, host: repo.host, path: repo.path, projectId: repo.projectId, since })
+              .run();
+            return repo;
+          });
         },
       }),
     );
@@ -329,11 +323,15 @@ export function forge(options: ForgeOptions): Plugin {
         effect: "record",
         world: "niwa",
         idempotent: true,
-        async run(input, ctx) {
-          const known = watchedRepos(journal()).get(repoKey(input.repo));
-          if (known === undefined) return { unwatched: false };
-          await ctx.emit(RepoUnwatched, { repo: known });
-          return { unwatched: true };
+        run(input, ctx) {
+          const key = repoKey(input.repo);
+          return ctx.db.transaction((tx) => {
+            const known = tx.select().from(forgeReposTable).where(eq(forgeReposTable.repoKey, key)).get();
+            if (known === undefined) return { unwatched: false };
+            tx.emit(RepoUnwatched, { repo: { host: known.host, path: known.path, projectId: known.projectId } });
+            tx.delete(forgeReposTable).where(eq(forgeReposTable.repoKey, key)).run();
+            return { unwatched: true };
+          });
         },
       }),
     );
@@ -343,7 +341,7 @@ export function forge(options: ForgeOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: () => ({ items: [...watchedRepos(journal()).values()] }),
+        run: () => ({ items: [...watchedReposDb(api.db).values()] }),
       }),
     );
 
@@ -368,7 +366,7 @@ export function forge(options: ForgeOptions): Plugin {
         effect: "read",
         world: "niwa",
         run: (input) => ({
-          items: [...watching(journal())]
+          items: [...watchingDb(api.db)]
             .filter(([key]) => input.repo === undefined || key === repoKey(input.repo))
             .map(([key, one]) => ({ repo: one.repo, ...statuses.get(key) })),
         }),
@@ -681,7 +679,7 @@ export function forge(options: ForgeOptions): Plugin {
         check: operation => checkCancel(mergeCheck, operation),
         async run(input, ctx) {
           const repo = await repoOf(input.repo);
-          const cancelled = await during(ctx.operationId, () => cancelMerge(gitlab(repo.host), { repo, number: input.number }, journal(), ctx));
+          const cancelled = await during(ctx.operationId, () => cancelMerge(gitlab(repo.host), { repo, number: input.number }, ctx));
           return { cancelled };
         },
       }),
@@ -692,7 +690,7 @@ export function forge(options: ForgeOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: (input) => ({ items: observedPrs(journal(), input) }),
+        run: (input) => ({ items: queryObservedPrs(api.db, input, PIPELINES_SHOWN) }),
       }),
     );
 
@@ -701,7 +699,7 @@ export function forge(options: ForgeOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: () => ({ items: pendingMerges(journal()) }),
+        run: () => ({ items: pendingMerges(api.db) }),
       }),
     );
 

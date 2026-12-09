@@ -8,8 +8,10 @@
 
 import { seq } from "@niwa-labs/core";
 import type { JournalReader } from "@niwa-labs/core";
+import type { PluginDb } from "@niwa-labs/plugin";
 
 import type { SecretRef } from "./actions.ts";
+import { forgeReposTable } from "./db.ts";
 import { GitHub } from "./github.ts";
 import { ForgeError, GitLab } from "./gitlab.ts";
 import type { FetchLike } from "./gitlab.ts";
@@ -48,6 +50,24 @@ export interface ServersPlace {
 export interface Watched {
   readonly repo: Repo;
   readonly since: number;
+}
+
+/** The repositories watched now, by `<host>/<path>`, read from `forge_repos`. */
+export function watchingDb(db: PluginDb): Map<string, Watched> {
+  const watched = new Map<string, Watched>();
+  if (!db.open) return watched;
+  for (const row of db.client.select().from(forgeReposTable).all()) {
+    watched.set(row.repoKey, {
+      repo: { host: row.host, path: row.path, projectId: row.projectId },
+      since: row.since,
+    });
+  }
+  return watched;
+}
+
+/** The repositories watched now, by `<host>/<path>`, read from `forge_repos`. */
+export function watchedReposDb(db: PluginDb): Map<string, Repo> {
+  return new Map([...watchingDb(db)].map(([key, one]) => [key, one.repo]));
 }
 
 /** The repositories watched now, by `<host>/<path>`, folded from the journal. */
@@ -140,8 +160,11 @@ export class Servers {
   }
 
   /** The repository of a name: as it is watched, else as the server says now. */
-  async repo(name: RepoName, journal: JournalReader | undefined): Promise<Repo> {
-    const watched = watchedRepos(journal).get(repoKey(name));
+  async repo(name: RepoName, dbOrJournal: PluginDb | JournalReader | undefined): Promise<Repo> {
+    const watched =
+      dbOrJournal !== undefined && "client" in dbOrJournal
+        ? watchedReposDb(dbOrJournal).get(repoKey(name))
+        : watchedRepos(dbOrJournal).get(repoKey(name));
     if (watched !== undefined) return watched;
     return await this.lookup(name);
   }

@@ -19,9 +19,11 @@
 
 import { createHash } from "node:crypto";
 
-import { IntegrityError, RecordRefused, seq } from "@niwa-labs/core";
+import { IntegrityError, RecordRefused, recordId, seq } from "@niwa-labs/core";
 import type { EmitOptions, JournalReader, RecordType, StoredRecord } from "@niwa-labs/core";
+import type { PluginDb } from "@niwa-labs/plugin";
 
+import { loadRepoSeenState, projectObservedRecord } from "./db.ts";
 import { ForgeError } from "./gitlab.ts";
 import type { GitLab } from "./gitlab.ts";
 import { checksOf, lookupsOf, pipelineOf, pullRequestOf, runStateOf } from "./normalize.ts";
@@ -61,8 +63,9 @@ export type Emit = <T>(type: RecordType<T>, data: T, opts: EmitOptions) => Promi
 /** What a pass needs. */
 export interface SyncPlace {
   readonly gitlab: GitLab;
-  readonly journal: JournalReader;
-  readonly emit: Emit;
+  readonly db?: PluginDb;
+  readonly journal?: JournalReader;
+  readonly emit?: Emit;
   /** What was absorbed of the repository's records in earlier passes. Default: nothing, read afresh. */
   readonly seen?: Seen;
   /** Called when the event log was read only down to a bound, so events older than the oldest read were not seen. */
@@ -130,55 +133,74 @@ export class Seen {
     return this.#repo;
   }
 
-  /** Take the records the journal gained since the last absorbed one. */
-  absorb(journal: JournalReader): void {
+  /** Load the projection for a repository directly from Drizzle tables (`forge_prs` & `forge_seen`). */
+  static fromDb(db: PluginDb, repo: Repo): Seen {
+    const seen = new Seen(repo);
+    const loaded = loadRepoSeenState(db, repo);
+    seen.lastEvent = loaded.lastEvent;
+    for (const [k, v] of loaded.life) seen.life.set(k, v);
+    for (const [k, v] of loaded.heads) seen.heads.set(k, v);
+    for (const [k, v] of loaded.fields) seen.fields.set(k, v);
+    for (const [k, v] of loaded.checks) seen.checks.set(k, v);
+    for (const [k, v] of loaded.pipelines) seen.pipelines.set(k, v);
+    for (const [k, v] of loaded.jobs) seen.jobs.set(k, v);
+    return seen;
+  }
+
+  /** Apply one committed record to this projection in memory. */
+  applyRecord(stored: StoredRecord): void {
     const repo = this.#repo;
     const ours = (data: { repo?: Repo; pr?: PrRef }) => (data.repo ?? data.pr?.repo)?.projectId === repo.projectId && (data.repo ?? data.pr?.repo)?.host === repo.host;
     const byName = new Map<string, RecordType<any>>(SEEN_TYPES.map((type) => [type.name, type]));
-    for (const stored of journal.since(seq(this.#upto), SEEN_TYPES.map((type) => type.name))) {
-      this.#upto = Number(stored.seq);
-      const type = byName.get(stored.type);
-      const parsed = type?.schema.safeParse(stored.data);
-      if (parsed === undefined || !parsed.success) continue;
-      const data = parsed.data as { repo?: Repo; pr?: PrRef; source: Source } & Record<string, unknown>;
-      if (!ours(data)) continue;
-      if (data.source.kind === "event") this.lastEvent = Math.max(this.lastEvent, data.source.id);
-      const version = data.source.kind === "observed" ? data.source.version : 0;
-      const number = data.pr?.number ?? -1;
-      const at = <V extends { version: number }>(map: Map<number, V>, key: number, value: Omit<V, "version">) =>
-        map.set(key, { ...value, version: Math.max(version, map.get(key)?.version ?? 0) } as V);
-      switch (stored.type) {
-        case PrOpened.name: {
-          const was = this.life.get(number);
-          this.life.set(number, { state: "open", opens: (was?.opens ?? 0) + 1, closes: was?.closes ?? 0 });
-          const opened = data as unknown as { title: string; base: string };
-          if (!this.fields.has(number)) this.fields.set(number, { title: opened.title, base: opened.base, draft: false, version: 0 });
-          break;
-        }
-        case PrMerged.name:
-          this.life.set(number, { opens: 0, closes: 0, ...this.life.get(number), state: "merged" });
-          break;
-        case PrClosed.name: {
-          const was = this.life.get(number);
-          this.life.set(number, { opens: was?.opens ?? 0, closes: (was?.closes ?? 0) + 1, state: "closed" });
-          break;
-        }
-        case PrHead.name:
-          at(this.heads, number, { head: data["head"] as string });
-          break;
-        case PrUpdated.name:
-          at(this.fields, number, { title: data["title"] as string, base: data["base"] as string, draft: data["draft"] as boolean });
-          break;
-        case ChecksObserved.name:
-          at(this.checks, number, { head: data["head"] as string, state: data["state"] as ChecksState });
-          break;
-        case PipelineObserved.name:
-          at(this.pipelines, data["pipeline"] as number, { state: data["state"] as RunState });
-          break;
-        case JobObserved.name:
-          at(this.jobs, data["job"] as number, { state: data["state"] as RunState });
-          break;
+    this.#upto = Math.max(this.#upto, Number(stored.seq));
+    const type = byName.get(stored.type);
+    const parsed = type?.schema.safeParse(stored.data);
+    if (parsed === undefined || !parsed.success) return;
+    const data = parsed.data as { repo?: Repo; pr?: PrRef; source: Source } & Record<string, unknown>;
+    if (!ours(data)) return;
+    if (data.source.kind === "event") this.lastEvent = Math.max(this.lastEvent, data.source.id);
+    const version = data.source.kind === "observed" ? data.source.version : 0;
+    const number = data.pr?.number ?? -1;
+    const at = <V extends { version: number }>(map: Map<number, V>, key: number, value: Omit<V, "version">) =>
+      map.set(key, { ...value, version: Math.max(version, map.get(key)?.version ?? 0) } as V);
+    switch (stored.type) {
+      case PrOpened.name: {
+        const was = this.life.get(number);
+        this.life.set(number, { state: "open", opens: (was?.opens ?? 0) + 1, closes: was?.closes ?? 0 });
+        const opened = data as unknown as { title: string; base: string };
+        if (!this.fields.has(number)) this.fields.set(number, { title: opened.title, base: opened.base, draft: false, version: 0 });
+        break;
       }
+      case PrMerged.name:
+        this.life.set(number, { opens: 0, closes: 0, ...this.life.get(number), state: "merged" });
+        break;
+      case PrClosed.name: {
+        const was = this.life.get(number);
+        this.life.set(number, { opens: was?.opens ?? 0, closes: (was?.closes ?? 0) + 1, state: "closed" });
+        break;
+      }
+      case PrHead.name:
+        at(this.heads, number, { head: data["head"] as string });
+        break;
+      case PrUpdated.name:
+        at(this.fields, number, { title: data["title"] as string, base: data["base"] as string, draft: data["draft"] as boolean });
+        break;
+      case ChecksObserved.name:
+        at(this.checks, number, { head: data["head"] as string, state: data["state"] as ChecksState });
+        break;
+      case PipelineObserved.name:
+        at(this.pipelines, data["pipeline"] as number, { state: data["state"] as RunState });
+        break;
+      case JobObserved.name:
+        at(this.jobs, data["job"] as number, { state: data["state"] as RunState });
+        break;
+    }
+  }
+
+  /** Take the records the journal gained since the last absorbed one. */
+  absorb(journal: JournalReader): void {
+    for (const stored of journal.since(seq(this.#upto), SEEN_TYPES.map((type) => type.name))) {
+      this.applyRecord(stored);
     }
   }
 }
@@ -188,15 +210,25 @@ export class Seen {
  * the last event of the log when the repository was watched: what came before is not news.
  */
 export async function sync(place: SyncPlace, repo: Repo, since = 0): Promise<number> {
-  const { gitlab } = place;
-  const seen = place.seen ?? new Seen(repo);
-  seen.absorb(place.journal);
+  const { gitlab, db } = place;
+  const seen = place.seen ?? (db !== undefined ? Seen.fromDb(db, repo) : new Seen(repo));
+  if (db === undefined && place.journal !== undefined) seen.absorb(place.journal);
   let written = 0;
   const write = async <T>(type: RecordType<T>, data: T, id: string): Promise<void> => {
     try {
-      await place.emit(type, data, { id });
-      written += 1;
-      seen.absorb(place.journal);
+      if (db !== undefined) {
+        const stored = db.transaction((tx) => {
+          const row = tx.emit(type, data, { id: recordId(id) });
+          projectObservedRecord(tx.client, row);
+          return row;
+        });
+        written += 1;
+        seen.applyRecord(stored);
+      } else if (place.emit !== undefined) {
+        await place.emit(type, data, { id });
+        written += 1;
+        if (place.journal !== undefined) seen.absorb(place.journal);
+      }
     } catch (error) {
       // The same id with other content: a pass that was cut off wrote this version already.
       if (!(error instanceof IntegrityError) && !(error instanceof RecordRefused && error.code === "stale-merge")) throw error;
@@ -383,7 +415,9 @@ export async function sync(place: SyncPlace, repo: Repo, since = 0): Promise<num
     );
   }
   // Merges the server took for later and dropped on its own, or that somebody called off there.
-  await settleMerges({ gitlab, journal: place.journal, write: (type, data, id) => write(type, data, id) }, repo);
+  if (db !== undefined) {
+    written += await settleMerges({ gitlab, db }, repo);
+  }
   return written;
 }
 
