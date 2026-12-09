@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { recordId, recordTypeName, resolveQuery, selectsType, seq, streamId, timestamp } from "@niwa-labs/core";
+import { principalOf, recordId, recordTypeName, resolveQuery, selectsType, seq, streamId, timestamp } from "@niwa-labs/core";
 import type { Caller, StoredRecord } from "@niwa-labs/core";
 
 import { DEFAULT_SETTINGS, Model, SOURCES, transitions } from "../src/readings.ts";
@@ -30,7 +30,7 @@ function row(type: string, data: unknown, at: number, actor: Caller = HOST): Sto
 }
 
 function handler(invocation: string): Caller {
-  return { kind: "handler", handler: "workflow/run" as never, invocation: invocation as never };
+  return { kind: "client", id: invocation as never, principal: principalOf("run", invocation) };
 }
 
 function modelOf(rows: StoredRecord[], floor = 0): Model {

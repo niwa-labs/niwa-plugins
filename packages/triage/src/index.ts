@@ -410,11 +410,11 @@ export function triage(options: TriageOptions = {}): Plugin {
           from: "now",
           concurrency: { by: (data) => data.subject },
         },
-        async (data, step) => {
+        async (data, ctx) => {
           if (isOwnSession(data.subject)) return;
           if (!claimAutoCooldown(data.subject, now())) return;
           try {
-            await step(
+            await ctx.call(
               triageAnalyze,
               {
                 subject: data.subject,
@@ -422,7 +422,6 @@ export function triage(options: TriageOptions = {}): Plugin {
                 trigger: "watch.stuck",
                 reason: `watch.stuck (${data.kind})`,
               },
-              { key: "analyze" },
             );
           } catch {
             // Shadow triage must never stall or pause its own subscription.
@@ -437,11 +436,11 @@ export function triage(options: TriageOptions = {}): Plugin {
           from: "now",
           concurrency: { by: (data) => data.run },
         },
-        async (data, step) => {
+        async (data, ctx) => {
           const subject = runSubject(data.run);
           if (!claimAutoCooldown(subject, now())) return;
           try {
-            await step(
+            await ctx.call(
               triageAnalyze,
               {
                 subject,
@@ -449,7 +448,6 @@ export function triage(options: TriageOptions = {}): Plugin {
                 trigger: "workflow.run.paused",
                 reason: data.reason,
               },
-              { key: "analyze" },
             );
           } catch {
             // Shadow triage must never stall or pause its own subscription.

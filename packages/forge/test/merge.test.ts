@@ -7,6 +7,8 @@ import { createNiwa } from "@niwa-labs/testing";
 import type { OperationId } from "@niwa-labs/core";
 
 import { CancelStarted, MergeStarted, forge, secret, forgePrMerge, forgePrMergeCancel, forgePrMergePending, forgePrRead } from "../src/index.ts";
+import { checkCancel, checkMerge } from "../src/merge.ts";
+import { GitLab } from "../src/gitlab.ts";
 import { sha } from "./fake-gitlab.ts";
 import { BILLING, forgeHost, openMr } from "./support.ts";
 import type { ForgeHost } from "./support.ts";
@@ -32,11 +34,12 @@ async function lastOperation(host: ForgeHost): Promise<OperationId> {
   return MergeStarted.schema.parse(asked?.data).operation as OperationId;
 }
 
-/** Ask the module's own check of the merge, as the host does after a cut. */
+/** Probe merge state directly via internal checkMerge helper (used by forge background settler). */
 async function check(host: ForgeHost, operation: OperationId) {
-  const merge = host.actions.get(forgePrMerge.name);
-  if (merge?.check === undefined) throw new Error("forge.pr.merge has no check");
-  return await merge.check(operation, { operationId: operation, caller: { kind: "host" } });
+  return await checkMerge(
+    { db: host.niwa.db, gitlab: () => new GitLab({ url: host.server.url, token: () => host.server.token, fetch: host.server.fetch, now: () => Date.now() }) },
+    operation,
+  );
 }
 
 test("a merge at the expected head merges and answers the commit it made", async () => {
@@ -205,8 +208,11 @@ test("an interrupted cancellation is recovered from GitLab without sending anoth
   host.server.queue("POST", /cancel_merge_when_pipeline_succeeds$/, 502, {});
   await expect(host.niwa.call(forgePrMergeCancel, { repo: BILLING, number: 7 })).rejects.toThrow(/502/);
   const operation = CancelStarted.schema.parse((await host.records([CancelStarted.name]))[0]?.data).operation as OperationId;
-  const cancel = host.actions.get(forgePrMergeCancel.name)!;
-  const check = () => cancel.check!(operation, { operationId: operation, caller: { kind: "host" } });
+  const check = () =>
+    checkCancel(
+      { db: host.niwa.db, gitlab: () => new GitLab({ url: host.server.url, token: () => host.server.token, fetch: host.server.fetch, now: () => Date.now() }) },
+      operation,
+    );
   expect(await check()).toEqual({ status: "unknown" });
   host.billing.mrs.get(7)!.merge_when_pipeline_succeeds = false;
   expect(await check()).toEqual({ status: "completed", value: { cancelled: true } });

@@ -30,16 +30,14 @@ import {
   stableJson,
   timestamp,
 } from "@niwa-labs/core";
-import type { Address, Answer, JournalReader, OptionFlavor, Question, Seq, Step, StoredRecord } from "@niwa-labs/core";
+import type { Address, Answer, HandlerContext, JournalReader, OptionFlavor, Question, Seq, StoredRecord } from "@niwa-labs/core";
 import { bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 import {
   REQUEST_TYPES,
   RequestAnswered,
-  RequestCancelled,
   RequestCancelledRecord,
   RequestCreated,
-  RequestExpired,
   RequestExpiredRecord,
   RequestId,
   fold as foldRequests,
@@ -148,7 +146,7 @@ export const delegateHandlingsTable = sqliteTable("delegate_handlings", {
   seq: integer("seq").notNull(),
 });
 
-/** Drizzle table indexing forwarded requests by original request and handler invocation. */
+/** Drizzle table indexing forwarded requests by original request. */
 export const delegateForwardsTable = sqliteTable(
   "delegate_forwards",
   {
@@ -161,6 +159,30 @@ export const delegateForwardsTable = sqliteTable(
     primaryKey({ columns: [table.request, table.invocation, table.seq] }),
     index("delegate_forwards_request_idx").on(table.request),
   ],
+);
+
+/** Drizzle table mapping forwarded request ids to their reactive continuation state. */
+export const delegatePendingForwardsTable = sqliteTable(
+  "delegate_pending_forwards",
+  {
+    forwardRequestId: text("forward_request_id").primaryKey(),
+    originalRequestId: text("original_request_id").notNull(),
+    stage: text("stage").notNull(),
+    area: text("area"),
+    judgeJson: text("judge_json"),
+    round: integer("round").notNull(),
+  },
+  (table) => [index("delegate_pending_forwards_original_idx").on(table.originalRequestId)],
+);
+
+/** Drizzle table linking an original request to every child request forwarded for it. */
+export const delegateForwardedRequestsTable = sqliteTable(
+  "delegate_forwarded_requests",
+  {
+    originalRequest: text("original_request").notNull(),
+    forwardRequest: text("forward_request").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.originalRequest, table.forwardRequest] })],
 );
 
 const DELEGATE_MIGRATIONS: readonly PluginMigration[] = [
@@ -220,6 +242,28 @@ CREATE TABLE IF NOT EXISTS delegate_forwards (
 );
 CREATE INDEX IF NOT EXISTS delegate_forwards_request_idx
   ON delegate_forwards (request);
+`,
+  },
+  {
+    version: 2,
+    name: "create_delegate_pending_forwards",
+    sql: `
+CREATE TABLE IF NOT EXISTS delegate_pending_forwards (
+  forward_request_id  TEXT    PRIMARY KEY,
+  original_request_id TEXT    NOT NULL,
+  stage               TEXT    NOT NULL,
+  area                TEXT,
+  judge_json          TEXT,
+  round               INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS delegate_pending_forwards_original_idx
+  ON delegate_pending_forwards (original_request_id);
+
+CREATE TABLE IF NOT EXISTS delegate_forwarded_requests (
+  original_request TEXT NOT NULL,
+  forward_request  TEXT NOT NULL,
+  PRIMARY KEY (original_request, forward_request)
+);
 `,
   },
 ];
@@ -471,14 +515,14 @@ export function delegate(opts: DelegateOptions): Plugin {
           if (ctx.caller.kind !== "handler" || !String(ctx.caller.handler).startsWith("delegate/")) {
             throw new DeniedError("delegate._record is reserved for delegate handlers");
           }
-          const invocation = String(ctx.caller.invocation);
+          const handlerName = String(ctx.caller.handler);
           ctx.db.transaction((tx) => {
             if (input.kind === "forward") {
               const stored = tx.emit(RequestForwarded, input.data);
               tx.insert(delegateForwardsTable)
                 .values({
                   request: input.data.request,
-                  invocation,
+                  invocation: handlerName,
                   toJson: JSON.stringify(input.data.to),
                   seq: Number(stored.seq),
                 })
@@ -566,27 +610,18 @@ export function delegate(opts: DelegateOptions): Plugin {
     const stateAt = (id: string, at: Seq): RequestState | undefined =>
       foldRequests(recordsAbout(id, REQUEST_TYPES).filter((row) => row.seq <= at), bind).get(id as RequestId);
 
-    /** The invocations of delegate-answer that passed a request on. */
-    const forwardersOf = (request: RequestId): ReadonlySet<string> => {
-      if (!api.db.open) return new Set();
+    /** The child request ids delegate passed on for a request. */
+    const passedOnIds = (request: RequestId): RequestId[] => {
+      if (!api.db.open) return [];
       const rows = api.db.client
-        .select({ invocation: delegateForwardsTable.invocation })
-        .from(delegateForwardsTable)
-        .where(eq(delegateForwardsTable.request, request))
+        .select({ forwardRequest: delegateForwardedRequestsTable.forwardRequest })
+        .from(delegateForwardedRequestsTable)
+        .where(eq(delegateForwardedRequestsTable.originalRequest, request))
         .all();
-      return new Set(rows.map((row) => row.invocation));
+      return rows.map((row) => row.forwardRequest as RequestId);
     };
-    const askedBy = (row: StoredRecord, invocations: ReadonlySet<string>): boolean => row.actor.kind === "handler" && invocations.has(String(row.actor.invocation));
-    /** The requests delegate passed on for a request, as of a position. */
-    const passedOn = (request: RequestId, created: Seq, at: Seq): Created[] => {
-      const invocations = forwardersOf(request);
-      if (invocations.size === 0) return [];
-      return (journal()?.query({ types: [RequestCreated.name], filter: { "from.kind": "agent", "from.id": opts.agent }, from: created }) ?? [])
-        .filter((row) => row.seq <= at && askedBy(row, invocations))
-        .map((row) => RequestCreated.schema.parse(row.data));
-    };
-    const withdraw = async (step: Step, request: RequestId) => {
-      await step.outcome(requestCancel, { id: request, reason: "the request it was passed on for is over", by: self });
+    const withdraw = async (ctx: HandlerContext, request: RequestId) => {
+      await ctx.outcome(requestCancel, { id: request, reason: "the request it was passed on for is over", by: self });
     };
 
     /** The decision of a request, written once, as the request is answered. */
@@ -614,7 +649,7 @@ export function delegate(opts: DelegateOptions): Plugin {
     };
 
     /** Ask the data owners for the context a judge needs, as the journal stood when the request was made. */
-    const contextFor = async (step: Step, created: Created, judge: Address, at: Seq) => {
+    const contextFor = async (ctx: HandlerContext, created: Created, judge: Address, at: Seq) => {
       const asked: ContextRequest = {
         memory: opts.agent,
         query: created.input.title.slice(0, 500),
@@ -625,7 +660,7 @@ export function delegate(opts: DelegateOptions): Plugin {
       const items: ContextItem[] = [];
       let withheld = 0;
       for (const source of sources) {
-        const outcome = await step.outcome(source, asked);
+        const outcome = await ctx.outcome(source, asked);
         if (outcome.status !== "completed") continue;
         const answer = ContextAnswer.safeParse(outcome.value);
         if (!answer.success) continue;
@@ -635,19 +670,45 @@ export function delegate(opts: DelegateOptions): Plugin {
       return { items, withheld };
     };
 
-    /** Pass a request on to an address, and give back what it answers. Undefined when it ended unanswered. */
-    const passOn = async (step: Step, created: Created, to: Address, input: Question, key: string, deadline?: number) => {
-      await step(delegateRecordRef, { kind: "forward", data: { request: created.id, to } }, { key });
-      try {
-        const asked = await step(requestAsk, {
-          to, question: created.question, input, from: self,
-          ...(to.kind === "owner" ? { answerPolicy: "owner-only" as const } : {}),
-          ...(deadline === undefined ? {} : { deadline: timestamp(deadline) }),
-        });
-        return "answer" in asked ? asked : undefined;
-      } catch (error) {
-        if (error instanceof RequestCancelled || error instanceof RequestExpired) return { ended: error.request };
-        throw error;
+    /** Open a non-blocking forwarded request and persist its continuation state. */
+    const openForward = async (
+      ctx: HandlerContext,
+      created: Created,
+      to: Address,
+      input: Question,
+      meta: { readonly stage: "judge" | "owner"; readonly area?: string; readonly judge?: Address; readonly round: number },
+      deadline?: number,
+    ): Promise<void> => {
+      await ctx.call(delegateRecordRef, { kind: "forward", data: { request: created.id, to } });
+      const asked = await ctx.outcome(requestAsk, {
+        to,
+        question: created.question,
+        input,
+        from: self,
+        ...(to.kind === "owner" ? { answerPolicy: "owner-only" as const } : {}),
+        ...(deadline === undefined ? {} : { deadline: timestamp(deadline) }),
+      });
+      if (asked.status !== "completed") return;
+      api.db.transaction((tx) => {
+        tx.insert(delegateForwardedRequestsTable)
+          .values({ originalRequest: created.id, forwardRequest: asked.value.id })
+          .onConflictDoNothing()
+          .run();
+        tx.insert(delegatePendingForwardsTable)
+          .values({
+            forwardRequestId: asked.value.id,
+            originalRequestId: created.id,
+            stage: meta.stage,
+            area: meta.area ?? null,
+            judgeJson: meta.judge === undefined ? null : JSON.stringify(meta.judge),
+            round: meta.round,
+          })
+          .onConflictDoNothing()
+          .run();
+      });
+      // If the original request already ended while the forward was being created, withdraw the forward now.
+      if (endOf(created.id) !== undefined) {
+        await withdraw(ctx, asked.value.id);
       }
     };
 
@@ -655,8 +716,8 @@ export function delegate(opts: DelegateOptions): Plugin {
      * Hand an answer to its request. The question of the request may refuse it (a form held to more
      * than its schema says), and then the request stays open and the answer is not taken.
      */
-    const take = async (step: Step, created: Created, answer: Answer, found?: Found): Promise<Taken> => {
-      const outcome = await step.outcome(requestResolve, { id: created.id, answer, ...(found === undefined ? {} : { info: found }) });
+    const take = async (ctx: HandlerContext, created: Created, answer: Answer, found?: Found): Promise<Taken> => {
+      const outcome = await ctx.outcome(requestResolve, { id: created.id, answer, ...(found === undefined ? {} : { info: found }) });
       if (outcome.status === "completed") return outcome.value.answered ? { status: "answered" } : { status: "over" };
       return outcome.status === "failed" ? { status: "refused", reason: outcome.error } : { status: "over" };
     };
@@ -684,97 +745,118 @@ export function delegate(opts: DelegateOptions): Plugin {
       return decided(created, "judge", judged.answer, grounds, author !== undefined && same(author, judge) ? judge : undefined);
     };
 
-    // A request put to the agent: recalled, judged, or forwarded to the owner. Each waits for its own
-    // answer, side by side with the others.
+    // A request put to the agent: recalled immediately, or forwarded non-blockingly to judge / owner.
     api.on(
       RequestCreated,
       { id: "delegate-answer", filter: { "to.kind": "agent", "to.id": opts.agent }, concurrency: { by: data => data.id }, requires: REQUIRED },
-      async (created, step, at) => {
-        await step(delegateRecordRef, { kind: "handling", data: { request: created.id } }, { key: "claim" });
+      async (created, ctx, at) => {
+        await ctx.call(delegateRecordRef, { kind: "handling", data: { request: created.id } });
         const recalled = recallFromDb(api.db, created.question, created.input, Number(at.seq));
         if (recalled !== undefined) {
-          const taken = await take(step, created, recalled.answer, { how: "recalled", area: recalled.area, source: recalled.id });
+          const taken = await take(ctx, created, recalled.answer, { how: "recalled", area: recalled.area, source: recalled.id });
           if (taken.status !== "refused") return;
         }
         const area = created.input.area;
         const judge = area === undefined ? undefined : judges.get(area);
         if (area !== undefined && judge !== undefined) {
-          const context = await contextFor(step, created, judge, at.seq);
+          const context = await contextFor(ctx, created, judge, at.seq);
           const input = { ...created.input, detail: withContext(created.input.detail, context.items, context.withheld) } as Question;
-          const deadline = (await step.now({ key: "judge-asked" })) + judgeWait;
-          const judged = await passOn(step, created, judge, input, "judge", deadline);
-          if (judged !== undefined && "answer" in judged) {
-            const taken = await take(step, created, judged.answer, { how: "judged", area, source: judged.id });
+          const deadline = ctx.now() + judgeWait;
+          await openForward(ctx, created, judge, input, { stage: "judge", area, judge, round: 0 }, deadline);
+          return;
+        }
+        await openForward(ctx, created, { kind: "owner" }, created.input, { stage: "owner", round: 1 });
+      },
+    );
+
+    // Reactive state machine advancing judge -> owner -> multi-round owner confirmation.
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "delegate-forward-resolved", concurrency: Infinity, requires: REQUIRED },
+      async (event, ctx, at) => {
+        if (!api.db.open) return;
+        const pending = api.db.client
+          .select()
+          .from(delegatePendingForwardsTable)
+          .where(eq(delegatePendingForwardsTable.forwardRequestId, event.data.id))
+          .get();
+        if (pending === undefined) return;
+        api.db.client
+          .delete(delegatePendingForwardsTable)
+          .where(eq(delegatePendingForwardsTable.forwardRequestId, event.data.id))
+          .run();
+
+        const original = createdOf(pending.originalRequestId as RequestId);
+        if (original === undefined) return;
+        const created = original.created;
+
+        if (pending.stage === "judge") {
+          const area = pending.area ?? created.input.area;
+          const judge = pending.judgeJson === null ? undefined : (JSON.parse(pending.judgeJson) as Address);
+          if (event.type === RequestAnswered.name && area !== undefined && judge !== undefined) {
+            const answered = event.data as z.output<typeof RequestAnswered.schema>;
+            const judged = { id: answered.id, answer: answered.answer };
+            const taken = await take(ctx, created, judged.answer, { how: "judged", area, source: judged.id });
             if (taken.status === "over") return;
             if (taken.status === "answered") {
               const decision = judge.kind === "owner"
                 ? decided(created, "owner", judged.answer, ownerGrounds(judged.id), judge)
                 : judgeDecision(created, judged, judge);
-              if (decision !== undefined) await step(delegateRecordRef, { kind: "decision", data: decision }, { key: "decided" });
+              if (decision !== undefined) await ctx.call(delegateRecordRef, { kind: "decision", data: decision });
               return;
             }
-          } else {
-            const ended = judged === undefined ? undefined : endOf(judged.ended);
-            if (ended !== undefined && stateAt(created.id, ended)?.status !== "open") return;
-          }
-        }
-        let asking: Question = created.input;
-        for (let round = 1; round <= MAX_OWNER_ROUNDS; round++) {
-          const forwarded = await passOn(step, created, { kind: "owner" }, asking, round === 1 ? "owner" : `owner-${String(round)}`);
-          if (forwarded === undefined) return;
-          if (!("answer" in forwarded)) {
-            const ended = endOf(forwarded.ended);
-            if (ended !== undefined && stateAt(created.id, ended)?.status === "open") {
-              await step.outcome(requestCancel, { id: created.id, reason: "the owner cancelled the forward", by: self });
-            }
+          } else if (stateAt(created.id, at.seq)?.status !== "open") {
             return;
           }
-          const taken = await take(step, created, forwarded.answer);
-          if (taken.status === "refused") {
-            const why = `Your answer was not accepted: ${taken.reason}`;
-            asking = { ...created.input, detail: [created.input.detail, why].filter((line) => line !== undefined).join("\n") } as Question;
-            continue;
-          }
-          const decision = decided(created, "owner", forwarded.answer, ownerGrounds(forwarded.id), { kind: "owner" });
-          if (decision !== undefined) await step(delegateRecordRef, { kind: "decision", data: decision }, { key: "decided" });
+          await openForward(ctx, created, { kind: "owner" }, created.input, { stage: "owner", round: 1 });
           return;
         }
-        await step.outcome(requestCancel, { id: created.id, reason: "the answers of the owner did not fit the question", by: self });
+
+        // stage === "owner"
+        if (event.type !== RequestAnswered.name) {
+          if (stateAt(created.id, at.seq)?.status === "open") {
+            await ctx.outcome(requestCancel, { id: created.id, reason: "the owner cancelled the forward", by: self });
+          }
+          return;
+        }
+        const answered = event.data as z.output<typeof RequestAnswered.schema>;
+        const taken = await take(ctx, created, answered.answer);
+        if (taken.status === "refused") {
+          if (pending.round < MAX_OWNER_ROUNDS) {
+            const why = `Your answer was not accepted: ${taken.reason}`;
+            const asking = { ...created.input, detail: [created.input.detail, why].filter((line) => line !== undefined).join("\n") } as Question;
+            await openForward(ctx, created, { kind: "owner" }, asking, { stage: "owner", round: pending.round + 1 });
+            return;
+          }
+          await ctx.outcome(requestCancel, { id: created.id, reason: "the answers of the owner did not fit the question", by: self });
+          return;
+        }
+        if (taken.status === "answered") {
+          const decision = decided(created, "owner", answered.answer, ownerGrounds(answered.id), { kind: "owner" });
+          if (decision !== undefined) await ctx.call(delegateRecordRef, { kind: "decision", data: decision });
+        }
       },
     );
 
     // A request put to the agent that is over takes with it what was passed on for it and still waits.
-    const closePassedOn = async (ended: { id: RequestId }, step: Step, at: StoredRecord) => {
+    const closePassedOn = async (ended: { id: RequestId }, ctx: HandlerContext, at: StoredRecord) => {
       const found = createdOf(ended.id);
       if (found === undefined || !same(found.created.to, self)) return;
-      for (const passed of passedOn(found.created.id, found.row.seq, at.seq)) {
-        if (stateAt(passed.id, at.seq)?.status === "open") await withdraw(step, passed.id);
+      for (const passedId of passedOnIds(found.created.id)) {
+        if (stateAt(passedId, at.seq)?.status === "open") await withdraw(ctx, passedId);
       }
     };
     api.on(RequestAnswered, { id: "delegate-close-answered", requires: REQUIRED }, closePassedOn);
     api.on(RequestCancelledRecord, { id: "delegate-close-cancelled", requires: REQUIRED }, closePassedOn);
     api.on(RequestExpiredRecord, { id: "delegate-close-expired", requires: REQUIRED }, closePassedOn);
 
-    // What was passed on after its request was already over is withdrawn as soon as it is created.
-    api.on(
-      RequestCreated,
-      { id: "delegate-close-late", filter: { "from.kind": "agent", "from.id": opts.agent }, requires: REQUIRED },
-      async (passed, step, at) => {
-        const cause = at.cause === null ? undefined : journal()?.get(at.cause);
-        if (cause?.type !== RequestCreated.name) return;
-        const original = RequestCreated.schema.parse(cause.data);
-        if (!same(original.to, self) || !askedBy(at, forwardersOf(original.id))) return;
-        if (stateAt(original.id, at.seq)?.status !== "open") await withdraw(step, passed.id);
-      },
-    );
-
     // A decision of the agent answers the request it decided. When the request does not take it,
     // because it ended otherwise first or its question refuses the answer, the decision is revoked.
-    api.on(DecisionMade, { id: "delegate-decided", filter: { kind: "agent" }, requires: REQUIRED }, async (decision, step) => {
-      const outcome = await step.outcome(requestResolve, { id: decision.request, answer: decision.answer, info: { how: "decided", area: decision.area, source: decision.id } });
+    api.on(DecisionMade, { id: "delegate-decided", filter: { kind: "agent" }, requires: REQUIRED }, async (decision, ctx) => {
+      const outcome = await ctx.outcome(requestResolve, { id: decision.request, answer: decision.answer, info: { how: "decided", area: decision.area, source: decision.id } });
       if (outcome.status === "completed" && outcome.value.answered) return;
       const reason = outcome.status === "failed" ? outcome.error : "the request did not take the answer";
-      await step(delegateRecordRef, { kind: "revoked", data: { decision: decision.id, reason } }, { key: "revoked" });
+      await ctx.call(delegateRecordRef, { kind: "revoked", data: { decision: decision.id, reason } });
     });
 
     api.action(

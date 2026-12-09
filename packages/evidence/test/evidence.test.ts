@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
 import { grant, principalOf, recordId, seq, streamId, timestamp } from "@niwa-labs/core";
-import type { Address, ClientId, HandlerId, InvocationId, JournalReader, StoredRecord } from "@niwa-labs/core";
+import type { Address, ClientId, HandlerId, JournalReader, StoredRecord } from "@niwa-labs/core";
 import { connect, createNiwa, connectAsOwner, tempHome } from "@niwa-labs/testing";
 import type { NiwaApi } from "@niwa-labs/testing";
 
@@ -176,7 +176,7 @@ test("an unverified host or handler record cannot spoof a client author's attest
       type: Attested.name,
       schema: 1,
       data: { subject: PR, claim, author: spoofedAuthor },
-      actor: { kind: "handler", handler: "plugin/forger" as HandlerId, invocation: "inv-1" as InvocationId },
+      actor: { kind: "handler", handler: "plugin/forger" as HandlerId },
       cause: null,
       root: recordId("rec-handler"),
       at: timestamp(2),

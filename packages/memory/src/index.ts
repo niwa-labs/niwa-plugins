@@ -16,13 +16,13 @@ import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 
 import { action, actionRef, agent as agentAddress, addressText, confirmOptions, isYes, owner, recordId, recordTypeName, stableJson } from "@niwa-labs/core";
-import type { ActionContext, Address, Caller, JournalReader, Step, StoredRecord } from "@niwa-labs/core";
+import type { ActionContext, Address, Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginDb } from "@niwa-labs/plugin";
 import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnQueued, SessionDigestTaken, agentGet } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
 
-import { QuestionName, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/requests/records";
+import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/requests/records";
 
 import { consolidate } from "./consolidate.ts";
 import type { ConsolidationLimits } from "./consolidate.ts";
@@ -42,6 +42,7 @@ import {
   memoryOperationsTable,
   memoryPageItemsTable,
   memoryPagesTable,
+  memoryPendingSharesTable,
   memorySharesTable,
   physicallyEraseNote,
   purposeKeyOf,
@@ -1182,10 +1183,10 @@ export function memory(options: MemoryOptions = {}): Plugin {
     };
 
     // The digests of attached sessions reach the memory of their agent: where the digest is, not a copy.
-    api.on(SessionDigestTaken, { id: "digest-intake", from: "start", concurrency: { by: turn => turn.agent } }, async (turn, step, told) => {
+    api.on(SessionDigestTaken, { id: "digest-intake", from: "start", concurrency: { by: turn => turn.agent } }, async (turn, ctx, told) => {
       if (turn.source?.kind !== "session-digest") return;
       const project = attachedAt(turn.agent, turn.source.session, Number(told.seq));
-      await step(
+      await ctx.call(
         memoryRecordRef,
         {
           kind: "digest",
@@ -1199,7 +1200,6 @@ export function memory(options: MemoryOptions = {}): Plugin {
             ...(project === undefined ? {} : { project }),
           },
         },
-        { key: "taken" },
       );
       const changes =
         api.db.client
@@ -1207,7 +1207,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
           .from(memoryMetaTable)
           .where(eq(memoryMetaTable.memory, turn.agent))
           .get()?.changes ?? 0;
-      if (changes >= limits.consolidateEvery) await step(memoryConsolidate, { memory: turn.agent }, { key: "consolidate" });
+      if (changes >= limits.consolidateEvery) await ctx.call(memoryConsolidate, { memory: turn.agent });
     });
 
     // The same top layer, in the briefing and in the prompt a new session of the agent starts with.
@@ -1493,13 +1493,12 @@ export function memory(options: MemoryOptions = {}): Plugin {
       }),
     );
 
-    // A note about the owner that is wanted is asked of him, once for each revision and address; the
-    // asks wait apart, so one he leaves open holds up no other.
-    api.on(ShareWanted, { id: "share-ask", concurrency: Number.POSITIVE_INFINITY }, async (wanted, step) => {
+    // A note about the owner that is wanted is asked of him non-blockingly; its resolution is recorded reactively.
+    api.on(ShareWanted, { id: "share-ask", concurrency: Number.POSITIVE_INFINITY }, async (wanted, ctx) => {
       const note = readNote(api.db, wanted.memory, wanted.note);
       // Changed since it was wanted: the next request asks for it as it is then.
       if (note === undefined || note.status !== "live" || note.revision !== wanted.revision) return;
-      const asked = await step.outcome(requestAsk, {
+      const asked = await ctx.outcome(requestAsk, {
         to: owner,
         answerPolicy: "owner-only",
         question: SHARE_QUESTION_NAME,
@@ -1512,21 +1511,85 @@ export function memory(options: MemoryOptions = {}): Plugin {
         },
       });
       const decided = { memory: wanted.memory, note: wanted.note, revision: wanted.revision, for: wanted.for, purpose: wanted.purpose };
-      if (asked.status !== "completed" || !("answer" in asked.value)) {
-        await step(memoryRecordRef, { kind: "share-answered", data: { ...decided, allowed: false, reason: "unanswered" } }, { key: "answered" });
+      if (asked.status !== "completed") {
+        await ctx.call(memoryRecordRef, { kind: "share-answered", data: { ...decided, allowed: false, reason: "unanswered" } });
         return;
       }
-      const { id, answer } = asked.value;
-      await step(
-        memoryRecordRef,
-        { kind: "share-answered", data: { ...decided, allowed: isYes(answer), request: id } },
-        { key: "answered" },
-      );
+      api.db.transaction((tx) => {
+        tx.insert(memoryPendingSharesTable)
+          .values({
+            requestId: asked.value.id,
+            memory: wanted.memory,
+            note: wanted.note,
+            revision: wanted.revision,
+            forJson: JSON.stringify(wanted.for),
+            purpose: wanted.purpose ?? null,
+          })
+          .onConflictDoNothing()
+          .run();
+      });
     });
 
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "share-ask-resolved", concurrency: Number.POSITIVE_INFINITY },
+      async (event, ctx) => {
+        if (!api.db.open) return;
+        const pending = api.db.client
+          .select()
+          .from(memoryPendingSharesTable)
+          .where(eq(memoryPendingSharesTable.requestId, event.data.id))
+          .get();
+        if (pending === undefined) return;
+        api.db.client
+          .delete(memoryPendingSharesTable)
+          .where(eq(memoryPendingSharesTable.requestId, event.data.id))
+          .run();
+        const decided = {
+          memory: pending.memory as MemoryName,
+          note: pending.note as NoteId,
+          revision: pending.revision,
+          for: JSON.parse(pending.forJson) as Address,
+          ...(pending.purpose === null ? {} : { purpose: pending.purpose }),
+        };
+        if (event.type === RequestAnswered.name) {
+          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          await ctx.call(memoryRecordRef, {
+            kind: "share-answered",
+            data: { ...decided, allowed: isYes(answered.answer), request: answered.id },
+          });
+          return;
+        }
+        await ctx.call(memoryRecordRef, {
+          kind: "share-answered",
+          data: { ...decided, allowed: false, reason: "unanswered" },
+        });
+      },
+    );
+
     // A question about a note that no longer holds as it was asked is closed.
-    const closeStale = (id: string) => async (changed: { memory: MemoryName; note: NoteId }, step: Step) => {
+    const closeStale = () => async (changed: { memory: MemoryName; note: NoteId }, ctx: HandlerContext) => {
       const note = readNote(api.db, changed.memory, changed.note);
+      const pendingRows = api.db.open
+        ? api.db.client
+            .select()
+            .from(memoryPendingSharesTable)
+            .where(
+              and(
+                eq(memoryPendingSharesTable.memory, changed.memory),
+                eq(memoryPendingSharesTable.note, changed.note),
+              ),
+            )
+            .all()
+        : [];
+      const cancelled = new Set<string>();
+      for (const pending of pendingRows) {
+        if (note !== undefined && note.status === "live" && note.revision === pending.revision) continue;
+        const asked = await ctx.outcome(requestGet, { id: pending.requestId as never });
+        if (asked.status !== "completed" || asked.value.status !== "open") continue;
+        await ctx.outcome(requestCancel, { id: pending.requestId as never, by: agentAddress(changed.memory), reason: "the note changed since it was asked" });
+        cancelled.add(pending.requestId);
+      }
       const wantedRows = api.db.client
         .select()
         .from(memorySharesTable)
@@ -1542,17 +1605,16 @@ export function memory(options: MemoryOptions = {}): Plugin {
       for (const wanted of wantedRows) {
         if (wanted.wantedRecordId === null) continue;
         if (note !== undefined && note.status === "live" && note.revision === wanted.revision) continue;
-        const key = `${id}-${String(wanted.seq)}`;
-        const found = await step.outcome(requestFind, { cause: wanted.wantedRecordId, question: SHARE_QUESTION_NAME }, { key: `find:${key}` });
-        if (found.status !== "completed" || found.value.id === undefined) continue;
-        const asked = await step.outcome(requestGet, { id: found.value.id }, { key: `get:${key}` });
+        const found = await ctx.outcome(requestFind, { cause: wanted.wantedRecordId, question: SHARE_QUESTION_NAME });
+        if (found.status !== "completed" || found.value.id === undefined || cancelled.has(found.value.id)) continue;
+        const asked = await ctx.outcome(requestGet, { id: found.value.id });
         if (asked.status !== "completed" || asked.value.status !== "open") continue;
-        await step.outcome(requestCancel, { id: found.value.id, by: agentAddress(changed.memory), reason: "the note changed since it was asked" }, { key: `cancel:${key}` });
+        await ctx.outcome(requestCancel, { id: found.value.id, by: agentAddress(changed.memory), reason: "the note changed since it was asked" });
       }
     };
-    api.on(NoteErased, { id: "share-close-erased" }, closeStale("erased"));
-    api.on(NoteCorrected, { id: "share-close-corrected" }, closeStale("corrected"));
-    api.on(NoteRetracted, { id: "share-close-retracted" }, closeStale("retracted"));
+    api.on(NoteErased, { id: "share-close-erased" }, closeStale());
+    api.on(NoteCorrected, { id: "share-close-corrected" }, closeStale());
+    api.on(NoteRetracted, { id: "share-close-retracted" }, closeStale());
 
     api.summarize(() => ({ notes: countLiveNotes(api.db) }));
   });

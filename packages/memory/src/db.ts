@@ -214,6 +214,16 @@ export const memoryOperationsTable = sqliteTable("memory_operations", {
   resultJson: text("result_json").notNull(),
 });
 
+/** Open owner-confirmation requests for sharing notes about the owner. */
+export const memoryPendingSharesTable = sqliteTable("memory_pending_shares", {
+  requestId: text("request_id").primaryKey(),
+  memory: text("memory").notNull(),
+  note: text("note").notNull(),
+  revision: integer("revision").notNull(),
+  forJson: text("for_json").notNull(),
+  purpose: text("purpose"),
+});
+
 export const MEMORY_MIGRATIONS: readonly PluginMigration[] = [
   {
     version: 1,
@@ -362,6 +372,22 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_search_fts USING fts5(
 INSERT INTO memory_search_fts(memory_search_fts, rank) VALUES('secure-delete', 1);
 `);
     },
+  },
+  {
+    version: 2,
+    name: "create_memory_pending_shares",
+    sql: `
+CREATE TABLE IF NOT EXISTS memory_pending_shares (
+  request_id TEXT    PRIMARY KEY,
+  memory     TEXT    NOT NULL,
+  note       TEXT    NOT NULL,
+  revision   INTEGER NOT NULL,
+  for_json   TEXT    NOT NULL,
+  purpose    TEXT
+);
+CREATE INDEX IF NOT EXISTS memory_pending_shares_note_idx
+  ON memory_pending_shares (memory, note);
+`,
   },
 ];
 

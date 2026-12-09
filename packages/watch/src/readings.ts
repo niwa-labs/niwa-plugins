@@ -18,6 +18,15 @@ import type { StoredRecord } from "@niwa-labs/core";
 import { Subject, runSubject, sessionSubject, tryRunSubject, trySessionSubject } from "./records.ts";
 import type { Reading, StuckKind, WatchRecoveredData, WatchStuckData } from "./records.ts";
 
+function actorRunId(actor: StoredRecord["actor"]): string | undefined {
+  if (actor.kind === "client" && actor.principal?.kind === "run") return actor.principal.id;
+  if (actor.kind === "handler") {
+    const inv = (actor as { invocation?: unknown }).invocation;
+    if (typeof inv === "string") return inv;
+  }
+  return undefined;
+}
+
 /** The record types, and families, the model reads. */
 export const SOURCES: readonly string[] = [
   "session.*",
@@ -335,9 +344,10 @@ export class Model {
         const track = this.revive(runSubject(data.data.run), "run", at);
         track.started = true;
         this.become(track, "working", at);
-        if (row.actor.kind === "handler" && track.invocation !== (row.actor.invocation as string)) {
+        const actorInv = actorRunId(row.actor);
+        if (actorInv !== undefined && track.invocation !== actorInv) {
           this.release(track);
-          track.invocation = row.actor.invocation as string;
+          track.invocation = actorInv;
           this.byInvocation.set(track.invocation, track.subject);
         }
         return;
@@ -494,7 +504,7 @@ export class Model {
         const data = OfKey.safeParse(row.data);
         if (!data.success) return;
         // The key of a sleep is the invocation and the sleeping place: `<invocation>:<place>`.
-        const invocation = row.actor.kind === "handler" ? (row.actor.invocation as string) : data.data.key.split(":")[0];
+        const invocation = actorRunId(row.actor) ?? data.data.key.split(":")[0];
         const track = invocation === undefined ? undefined : this.ofInvocation(invocation);
         if (track === undefined) return;
         this.sleeps.set(data.data.key, track.subject);
@@ -634,7 +644,8 @@ export class Model {
   private attemptOf(row: StoredRecord, run: string): Track | undefined {
     const track = this.tracks.get(runSubject(run));
     if (track === undefined) return undefined;
-    if (row.actor.kind === "handler" && track.invocation !== undefined && (row.actor.invocation as string) !== track.invocation) return undefined;
+    const actorInv = actorRunId(row.actor);
+    if (actorInv !== undefined && track.invocation !== undefined && actorInv !== track.invocation) return undefined;
     return track;
   }
 
@@ -654,9 +665,10 @@ export class Model {
     for (const [key, owner] of this.sleeps) if (owner === track.subject) this.sleeps.delete(key);
   }
 
-  /** The run whose handler wrote a record, when one did. */
+  /** The run whose actor wrote a record, when one did. */
   private ofActor(row: StoredRecord): Track | undefined {
-    return row.actor.kind === "handler" ? this.ofInvocation(row.actor.invocation as string) : undefined;
+    const actorInv = actorRunId(row.actor);
+    return actorInv === undefined ? undefined : this.ofInvocation(actorInv);
   }
 
   private become(track: Track, base: Base, at: number): void {

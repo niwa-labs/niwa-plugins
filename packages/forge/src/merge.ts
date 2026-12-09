@@ -13,7 +13,13 @@
 
 import { and, eq, inArray } from "drizzle-orm";
 import { IntegrityError, recordId } from "@niwa-labs/core";
-import type { ActionContext, CheckResult, RecordType } from "@niwa-labs/core";
+import type { ActionContext, RecordType } from "@niwa-labs/core";
+
+/** Outcome of probing an in-flight merge or cancellation against GitLab. */
+export type MergeProbeResult<T> =
+  | { readonly status: "completed"; readonly value: T }
+  | { readonly status: "failed"; readonly error: string }
+  | { readonly status: "unknown" };
 import type { DrizzleDb, PluginDb } from "@niwa-labs/plugin";
 
 import { forgePrMergeCancel } from "./actions.ts";
@@ -230,7 +236,7 @@ export async function merge(gitlab: GitLab, ask: MergeAsk, ctx: Pick<ActionConte
 
 /** What the module needs to check a merge that was cut off. */
 export interface CheckPlace {
-  readonly db: PluginDb;
+  readonly db: Pick<PluginDb, "open" | "client" | "transaction">;
   readonly gitlab: (host: string) => GitLab;
 }
 
@@ -250,7 +256,7 @@ export function unresolvedClaims(db: PluginDb): Array<{ pr: PrRef; operation: st
 }
 
 /** What happened to a merge that was cut off. */
-export async function checkMerge(place: CheckPlace, operationId: string): Promise<CheckResult<MergeOutcome>> {
+export async function checkMerge(place: CheckPlace, operationId: string): Promise<MergeProbeResult<MergeOutcome>> {
   if (!place.db.open) return { status: "unknown" };
   const op = place.db.client
     .select()
@@ -318,7 +324,7 @@ export async function checkMerge(place: CheckPlace, operationId: string): Promis
     });
     return { status: "failed", error: reason };
   }
-  const armed = (mode: "auto-merge" | "train"): CheckResult<MergeOutcome> => {
+  const armed = (mode: "auto-merge" | "train"): MergeProbeResult<MergeOutcome> => {
     settleOutcome(MergeArmed, { operation: operationId, pr, mode, externalId, expectHead }, "armed", {
       phase: "armed",
       operation: operationId,
@@ -469,7 +475,7 @@ async function observeCancel(
   runTx: CancelTxCommit,
   accepted?: boolean,
   explicitId?: ReturnType<typeof recordId>,
-): Promise<CheckResult<{ cancelled: boolean }>> {
+): Promise<MergeProbeResult<{ cancelled: boolean }>> {
   const { pr, operation, mode, basedOn } = claim;
   const externalId = externalIdOf(pr);
   const key = mergeKey(pr);
@@ -524,7 +530,7 @@ async function observeCancel(
   return { status: "completed", value: { cancelled: false } };
 }
 
-export async function checkCancel(place: CheckPlace, operation: string): Promise<CheckResult<{ cancelled: boolean }>> {
+export async function checkCancel(place: CheckPlace, operation: string): Promise<MergeProbeResult<{ cancelled: boolean }>> {
   if (!place.db.open) return { status: "unknown" };
   const op = place.db.client
     .select()

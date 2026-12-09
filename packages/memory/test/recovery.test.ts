@@ -125,7 +125,7 @@ for (const transport of ["host", "wire"] as const) {
       const night = record("test.night", z.object({}));
       const nightly = plugin("nightly", api => {
         api.declare(night);
-        api.on(night, async (_, step) => { await step(memoryConsolidate, WHO, { key: "nightly" }); });
+        api.on(night, async (_, ctx) => { await ctx.call(memoryConsolidate, WHO); });
       });
       const resumed = await memoryHost({}, { home: await first.leave(), after: [nightly] });
       await resumed.host.emit(night, {});

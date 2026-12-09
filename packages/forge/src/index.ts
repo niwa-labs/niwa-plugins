@@ -667,7 +667,6 @@ export function forge(options: ForgeOptions): Plugin {
             ctx,
           ));
         },
-        check: operation => checkMerge(mergeCheck, operation),
       }),
     );
 
@@ -676,7 +675,6 @@ export function forge(options: ForgeOptions): Plugin {
         recovery: "do-not-repeat",
         effect: "write",
         world: "external",
-        check: operation => checkCancel(mergeCheck, operation),
         async run(input, ctx) {
           const repo = await repoOf(input.repo);
           const cancelled = await during(ctx.operationId, () => cancelMerge(gitlab(repo.host), { repo, number: input.number }, ctx));

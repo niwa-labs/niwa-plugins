@@ -21,11 +21,11 @@ import {
   recordId,
   stableJson,
 } from "@niwa-labs/core";
-import type { ActionContext, Address, RecordId, Step, StoredRecord } from "@niwa-labs/core";
+import type { ActionContext, Address, HandlerContext, RecordId, StoredRecord } from "@niwa-labs/core";
 import { AGENT_BRIEFING, agentNotify } from "@niwa-labs/agent/records";
 import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
-import { RequestCancelled, RequestCreated, RequestExpired, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/requests/records";
+import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/requests/records";
 import { TimerSlept, timerSleepRequest } from "@niwa-labs/timer/records";
 import { fileURLToPath } from "node:url";
 
@@ -112,6 +112,13 @@ export const commitmentOperationsTable = sqliteTable("commitment_operations", {
   status: text("status").notNull(),
 });
 
+/** Drizzle table mapping open confirmation requests to proposed commitments. */
+export const commitmentPendingRequestsTable = sqliteTable("commitment_pending_requests", {
+  requestId: text("request_id").primaryKey(),
+  commitmentId: text("commitment_id").notNull(),
+  termsJson: text("terms_json").notNull(),
+});
+
 const COMMITMENTS_MIGRATIONS: readonly PluginMigration[] = [
   {
     version: 1,
@@ -143,6 +150,19 @@ CREATE TABLE IF NOT EXISTS commitment_operations (
   commitment_id TEXT NOT NULL,
   status        TEXT NOT NULL
 );
+`,
+  },
+  {
+    version: 2,
+    name: "create_commitment_pending_requests",
+    sql: `
+CREATE TABLE IF NOT EXISTS commitment_pending_requests (
+  request_id    TEXT PRIMARY KEY,
+  commitment_id TEXT NOT NULL,
+  terms_json    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS commitment_pending_requests_commitment_idx
+  ON commitment_pending_requests (commitment_id);
 `,
   },
 ];
@@ -647,65 +667,104 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
     /** Whether a proposal still waits for the owner: an answer to one that ended decides nothing. */
     const stillProposed = (id: CommitmentId): boolean => readById(id)?.status === "proposed";
 
-    // A proposal is put to the owner. The asks wait side by side: one he leaves open holds no other.
-    api.on(CommitmentProposed, { id: "commitment-confirm", concurrency: Infinity }, async (terms, step) => {
+    // A proposal is put to the owner non-blockingly; its outcome is settled reactively when the request ends.
+    api.on(CommitmentProposed, { id: "commitment-confirm", concurrency: Infinity }, async (terms, ctx) => {
+      if (!stillProposed(terms.id)) return;
       const due = terms.due === undefined ? "" : ` by ${when(terms.due)}`;
-      try {
-        const asked = await step(requestAsk, {
-          to: OWNER,
-          answerPolicy: "owner-only",
-          question: CONFIRM_QUESTION,
-          input: {
-            kind: "confirm",
-            title: `Promise for you${due}: ${terms.text}`,
-            detail: `Proposed by ${terms.by.kind === "agent" ? `agent ${terms.by.id}` : terms.by.kind} as ${terms.id}. It stands only if you confirm it.`,
-            options: confirmOptions(),
-            allowOther: false,
-          },
-          from: terms.by,
-        });
-        if (!("answer" in asked)) return;
-        if (!stillProposed(terms.id)) return;
-        if (isYes(asked.answer)) await step(commitmentRecordRef, { kind: "made", data: { ...terms, basis: { kind: "owner-confirmed", request: asked.id } } });
-        else await step(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: asked.id } });
-      } catch (error) {
-        if (!(error instanceof RequestCancelled) && !(error instanceof RequestExpired)) throw error;
-        if (stillProposed(terms.id)) await step(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: error.request } });
-      }
+      const asked = await ctx.call(requestAsk, {
+        to: OWNER,
+        answerPolicy: "owner-only",
+        question: CONFIRM_QUESTION,
+        input: {
+          kind: "confirm",
+          title: `Promise for you${due}: ${terms.text}`,
+          detail: `Proposed by ${terms.by.kind === "agent" ? `agent ${terms.by.id}` : terms.by.kind} as ${terms.id}. It stands only if you confirm it.`,
+          options: confirmOptions(),
+          allowOther: false,
+        },
+        from: terms.by,
+      });
+      api.db.transaction((tx) => {
+        tx.insert(commitmentPendingRequestsTable)
+          .values({ requestId: asked.id, commitmentId: terms.id, termsJson: JSON.stringify(terms) })
+          .onConflictDoNothing()
+          .run();
+      });
     });
 
-    const withdraw = async (step: Step, requestId: z.infer<typeof RequestCreated.schema>["id"], by: Address) => {
-      await step.outcome(requestCancel, { id: requestId, reason: "the proposed commitment was cancelled", by }, { key: "cancel" });
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "commitment-confirm-resolved", concurrency: Infinity },
+      async (event, ctx) => {
+        if (!api.db.open) return;
+        const pending = api.db.client
+          .select()
+          .from(commitmentPendingRequestsTable)
+          .where(eq(commitmentPendingRequestsTable.requestId, event.data.id))
+          .get();
+        if (pending === undefined) return;
+        api.db.client
+          .delete(commitmentPendingRequestsTable)
+          .where(eq(commitmentPendingRequestsTable.requestId, event.data.id))
+          .run();
+        const terms = CommitmentProposed.schema.parse(JSON.parse(pending.termsJson));
+        if (!stillProposed(terms.id)) return;
+        if (event.type === RequestAnswered.name) {
+          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          if (isYes(answered.answer)) {
+            await ctx.call(commitmentRecordRef, { kind: "made", data: { ...terms, basis: { kind: "owner-confirmed", request: answered.id } } });
+          } else {
+            await ctx.call(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: answered.id } });
+          }
+          return;
+        }
+        await ctx.call(commitmentRecordRef, { kind: "declined", data: { id: terms.id, request: event.data.id } });
+      },
+    );
+
+    const withdraw = async (ctx: HandlerContext, requestId: z.infer<typeof RequestCreated.schema>["id"], by: Address) => {
+      await ctx.outcome(requestCancel, { id: requestId, reason: "the proposed commitment was cancelled", by });
     };
 
     // A cancelled proposal takes its question with it, whether it was asked before the cancel ...
-    api.on(CommitmentCancelled, { id: "commitment-withdraw" }, async (data, step) => {
+    api.on(CommitmentCancelled, { id: "commitment-withdraw" }, async (data, ctx) => {
       const found = readById(data.id);
       if (found?.proposal === undefined || found.basis !== undefined) return;
-      const asked = await step.outcome(requestFind, { cause: String(found.proposal), question: CONFIRM_QUESTION }, { key: "find" });
-      if (asked.status !== "completed" || asked.value.id === undefined) return;
-      const state = await step.outcome(requestGet, { id: asked.value.id }, { key: "get" });
+      const pending = api.db.open
+        ? api.db.client
+            .select({ requestId: commitmentPendingRequestsTable.requestId })
+            .from(commitmentPendingRequestsTable)
+            .where(eq(commitmentPendingRequestsTable.commitmentId, data.id))
+            .get()
+        : undefined;
+      let requestId = pending?.requestId as z.infer<typeof RequestCreated.schema>["id"] | undefined;
+      if (requestId === undefined) {
+        const asked = await ctx.outcome(requestFind, { cause: String(found.proposal), question: CONFIRM_QUESTION });
+        if (asked.status === "completed") requestId = asked.value.id;
+      }
+      if (requestId === undefined) return;
+      const state = await ctx.outcome(requestGet, { id: requestId });
       if (state.status !== "completed" || state.value.status !== "open") return;
-      await withdraw(step, asked.value.id, found.terms.by);
+      await withdraw(ctx, requestId, found.terms.by);
     });
     // ... or asked after it.
-    api.on(RequestCreated, { id: "commitment-withdraw-late", filter: { question: CONFIRM_QUESTION } }, async (created, step, at) => {
+    api.on(RequestCreated, { id: "commitment-withdraw-late", filter: { question: CONFIRM_QUESTION } }, async (created, ctx, at) => {
       if (at.cause === null) return;
       const proposal = journal()?.get(at.cause);
       if (proposal?.type !== CommitmentProposed.name) return;
       const found = readById(CommitmentProposed.schema.parse(proposal.data).id);
-      if (found?.status === "cancelled") await withdraw(step, created.id, found.terms.by);
+      if (found?.status === "cancelled") await withdraw(ctx, created.id, found.terms.by);
     });
 
     // A commitment with a deadline sleeps until it.
-    api.on(CommitmentMade, { id: "commitment-due" }, async (made, step) => {
+    api.on(CommitmentMade, { id: "commitment-due" }, async (made, ctx) => {
       if (made.due === undefined) return;
-      await step(timerSleepRequest, { at: made.due, key: sleepKeyOf(made.id, "due") });
+      await ctx.call(timerSleepRequest, { at: made.due, key: sleepKeyOf(made.id, "due") });
     });
 
     // At the deadline an open commitment is told to its agent; after the grace one that is not done is
     // missed, delivered or not.
-    api.on(TimerSlept, { id: "commitment-wake", requires: [TimerSlept], concurrency: Infinity }, async (wake, step, at) => {
+    api.on(TimerSlept, { id: "commitment-wake", requires: [TimerSlept], concurrency: Infinity }, async (wake, ctx, at) => {
       const matched = SLEEP_KEY.exec(wake.key);
       if (matched === null) return;
       const [, id, which] = matched;
@@ -718,14 +777,14 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
       };
       if (which === "due" && found.status === "open") {
         if (outrun()) return;
-        const told = await step.outcome(agentNotify, { agent: found.terms.to, text: `Commitment ${found.terms.id} is due now: ${found.terms.text}` });
+        const told = await ctx.outcome(agentNotify, { agent: found.terms.to, text: `Commitment ${found.terms.id} is due now: ${found.terms.text}` });
         if (outrun()) return;
-        if (told.status === "completed") await step(commitmentRecordRef, { kind: "delivered", data: { id: found.terms.id, due, at: at.at } });
-        await step(timerSleepRequest, { at: due + grace, key: sleepKeyOf(found.terms.id, "grace") });
+        if (told.status === "completed") await ctx.call(commitmentRecordRef, { kind: "delivered", data: { id: found.terms.id, due, at: at.at } });
+        await ctx.call(timerSleepRequest, { at: due + grace, key: sleepKeyOf(found.terms.id, "grace") });
       } else if (which === "grace" && (found.status === "due" || found.status === "open")) {
         if (outrun()) return;
-        await step(commitmentRecordRef, { kind: "missed", data: { id: found.terms.id, due, at: at.at } });
-        await step.outcome(agentNotify, { agent: found.terms.to, text: `Commitment ${found.terms.id} was missed: ${found.terms.text}` });
+        await ctx.call(commitmentRecordRef, { kind: "missed", data: { id: found.terms.id, due, at: at.at } });
+        await ctx.outcome(agentNotify, { agent: found.terms.to, text: `Commitment ${found.terms.id} was missed: ${found.terms.text}` });
       }
     });
 

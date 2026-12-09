@@ -184,7 +184,7 @@ for (const route of ["forward", "judge"] as const) {
     const address: Address = route === "judge" ? JUDGE : { kind: "owner" };
     const surface = plugin("surface", api => {
       api.declare(pick);
-      api.on(pick, async ({ id }, step) => { await step(requestAnswer, { id, answer: { ids: ["tabs"] } }); });
+      api.on(pick, async ({ id }, ctx) => { await ctx.call(requestAnswer, { id, answer: { ids: ["tabs"] } }); });
     });
     const addressing = (caller: Caller) => caller.kind === "handler" && caller.handler.startsWith("surface/") ? address : bind(caller);
     const start = async () => {
@@ -561,8 +561,8 @@ const OTHER: Address = { kind: "agent", id: "other" };
 /** A handler of the agent that asks rin a form of its own, whose value must also pass a refinement. */
 function formAsker(): Plugin {
   return plugin("form-asker", (api) => {
-    api.on(RequestCreated, { id: "start", filter: { "to.kind": "agent", "to.id": "starter" } }, async (_created, step) => {
-      await step(requestAsk, {
+    api.on(RequestCreated, { id: "start", filter: { "to.kind": "agent", "to.id": "starter" } }, async (_created, ctx) => {
+      await ctx.call(requestAsk, {
         to: RIN,
         question: "size.pick" as never,
         input: { kind: "form", title: "How many?", schema: { type: "object", properties: { n: { type: "number" } }, required: ["n"] } } as Question,
@@ -602,8 +602,8 @@ test("an owner who keeps giving an answer the form refuses ends the request", as
 
 test("a question another handler of the agent asked for the same request is not withdrawn with the forward", async () => {
   const rival = plugin("rival", (api) => {
-    api.on(RequestCreated, { id: "rival-ask", filter: { "to.kind": "agent", "to.id": "rin" } }, async (_created, step) => {
-      await step(requestAsk, { to: OTHER, question: "style.other" as never, input: choice("Which editor?"), from: RIN });
+    api.on(RequestCreated, { id: "rival-ask", filter: { "to.kind": "agent", "to.id": "rin" } }, async (_created, ctx) => {
+      await ctx.call(requestAsk, { to: OTHER, question: "style.other" as never, input: choice("Which editor?"), from: RIN });
     });
   });
   const w = await world({ extra: [rival] });

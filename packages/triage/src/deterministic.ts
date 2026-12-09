@@ -712,7 +712,6 @@ function analyzeRun(
       runFile = data.data.file ?? runFile;
       finishedOutcome = undefined;
       latestPause = undefined;
-      if (row.actor.kind === "handler") invocationId = String(row.actor.invocation);
       timeline.push(`run started${data.data.label ? ` (${data.data.label})` : ""}`);
       continue;
     }
@@ -801,7 +800,10 @@ function analyzeRun(
     if (type === "request.created") {
       const data = RequestCreatedRow.safeParse(row.data);
       if (!data.success) continue;
-      const fromRun = row.actor.kind === "handler" && invocationId !== undefined && String(row.actor.invocation) === invocationId;
+      const fromRun =
+        row.actor.kind === "client" &&
+        row.actor.principal?.kind === "run" &&
+        row.actor.principal.id === target.runId;
       if (fromRun) {
         openRequests.set(data.data.id, {
           id: data.data.id,
