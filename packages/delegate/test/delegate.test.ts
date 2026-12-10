@@ -674,9 +674,9 @@ test("delegate.decision.list paginates newest-first, hides revoked by default, a
   await expect(w.owner.call(delegateDecisionList, { id: ids[0] as never, cursor: page1.nextCursor })).rejects.toThrow();
 
   const desc = await w.host.describe();
-  expect(desc.plugins?.find((p) => p.name === "delegate")?.summary).toBe(
-    "Delegated request decisions, policy recall, and revocations",
-  );
+  const delegatePlugin = desc.plugins?.find((p) => p.name === "delegate");
+  expect(delegatePlugin?.summary).toBe("Delegated request decisions, policy recall, and revocations");
+  expect(delegatePlugin?.skill).toBe("niwa-memory");
   expect(desc.actions.find((a) => a.name === "delegate._record")?.internal).toBe(true);
   const catalog = (await w.owner.call("niwa.describe" as never, { prefix: "delegate." })) as { actions: Array<{ name: string }> };
   expect(catalog.actions.map((a) => a.name)).not.toContain("delegate._record");

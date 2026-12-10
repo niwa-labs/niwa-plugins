@@ -1087,5 +1087,5 @@ export function delegate(opts: DelegateOptions): Plugin {
       }
       return { decisions, revoked };
     });
-  }, { summary: "Delegated request decisions, policy recall, and revocations" });
+  }, { summary: "Delegated request decisions, policy recall, and revocations", skill: "niwa-memory" });
 }

@@ -10,9 +10,9 @@ afterEach(closeAll);
 test("memory plugin exposes summary and hides memory._record as internal", async () => {
   const host = await memoryHost();
   const raw = await host.host.describe();
-  expect(raw.plugins?.find((p) => p.name === "memory")?.summary).toBe(
-    "Agent long-term notes, pages, search, and context",
-  );
+  const memoryPlugin = raw.plugins?.find((p) => p.name === "memory");
+  expect(memoryPlugin?.summary).toBe("Agent long-term notes, pages, search, and context");
+  expect(memoryPlugin?.skill).toBe("niwa-memory");
   expect(raw.actions.find((a) => a.name === "memory._record")?.internal).toBe(true);
   const catalog = (await host.as<{ actions: Array<{ name: string }> }>(owner, "niwa.describe", {
     prefix: "memory.",

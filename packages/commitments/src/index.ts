@@ -944,5 +944,5 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
       for (const row of rows) counts[row.status] = row.total;
       return counts;
     });
-  }, { summary: "Promises, deadlines, reminders, and completion status" });
+  }, { summary: "Promises, deadlines, reminders, and completion status", skill: "niwa-memory" });
 }

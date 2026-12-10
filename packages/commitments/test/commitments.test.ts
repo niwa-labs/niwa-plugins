@@ -551,9 +551,15 @@ test("commitment.briefing orders overdue and soonest first, respects 5/20 limit 
   await expect(w.owner.call(commitmentBriefing, { agent: "rin", budget: 8_001 })).rejects.toThrow();
 });
 
-test("commitments plugin declares its summary and marks commitment._record internal", () => {
+test("commitments plugin declares its summary, skill, and marks commitment._record internal", async () => {
   const p = commitments();
   expect(p.summary).toBe("Promises, deadlines, reminders, and completion status");
+  expect(p.skill).toBe("niwa-memory");
+  const w = await world();
+  const described = await w.host.describe();
+  const entry = described.plugins?.find((one) => one.name === "commitments");
+  expect(entry?.summary).toBe("Promises, deadlines, reminders, and completion status");
+  expect(entry?.skill).toBe("niwa-memory");
   const registered: Array<{ name: string; internal?: boolean }> = [];
   p.setup(
     new Proxy({} as Parameters<typeof p.setup>[0], {

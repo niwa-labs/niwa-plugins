@@ -2092,5 +2092,5 @@ export function memory(options: MemoryOptions = {}): Plugin {
     api.on(NoteRetracted, { id: "share-close-retracted" }, closeStale());
 
     api.summarize(() => ({ notes: countLiveNotes(api.db) }));
-  }, { summary: "Agent long-term notes, pages, search, and context" });
+  }, { summary: "Agent long-term notes, pages, search, and context", skill: "niwa-memory" });
 }

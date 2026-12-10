@@ -39,7 +39,11 @@ export function capturing(made: Plugin): { plugin: Plugin; actions: Map<string, 
       });
       made.setup(spy);
     },
-    { version: made.version, ...(made.summary === undefined ? {} : { summary: made.summary }) },
+    {
+      version: made.version,
+      ...(made.summary === undefined ? {} : { summary: made.summary }),
+      ...(made.skill === undefined ? {} : { skill: made.skill }),
+    },
   );
   return { plugin: wrapped, actions };
 }

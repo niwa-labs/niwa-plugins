@@ -1294,5 +1294,5 @@ export function forge(options: ForgeOptions): Plugin {
         }),
       );
     }
-  }, { summary: FORGE_SUMMARY });
+  }, { summary: FORGE_SUMMARY, skill: "niwa-forge" });
 }
