@@ -138,7 +138,9 @@ test("comments are read with their text from the server, and the text is the ste
   openMr(host);
   await host.niwa.call(forgeCommentCreate, { repo: BILLING, number: 7, body: "Please rename the field" });
   const { items } = await host.niwa.call(forgeCommentRead, { repo: BILLING, number: 7 });
-  expect(items).toEqual([expect.objectContaining({ body: "Please rename the field", author: "niwa", resolved: false })]);
+  expect(items).toEqual([expect.objectContaining({ body: "Please rename the field", author: "niwa", resolvable: true })]);
+  expect(items[0]).not.toHaveProperty("resolved");
+  expect(items[0]).not.toHaveProperty("system");
 });
 
 test("a pipeline or a job of another ref than the one the call names is refused before anything changes", async () => {
@@ -200,9 +202,17 @@ test("a job log counts the bytes the server sent, and a tail that starts inside 
   const trace = new Uint8Array([...bad, ...text]);
   const job = host.server.job(host.billing, { pipeline: pipeline.id, ref: "main", trace });
   const whole = await host.niwa.call(forgeJobLog, { repo: BILLING, job: job.id });
-  expect(whole).toMatchObject({ truncated: false, size: trace.length });
+  expect(whole).toMatchObject({ startByte: 0, endByte: trace.length, size: trace.length });
+  expect(whole.truncated).toBeUndefined();
+  expect(whole.earlierCall).toBeUndefined();
   const tail = await host.niwa.call(forgeJobLog, { repo: BILLING, job: job.id, bytes: 7 });
-  expect(tail).toMatchObject({ truncated: true, size: trace.length });
+  expect(tail).toMatchObject({
+    truncated: true,
+    size: trace.length,
+    startByte: trace.length - 6,
+    endByte: trace.length,
+    earlierCall: { beforeBytes: trace.length - 6 },
+  });
   expect(tail.log).toBe("éend\n");
 });
 
@@ -223,13 +233,16 @@ test("the token of the host is taken out of what the server says, even when it i
   expect(error.message).toContain("yyyy");
 });
 
-test("a job log is read up to a bound that keeps the step's outcome small", async () => {
+test("a job log defaults to 4 KiB and allows up to 64 KiB with exact earlierCall continuation", async () => {
   const host = await served();
   const pipeline = host.server.pipeline(host.billing, { sha: sha("main"), ref: "main" });
   const job = host.server.job(host.billing, { pipeline: pipeline.id, ref: "main", trace: `start\n${"x".repeat(70_000)}\nend\n` });
   const log = await host.niwa.call(forgeJobLog, { repo: BILLING, job: job.id });
-  expect(log).toMatchObject({ truncated: true, size: 70_011 });
+  expect(log).toMatchObject({ truncated: true, size: 70_011, startByte: 70_011 - 4096, endByte: 70_011, earlierCall: { beforeBytes: 70_011 - 4096 } });
   expect(log.log.endsWith("end\n")).toBe(true);
-  expect(Buffer.byteLength(log.log)).toBe(65_536);
+  expect(Buffer.byteLength(log.log)).toBe(4096);
+  const fullWindow = await host.niwa.call(forgeJobLog, { repo: BILLING, job: job.id, bytes: 65_536 });
+  expect(Buffer.byteLength(fullWindow.log)).toBe(65_536);
+  expect(forgeJobLog.input.safeParse({ repo: BILLING, job: job.id, bytes: 0 }).success).toBe(false);
   expect(forgeJobLog.input.safeParse({ repo: BILLING, job: job.id, bytes: 65_537 }).success).toBe(false);
 });

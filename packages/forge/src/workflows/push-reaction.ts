@@ -45,9 +45,34 @@ export default workflow(
   },
   async ({ data }, niwa) => {
     if (data.after === undefined) return { ref: data.ref, behind: [] };
-    const { checkouts } = (await niwa.call("forge.push.config", {}, { key: "config" })) as { checkouts: Record<string, string[]> };
-    const local = checkouts[`${data.repo.host}/${data.repo.path}`] ?? [];
-    const { items } = (await niwa.call("git.worktree.list", {}, { key: "worktrees" })) as { items: Listed[] };
+    const repoKey = `${data.repo.host}/${data.repo.path}`;
+    const local: string[] = [];
+    let configCursor: string | undefined;
+    for (let page = 1; ; page += 1) {
+      const res = (await niwa.call(
+        "forge.push.config",
+        { repo: repoKey, limit: 100, ...(configCursor === undefined ? {} : { cursor: configCursor }) },
+        { key: page === 1 ? "config" : `config-${String(page)}` },
+      )) as { checkouts: Record<string, string[]>; nextCursor?: string };
+      const paths = res.checkouts[repoKey];
+      if (paths !== undefined) local.push(...paths);
+      if (res.nextCursor === undefined) break;
+      configCursor = res.nextCursor;
+    }
+
+    const items: Listed[] = [];
+    let wtCursor: string | undefined;
+    for (let page = 1; ; page += 1) {
+      const res = (await niwa.call(
+        "git.worktree.list",
+        { state: "ok", limit: 100, ...(wtCursor === undefined ? {} : { cursor: wtCursor }) },
+        { key: page === 1 ? "worktrees" : `worktrees-${String(page)}` },
+      )) as { items: Listed[]; nextCursor?: string };
+      items.push(...res.items);
+      if (res.nextCursor === undefined) break;
+      wtCursor = res.nextCursor;
+    }
+
     const behind = items
       .filter(
         (item) =>

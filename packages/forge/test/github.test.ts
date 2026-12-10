@@ -159,3 +159,27 @@ test("an absolute URL of another server is not asked", async () => {
   const github = client(server);
   await expect(github.get("https://elsewhere.example.com/repos/acme/billing")).rejects.toThrow(/not this server/);
 });
+
+test("iteratePages streams past 20 pages without silent truncation and returns nextUrl when capped", async () => {
+  const server = new FakeGitHub("https://api.github.com");
+  server.repo(42, "acme/billing");
+  const totalPages = 22;
+  for (let p = 1; p <= totalPages; p += 1) {
+    const headers: Record<string, string> | undefined = p < totalPages ? { Link: `<${server.url}/repos/acme/billing/rules/branches/main?per_page=100&page=${String(p + 1)}>; rel="next"` } : undefined;
+    server.queue("GET", /\/rules\/branches\/main$/, 200, [{ id: p }], headers);
+  }
+  const github = client(server);
+  const all = await github.list<{ id: number }>("/repos/acme/billing/rules/branches/main");
+  expect(all.map((one) => one.id)).toEqual(Array.from({ length: totalPages }, (_, i) => i + 1));
+
+  for (let p = 1; p <= 3; p += 1) {
+    const headers: Record<string, string> | undefined = p < 3 ? { Link: `<${server.url}/repos/acme/billing/rules/branches/main?per_page=100&page=${String(p + 1)}>; rel="next"` } : undefined;
+    server.queue("GET", /\/rules\/branches\/main$/, 200, [{ id: p }], headers);
+  }
+  const first = await github.pages<{ id: number }>("/repos/acme/billing/rules/branches/main", {}, { maxPages: 2 });
+  expect(first.items).toEqual([{ id: 1 }, { id: 2 }]);
+  expect(first.truncated).toBe(true);
+  expect(first.nextUrl).toContain("page=3");
+  const rest = await github.pages<{ id: number }>("/repos/acme/billing/rules/branches/main", {}, { startUrl: first.nextUrl });
+  expect(rest).toEqual({ items: [{ id: 3 }], truncated: false });
+});

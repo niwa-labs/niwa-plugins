@@ -11,8 +11,9 @@
  * `forge_merge_operations` and the pull request on the server.
  */
 
-import { and, eq, inArray } from "drizzle-orm";
-import { IntegrityError, recordId } from "@niwa-labs/core";
+import { and, asc, eq, gt, inArray, or } from "drizzle-orm";
+import { z } from "zod";
+import { IntegrityError, ValidationError, decodeCursor, encodeCursor, hashCursorFilter, recordId } from "@niwa-labs/core";
 import type { ActionContext, RecordType } from "@niwa-labs/core";
 
 /** Outcome of probing an in-flight merge or cancellation against GitLab. */
@@ -33,6 +34,7 @@ import type { GitLabMr } from "./normalize.ts";
 import { mergeKey, CancelRefused, CancelStarted, MergeRefused, MergeArmed, MergeDisarmed, MergeStarted, MergeSettled } from "./record-types.ts";
 import type { MergeMethod, MergeWhen, PrRef, Repo } from "./record-types.ts";
 import { projectPath } from "./servers.ts";
+import type { RepoName } from "./targets.ts";
 
 /** The server's own name of a merge request: `<host>/<path>!<n>`. */
 export function externalIdOf(pr: PrRef): string {
@@ -368,8 +370,88 @@ function armedMerges(db: PluginDb, repo?: Repo): Array<PendingMerge & { operatio
   });
 }
 
+const PendingMergeCursorKey = z.strictObject({
+  host: z.string(),
+  path: z.string(),
+  projectId: z.number().int(),
+  prNumber: z.number().int(),
+});
+
 export function pendingMerges(db: PluginDb): PendingMerge[] {
   return armedMerges(db).map(({ operation: _operation, ...pending }) => pending);
+}
+
+/** Paginated list of pending merges, optionally filtered to one repository (`20/100`). */
+export function pendingMergesPage(
+  db: PluginDb,
+  opts: { readonly repo?: RepoName | undefined; readonly limit?: number | undefined; readonly cursor?: string | undefined } = {},
+): { readonly items: PendingMerge[]; readonly nextCursor?: string; readonly hasMore?: true } {
+  const limit = opts.limit ?? 20;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new ValidationError("limit must be an integer between 1 and 100");
+  }
+  const filterHash = hashCursorFilter({
+    repo: opts.repo === undefined ? null : `${opts.repo.host}/${opts.repo.path}`,
+  });
+  const decoded =
+    opts.cursor === undefined
+      ? undefined
+      : decodeCursor(opts.cursor, { action: "forge.pr.merge.pending", filterHash, keySchema: PendingMergeCursorKey });
+
+  if (!db.open) return { items: [] };
+
+  const conds = [eq(forgeMergesTable.phase, "armed")];
+  if (opts.repo !== undefined) {
+    conds.push(eq(forgeMergesTable.host, opts.repo.host));
+    conds.push(eq(forgeMergesTable.path, opts.repo.path));
+  }
+  if (decoded !== undefined) {
+    const k = decoded.key;
+    conds.push(
+      or(
+        gt(forgeMergesTable.host, k.host),
+        and(eq(forgeMergesTable.host, k.host), gt(forgeMergesTable.path, k.path)),
+        and(eq(forgeMergesTable.host, k.host), eq(forgeMergesTable.path, k.path), gt(forgeMergesTable.projectId, k.projectId)),
+        and(
+          eq(forgeMergesTable.host, k.host),
+          eq(forgeMergesTable.path, k.path),
+          eq(forgeMergesTable.projectId, k.projectId),
+          gt(forgeMergesTable.prNumber, k.prNumber),
+        ),
+      )!,
+    );
+  }
+
+  const rows = db.client
+    .select()
+    .from(forgeMergesTable)
+    .where(conds.length === 1 ? conds[0]! : and(...conds))
+    .orderBy(asc(forgeMergesTable.host), asc(forgeMergesTable.path), asc(forgeMergesTable.projectId), asc(forgeMergesTable.prNumber))
+    .limit(limit + 1)
+    .all();
+
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const items: PendingMerge[] = pageRows.map((row) => {
+    const pr = mergeRowPr(row);
+    const input = { repo: { host: pr.repo.host, path: pr.repo.path }, number: pr.number };
+    return {
+      pr,
+      mode: row.mode as "auto-merge" | "train",
+      externalId: row.externalId ?? externalIdOf(pr),
+      expectHead: row.expectHead!,
+      cancel: { action: forgePrMergeCancel.name, input },
+    };
+  });
+
+  if (!hasMore || pageRows.length === 0) return { items };
+  const last = pageRows.at(-1)!;
+  const nextCursor = encodeCursor({
+    a: "forge.pr.merge.pending",
+    f: filterHash,
+    k: { host: last.host, path: last.path, projectId: last.projectId, prNumber: last.prNumber },
+  });
+  return { items, nextCursor, hasMore: true };
 }
 
 /** Whether a pull request has a place in the merge train. */

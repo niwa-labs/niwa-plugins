@@ -6,7 +6,7 @@
  * which is what a target template fills: `forge.pr.merge@{repo.host}/{repo.path}/pr/*`.
  */
 
-import { actionRef } from "@niwa-labs/core";
+import { FieldChunkSchema, actionRef } from "@niwa-labs/core";
 import { z } from "zod";
 
 import { ChecksState, MergeMethod, MergeWhen, Pipeline, PipelineKind, PrRef, Repo, RunState, Sha } from "./record-types.ts";
@@ -28,6 +28,9 @@ export function secret(name: string): SecretRef {
 }
 
 const Number_ = z.number().int().positive();
+const CursorField = z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor");
+const PageLimit = (defaultLimit: number, maxLimit: number, label: string) =>
+  z.number().int().min(1).max(maxLimit).optional().describe(`Max ${label} per page (default ${String(defaultLimit)}, max ${String(maxLimit)})`);
 
 /** A pull request as `forge.pr.read` answers it. */
 export const PullRequest = z.strictObject({
@@ -52,32 +55,42 @@ export type PullRequest = z.infer<typeof PullRequest>;
 // --- Repositories -------------------------------------------------------------------------------
 
 export const forgeRepoWatch = actionRef("forge.repo.watch", {
-  description:
-    "Watch a repository of a configured GitLab server: the module looks up its project, records it, and from then on " +
-    "polls it and records pushes, pull requests, pipelines, jobs and checks. Watching a watched repository changes nothing.",
-  input: z.strictObject({ repo: RepoName }),
+  description: "Start polling a GitLab repository and recording its pushes, pull requests (MRs), pipelines, jobs, and checks.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+  }),
   output: Repo,
   target: (input) => repoTarget(input.repo),
 });
 
 export const forgeRepoUnwatch = actionRef("forge.repo.unwatch", {
-  description: "Stop watching a repository. Its records stay. Unwatching a repository that is not watched changes nothing.",
-  input: z.strictObject({ repo: RepoName }),
+  description: "Stop polling a watched GitLab repository while preserving its recorded journal history.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+  }),
   output: z.strictObject({ unwatched: z.boolean() }),
   target: (input) => repoTarget(input.repo),
 });
 
 export const forgeRepoList = actionRef("forge.repo.list", {
-  description: "The repositories the module watches.",
-  input: z.strictObject({}),
-  output: z.strictObject({ items: z.array(Repo) }),
+  description: "List watched GitLab repositories with resolved project ids (default limit 20).",
+  input: z.strictObject({
+    prefix: z.string().min(1).optional().describe('Filter by "<host>/<path>" prefix'),
+    limit: PageLimit(20, 100, "repositories"),
+    cursor: CursorField,
+  }),
+  output: z.strictObject({
+    items: z.array(Repo),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const forgeRepoSync = actionRef("forge.repo.sync", {
-  description:
-    "Poll a watched repository now, as the module does on its own timer, and record what changed: events of the server's " +
-    "event log, heads of pull requests, pipelines, jobs and checks. Answers how many records it wrote.",
-  input: z.strictObject({ repo: RepoName }),
+  description: "Poll a watched GitLab repository immediately and record observed events, PRs, pipelines, jobs, and checks.",
+  input: z.strictObject({
+    repo: RepoName.describe("Watched GitLab repository ({ host, path })"),
+  }),
   output: z.strictObject({ written: z.number().int().nonnegative() }),
   target: (input) => repoTarget(input.repo),
 });
@@ -97,19 +110,28 @@ export const RepoStatus = z.strictObject({
 export type RepoStatus = z.infer<typeof RepoStatus>;
 
 export const forgeRepoStatus = actionRef("forge.repo.status", {
-  description:
-    "How the polls of the watched repositories have gone since the host started: when the last pass ended, when one last " +
-    "ended without an error, what the last one failed with, and whether the event log was read back far enough. " +
-    "Silence from a repository means nothing happened there only while `lastError` is absent.",
-  input: z.strictObject({ repo: RepoName.optional() }),
-  output: z.strictObject({ items: z.array(RepoStatus) }),
+  description: "Read polling health, last sync timestamps, errors, and missed-event flags for watched GitLab repositories (default limit 20).",
+  input: z.strictObject({
+    repo: RepoName.optional().describe("Filter to one GitLab repository ({ host, path })"),
+    limit: PageLimit(20, 100, "status rows"),
+    cursor: CursorField,
+  }),
+  output: z.strictObject({
+    items: z.array(RepoStatus),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 // --- Reads --------------------------------------------------------------------------------------
 
 export const forgePrRead = actionRef("forge.pr.read", {
-  description: "Read a pull request (a GitLab merge request) by its number: state, title, branches, head, draft, merge.",
-  input: z.strictObject({ repo: RepoName, number: Number_, landing: z.boolean().optional() }),
+  description: "Read live GitLab pull request (MR) state, branches, head SHA, draft/auto-merge status, and optional landing pipelines.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+    landing: z.boolean().optional().describe("Include targetSha, conditionalMerge, and landing pipelines"),
+  }),
   output: PullRequest,
   target: (input) => repoTarget(input.repo),
 });
@@ -135,140 +157,243 @@ export const ObservedPr = z.strictObject({
   title: z.string(),
   branch: z.string().min(1),
   base: z.string().min(1),
-  draft: z.boolean(),
+  /** Present only when the pull request is a draft (`false` omitted). */
+  draft: z.literal(true).optional(),
   author: z.string().optional(),
   /** The head last seen; absent while no observation of it was written. */
   head: Sha.optional(),
   /** What the pipelines of the head say, as of the last check the module made. */
   checks: ChecksState,
-  /** The latest pipelines of the pull request, newest first. */
-  pipelines: z.array(PrPipeline),
+  /** The latest pipelines of the pull request, newest first; included when `includePipelines: true`. */
+  pipelines: z.array(PrPipeline).optional(),
+  /** Total observed pipelines for this pull request; included when `includePipelines: true`. */
+  pipelinesTotal: z.number().int().nonnegative().optional(),
 });
 export type ObservedPr = z.infer<typeof ObservedPr>;
 
 export const forgePrList = actionRef("forge.pr.list", {
   description:
-    "List the pull requests the module observed in the repositories it watches, the open ones first and the latest changed first: " +
-    "title, branches, state, head, what the pipelines of the head say, and the latest pipelines of each. It reads what was recorded " +
-    "and asks the server nothing; `forge.pr.read` asks the server. `repo` keeps one repository, `state` those in one state.",
-  input: z.strictObject({ repo: RepoName.optional(), state: PrState.optional() }),
-  output: z.strictObject({ items: z.array(ObservedPr) }),
+    "List observed GitLab pull requests (MRs), newest changed first. Defaults to open PRs without pipelines (limit 10); pass state/allStates or includePipelines.",
+  input: z
+    .strictObject({
+      repo: RepoName.optional().describe("Filter to one GitLab repository ({ host, path })"),
+      state: PrState.optional().describe('Filter by state ("open" default, "merged", or "closed")'),
+      allStates: z.boolean().optional().describe("Include open, merged, and closed PRs (conflicts with state)"),
+      includePipelines: z.boolean().optional().describe("Attach recent head pipelines per PR (default false)"),
+      limit: PageLimit(10, 100, "PRs"),
+      cursor: CursorField,
+    })
+    .superRefine((value, ctx) => {
+      if (value.state !== undefined && value.allStates === true) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["allStates"],
+          message: "state and allStates: true cannot be combined",
+        });
+      }
+    }),
+  output: z.strictObject({
+    items: z.array(ObservedPr),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const forgeChecksRead = actionRef("forge.checks.read", {
-  description:
-    "What the pipelines of the head of a pull request say: none, pending, green or red, from its latest pipeline on that head.",
-  input: z.strictObject({ repo: RepoName, number: Number_ }),
+  description: "Read aggregate CI check status (none, pending, green, red) and latest head pipeline id for a GitLab pull request.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+  }),
   output: z.strictObject({ pr: PrRef, head: Sha, state: ChecksState, pipeline: Number_.optional() }),
   target: (input) => repoTarget(input.repo),
 });
 
+/** One pipeline item returned by `forge.pipeline.read`, with `repo` hoisted to the response root. */
+export const PipelineItem = Pipeline.omit({ repo: true });
+export type PipelineItem = z.infer<typeof PipelineItem>;
+
 export const forgePipelineRead = actionRef("forge.pipeline.read", {
-  description:
-    "Read pipelines: one by its number, or the pipelines that ran on a commit, newest first, optionally of one kind " +
-    "(head, merge-result, train, branch, tag, schedule). A merge result carries the pair of commits it was made of.",
+  description: "Read GitLab CI pipelines by pipeline id or commit SHA and kind (default limit 10).",
   input: z.strictObject({
-    repo: RepoName,
-    pipeline: Number_.optional(),
-    sha: Sha.optional(),
-    kind: PipelineKind.optional(),
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    pipeline: Number_.optional().describe("Exact GitLab pipeline id"),
+    sha: Sha.optional().describe("Commit SHA to list pipelines for"),
+    kind: PipelineKind.optional().describe('Pipeline kind ("head", "merge-result", "train", "branch", "tag", "schedule")'),
+    state: RunState.optional().describe("Filter pipelines by CI run state"),
+    limit: PageLimit(10, 100, "pipelines"),
+    cursor: CursorField,
   }),
-  output: z.strictObject({ items: z.array(Pipeline) }),
+  output: z.strictObject({
+    repo: Repo,
+    items: z.array(PipelineItem),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
   target: (input) => repoTarget(input.repo),
 });
 
-const Job = z.strictObject({
+export const Job = z.strictObject({
   job: Number_,
   pipeline: Number_,
   name: z.string(),
   stage: z.string(),
   ref: z.string(),
   state: RunState,
-  manual: z.boolean(),
+  /** Present only when the job is a manual job (`false` omitted). */
+  manual: z.literal(true).optional(),
 });
+export type Job = z.infer<typeof Job>;
 
 export const forgeJobRead = actionRef("forge.job.read", {
-  description: "Read the jobs of a pipeline, or one job by its number.",
-  input: z.strictObject({ repo: RepoName, pipeline: Number_.optional(), job: Number_.optional() }),
-  output: z.strictObject({ items: z.array(Job) }),
+  description: "Read GitLab CI jobs for a pipeline or one job by id (default limit 10; filter by stage or state).",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    pipeline: Number_.optional().describe("Pipeline id whose jobs to list"),
+    job: Number_.optional().describe("Single GitLab job id"),
+    stage: z.string().min(1).optional().describe("Filter jobs by CI stage name"),
+    state: RunState.optional().describe('Filter jobs by run state (e.g. "failed", "running")'),
+    limit: PageLimit(10, 100, "jobs"),
+    cursor: CursorField,
+  }),
+  output: z.strictObject({
+    items: z.array(Job),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
   target: (input) => repoTarget(input.repo),
 });
 
 export const forgeJobLog = actionRef("forge.job.log", {
-  description: "Read the end of the log of a job, at most `bytes` of it (default and most: 64 KiB). The text is the step's outcome.",
-  input: z.strictObject({ repo: RepoName, job: Number_, bytes: z.number().int().min(1).max(65_536).optional() }),
-  output: z.strictObject({ job: Number_, log: z.string(), size: z.number().int().nonnegative(), truncated: z.boolean() }),
+  description: "Read the tail of a GitLab CI job log. Defaults to last 4 KiB with ANSI stripped; pass bytes, beforeBytes, lines, or query for more.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    job: Number_.describe("GitLab job id"),
+    bytes: z.number().int().min(1).max(65_536).optional().describe("Max UTF-8 bytes to read (default 4096, max 65536)"),
+    beforeBytes: z.number().int().nonnegative().optional().describe("Exclusive byte offset to page backward through earlier log"),
+    lines: z.number().int().min(1).max(500).optional().describe("Max lines returned from selected byte range"),
+    query: z.string().min(1).optional().describe("Literal substring filter on log lines"),
+    stripAnsi: z.boolean().optional().describe("Strip ANSI escape sequences (default true)"),
+  }),
+  output: z.strictObject({
+    job: Number_,
+    log: z.string(),
+    startByte: z.number().int().nonnegative(),
+    endByte: z.number().int().nonnegative(),
+    size: z.number().int().nonnegative(),
+    truncated: z.literal(true).optional(),
+    earlierCall: z.strictObject({ beforeBytes: z.number().int().nonnegative() }).optional(),
+  }),
   target: (input) => repoTarget(input.repo),
 });
 
-const Comment = z.strictObject({
+export const Comment = z.strictObject({
   comment: Number_,
   discussion: z.string(),
   author: z.string(),
-  body: z.string(),
-  resolvable: z.boolean(),
-  resolved: z.boolean(),
-  system: z.boolean(),
+  body: z.string().optional(),
+  truncated: z.literal(true).optional(),
+  totalChars: z.number().int().nonnegative().optional(),
+  chunk: FieldChunkSchema.optional(),
+  resolvable: z.literal(true).optional(),
+  resolved: z.literal(true).optional(),
+  system: z.literal(true).optional(),
 });
+export type Comment = z.infer<typeof Comment>;
 
 export const forgeCommentRead = actionRef("forge.comment.read", {
-  description: "Read the comments of a pull request with their text, grouped by the discussion each belongs to.",
-  input: z.strictObject({ repo: RepoName, number: Number_ }),
-  output: z.strictObject({ items: z.array(Comment) }),
+  description:
+    "Read discussion comments on a GitLab pull request. Excludes system activity notes by default (limit 20); pass unresolvedOnly, includeSystem, or comment/detail.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+    unresolvedOnly: z.boolean().optional().describe("Only unresolved resolvable threads (default false)"),
+    includeSystem: z.boolean().optional().describe("Include GitLab system activity notes (default false)"),
+    author: z.string().min(1).optional().describe("Filter comments by author username"),
+    comment: z.union([Number_, z.string().regex(/^[1-9]\d*$/, "a positive comment id")]).optional().describe("Read one specific comment id in full"),
+    detail: z.enum(["summary", "full"]).optional().describe("Include untruncated comment bodies"),
+    offsetBytes: z.number().int().nonnegative().optional().describe("UTF-8 byte offset when chunking one comment"),
+    maxBytes: z.number().int().min(1024).max(65_536).optional().describe("Max UTF-8 bytes per comment chunk (1024-65536)"),
+    limit: PageLimit(20, 100, "comments"),
+    cursor: CursorField,
+  }),
+  output: z.strictObject({
+    items: z.array(Comment),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
   target: (input) => repoTarget(input.repo),
 });
 
 // --- Writes on a pull request -------------------------------------------------------------------
 
 export const forgePrEnsure = actionRef("forge.pr.ensure", {
-  description:
-    "Make sure a pull request from `branch` into `base` is open, with this title and description: an open one of the branch " +
-    "is updated, else one is opened. With `number`, that pull request is updated, and reopened if it is closed; one that is " +
-    "merged or locked is refused. Its target is the pull request named by `number`, or `pr/new` without one.",
+  description: "Open or update a GitLab pull request (MR) from branch into base, reopening a closed PR when number is specified.",
   input: z.strictObject({
-    repo: RepoName,
-    number: Number_.optional(),
-    branch: RefName,
-    base: RefName,
-    title: z.string().min(1),
-    description: z.string().optional(),
-    draft: z.boolean().optional(),
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.optional().describe("Existing PR number to update or reopen"),
+    branch: RefName.describe("Source branch name"),
+    base: RefName.describe("Target base branch name"),
+    title: z.string().min(1).describe("Pull request title"),
+    description: z.string().optional().describe("Pull request Markdown description"),
+    draft: z.boolean().optional().describe("Mark pull request as draft"),
   }),
   output: z.strictObject({ pr: PrRef, created: z.boolean(), head: Sha }),
   target: (input) => prTarget(input.repo, input.number ?? "new"),
 });
 
 export const forgePrRetarget = actionRef("forge.pr.retarget", {
-  description: "Change the branch a pull request is to be merged into.",
-  input: z.strictObject({ repo: RepoName, number: Number_, base: RefName }),
+  description: "Change the target base branch of a GitLab pull request.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+    base: RefName.describe("Target base branch name"),
+  }),
   output: z.strictObject({ pr: PrRef, base: z.string() }),
   target: (input) => prTarget(input.repo, input.number),
 });
 
 export const forgePrClose = actionRef("forge.pr.close", {
-  description: "Close a pull request without merging it. Closing a closed one changes nothing.",
-  input: z.strictObject({ repo: RepoName, number: Number_ }),
+  description: "Close a GitLab pull request without merging it.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+  }),
   output: z.strictObject({ pr: PrRef, closed: z.boolean() }),
   target: (input) => prTarget(input.repo, input.number),
 });
 
 export const forgeCommentCreate = actionRef("forge.comment.create", {
-  description: "Comment on a pull request. Two calls make two comments.",
-  input: z.strictObject({ repo: RepoName, number: Number_, body: z.string().min(1) }),
+  description: "Post a top-level discussion comment on a GitLab pull request.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+    body: z.string().min(1).describe("Markdown comment body"),
+  }),
   output: z.strictObject({ comment: Number_, discussion: z.string() }),
   target: (input) => prTarget(input.repo, input.number),
 });
 
 export const forgeCommentReply = actionRef("forge.comment.reply", {
-  description: "Reply in a discussion of a pull request. Two calls make two replies.",
-  input: z.strictObject({ repo: RepoName, number: Number_, discussion: z.string().min(1), body: z.string().min(1) }),
+  description: "Reply to an existing discussion thread on a GitLab pull request.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+    discussion: z.string().min(1).describe("Discussion thread id from forge.comment.read"),
+    body: z.string().min(1).describe("Markdown reply body"),
+  }),
   output: z.strictObject({ comment: Number_, discussion: z.string() }),
   target: (input) => prTarget(input.repo, input.number),
 });
 
 export const forgeCommentResolve = actionRef("forge.comment.resolve", {
-  description: "Resolve a discussion of a pull request, or reopen it with `resolved: false`.",
-  input: z.strictObject({ repo: RepoName, number: Number_, discussion: z.string().min(1), resolved: z.boolean().optional() }),
+  description: "Resolve a discussion thread on a GitLab pull request, or reopen it with resolved=false.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+    discussion: z.string().min(1).describe("Discussion thread id from forge.comment.read"),
+    resolved: z.boolean().optional().describe("Set true to resolve (default) or false to unresolve"),
+  }),
   output: z.strictObject({ discussion: z.string(), resolved: z.boolean() }),
   target: (input) => prTarget(input.repo, input.number),
 });
@@ -283,29 +408,26 @@ export const MergeOutcome = z.discriminatedUnion("outcome", [
 export type MergeOutcome = z.infer<typeof MergeOutcome>;
 
 export const forgePrMerge = actionRef("forge.pr.merge", {
-  description:
-    "Merge a pull request, only if its head is still `expectHead`. `method: squash` squashes its commits; `merge` and `rebase` " +
-    "land them by the project's own merge method. `when: now` merges at once; `pipeline` arms the server to merge " +
-    "when the pipeline succeeds; `train` puts it in the merge train. Answers merged (with the commit), armed or queued (with the " +
-    "server's id and the action that calls it off), or refused with the server's reason, such as a head that moved. " +
-    "Irreversible and external: a grant names it.",
+  description: "Merge a GitLab pull request immediately, on pipeline success, or via merge train if head matches expectHead (irreversible).",
   input: z.strictObject({
-    repo: RepoName,
-    number: Number_,
-    expectHead: Sha,
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+    expectHead: Sha.describe("Required current head commit SHA guard"),
     /** Refuse unless the server can atomically compare the target SHA too. */
-    expectTarget: Sha.optional(),
-    method: MergeMethod,
-    when: MergeWhen.optional(),
+    expectTarget: Sha.optional().describe("Optional required target branch SHA guard"),
+    method: MergeMethod.describe('Merge strategy ("merge", "squash", or "rebase")'),
+    when: MergeWhen.optional().describe('Timing ("now", "pipeline", or "train")'),
   }),
   output: MergeOutcome,
   target: (input) => prTarget(input.repo, input.number),
 });
 
 export const forgePrMergeCancel = actionRef("forge.pr.merge.cancel", {
-  description:
-    "Call off a merge the server took for later: the automatic merge when the pipeline succeeds, or the place in the merge train.",
-  input: z.strictObject({ repo: RepoName, number: Number_ }),
+  description: "Cancel a pending auto-merge or merge-train entry on a GitLab pull request.",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    number: Number_.describe("Pull request (MR) IID number"),
+  }),
   output: z.strictObject({ cancelled: z.boolean() }),
   target: (input) => prTarget(input.repo, input.number),
 });
@@ -322,11 +444,17 @@ export const PendingMerge = z.strictObject({
 export type PendingMerge = z.infer<typeof PendingMerge>;
 
 export const forgePrMergePending = actionRef("forge.pr.merge.pending", {
-  description:
-    "The merges the server took for later and has not made yet, each with its external id and the action that calls it off. " +
-    "A hold of niwa cannot stop them: the server has them.",
-  input: z.strictObject({}),
-  output: z.strictObject({ items: z.array(PendingMerge) }),
+  description: "List GitLab pull requests armed for auto-merge or queued in a merge train (default limit 20).",
+  input: z.strictObject({
+    repo: RepoName.optional().describe("Filter to one GitLab repository ({ host, path })"),
+    limit: PageLimit(20, 100, "pending merges"),
+    cursor: CursorField,
+  }),
+  output: z.strictObject({
+    items: z.array(PendingMerge),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 // --- Pipelines and jobs -------------------------------------------------------------------------
@@ -335,47 +463,70 @@ export const forgePrMergePending = actionRef("forge.pr.merge.pending", {
 export const PipelineVariable = z.union([z.string(), SecretRef]);
 
 export const forgePipelineTrigger = actionRef("forge.pipeline.trigger", {
-  description:
-    "Run a new pipeline on a branch or a tag. `variables` are text or a secret reference, `secret(\"name\")`, resolved by the host " +
-    "and never written down. A pipeline may publish, so this is irreversible: a grant names it.",
-  input: z.strictObject({ repo: RepoName, ref: RefName, variables: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), PipelineVariable).optional() }),
+  description: "Trigger a GitLab CI pipeline on a branch or tag with optional secret-aware variables (irreversible).",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    ref: RefName.describe("Branch or tag name to run pipeline on"),
+    variables: z
+      .record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), PipelineVariable)
+      .optional()
+      .describe('CI variables map (strings or secret("name") refs)'),
+  }),
   output: z.strictObject({ pipeline: Number_, ref: z.string(), sha: Sha, state: RunState }),
   target: (input) => refTarget(input.repo, input.ref),
 });
 
-const OnRef = { repo: RepoName, ref: RefName };
-
 export const forgePipelineRetry = actionRef("forge.pipeline.retry", {
-  description: "Retry the failed jobs of a pipeline. `ref` is the branch or tag it ran on; a pipeline of another ref is refused.",
-  input: z.strictObject({ ...OnRef, pipeline: Number_ }),
+  description: "Retry failed jobs in a GitLab CI pipeline on the specified ref (irreversible).",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    ref: RefName.describe("Branch or tag the pipeline ran on"),
+    pipeline: Number_.describe("GitLab pipeline id"),
+  }),
   output: z.strictObject({ pipeline: Number_, state: RunState }),
   target: (input) => refTarget(input.repo, input.ref),
 });
 
 export const forgePipelineCancel = actionRef("forge.pipeline.cancel", {
-  description: "Cancel the running jobs of a pipeline. `ref` is the branch or tag it ran on; a pipeline of another ref is refused.",
-  input: z.strictObject({ ...OnRef, pipeline: Number_ }),
+  description: "Cancel running jobs in a GitLab CI pipeline on the specified ref (irreversible).",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    ref: RefName.describe("Branch or tag the pipeline ran on"),
+    pipeline: Number_.describe("GitLab pipeline id"),
+  }),
   output: z.strictObject({ pipeline: Number_, state: RunState }),
   target: (input) => refTarget(input.repo, input.ref),
 });
 
 export const forgeJobRetry = actionRef("forge.job.retry", {
-  description: "Run a job again, as a new job. `ref` is the branch or tag it ran on; a job of another ref is refused.",
-  input: z.strictObject({ ...OnRef, job: Number_ }),
+  description: "Retry a GitLab CI job on the specified ref (irreversible).",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    ref: RefName.describe("Branch or tag the job ran on"),
+    job: Number_.describe("GitLab job id"),
+  }),
   output: z.strictObject({ job: Number_, state: RunState }),
   target: (input) => refTarget(input.repo, input.ref),
 });
 
 export const forgeJobCancel = actionRef("forge.job.cancel", {
-  description: "Cancel a job. `ref` is the branch or tag it ran on; a job of another ref is refused.",
-  input: z.strictObject({ ...OnRef, job: Number_ }),
+  description: "Cancel a running GitLab CI job on the specified ref (irreversible).",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    ref: RefName.describe("Branch or tag the job ran on"),
+    job: Number_.describe("GitLab job id"),
+  }),
   output: z.strictObject({ job: Number_, state: RunState }),
   target: (input) => refTarget(input.repo, input.ref),
 });
 
 export const forgeJobRun = actionRef("forge.job.run", {
-  description: "Start a manual job. `ref` is the branch or tag it belongs to; a job of another ref is refused.",
-  input: z.strictObject({ ...OnRef, job: Number_ }),
+  description: "Start a manual GitLab CI job on the specified ref (irreversible).",
+  input: z.strictObject({
+    repo: RepoName.describe("GitLab repository ({ host, path })"),
+    ref: RefName.describe("Branch or tag the manual job belongs to"),
+    job: Number_.describe("GitLab manual job id"),
+  }),
   output: z.strictObject({ job: Number_, state: RunState }),
   target: (input) => refTarget(input.repo, input.ref),
 });
@@ -383,7 +534,16 @@ export const forgeJobRun = actionRef("forge.job.run", {
 // --- The push reaction ---------------------------------------------------------------------------
 
 export const forgePushConfig = actionRef("forge.push.config", {
-  description: "The local checkouts the owner names for each watched repository, `<host>/<path>` to absolute paths, as the push reaction reads them.",
-  input: z.strictObject({}),
-  output: z.strictObject({ checkouts: z.record(z.string(), z.array(z.string())) }),
+  internal: true,
+  description: "Read configured local checkout paths per watched GitLab repository for push reactions (default limit 20).",
+  input: z.strictObject({
+    repo: z.string().min(1).optional().describe('Filter to one GitLab repository ("<host>/<path>")'),
+    limit: PageLimit(20, 100, "entries"),
+    cursor: CursorField,
+  }),
+  output: z.strictObject({
+    checkouts: z.record(z.string(), z.array(z.string())),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });

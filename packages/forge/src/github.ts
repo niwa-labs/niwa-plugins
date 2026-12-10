@@ -45,8 +45,12 @@ interface Cached {
   readonly next: string | undefined;
 }
 
-/** The most pages a list reads: past it the list is cut, rather than read for ever. */
-const MAX_PAGES = 20;
+/** One upstream page returned by a GitHub list endpoint. */
+export interface GitHubPage<T> {
+  readonly items: readonly T[];
+  readonly url: string;
+  readonly nextUrl?: string;
+}
 
 /** How many times a read the server could not answer is asked again. */
 const ATTEMPTS = 3;
@@ -88,31 +92,62 @@ export class GitHub {
     return (await this.#read(this.#url(where, query), headers)).body as T;
   }
 
-  /** Read every page of a list, up to a bound. With `enough`, the reading stops after the first page
+  /**
+   * Stream pages of a list endpoint lazily following `Link: rel="next"`, without silent truncation.
+   * When `maxPages` is set and reached while upstream still has more pages, returns `{ truncated: true, nextUrl }`.
+   */
+  async *iteratePages<T>(
+    where: string,
+    query: Query = {},
+    opts: { startUrl?: string; perPage?: number; maxPages?: number } = {},
+  ): AsyncGenerator<GitHubPage<T>, { nextUrl?: string; truncated: boolean }> {
+    let next: string | undefined =
+      opts.startUrl === undefined ? this.#url(where, { per_page: opts.perPage ?? 100, ...query, page: 1 }) : this.#url(opts.startUrl, {});
+    for (let read = 0; next !== undefined; read += 1) {
+      if (opts.maxPages !== undefined && read >= opts.maxPages) {
+        return { nextUrl: next, truncated: true };
+      }
+      const url: string = next;
+      const answer: Cached = await this.#read(url, {});
+      const items = answer.body as T[];
+      const nextUrl: string | undefined = answer.next !== undefined && answer.next !== url ? answer.next : undefined;
+      yield { items, url, ...(nextUrl === undefined ? {} : { nextUrl }) };
+      next = nextUrl;
+    }
+    return { truncated: false };
+  }
+
+  /** Read every page of a list. With `enough`, the reading stops after the first page
    * of which it says the rest is not needed. */
   async list<T>(where: string, query: Query = {}, enough?: (page: readonly T[]) => boolean): Promise<T[]> {
     return (await this.pages<T>(where, query, enough === undefined ? {} : { enough })).items;
   }
 
-  /** The same, with the bound given, and the answer says whether the list was cut by it: `truncated`
-   * is true when the server had a page more that was not read and `enough` had not asked to stop. */
+  /** Read pages of a list, optionally capped at `maxPages`. When `maxPages` cuts reading while the
+   * server still has another page and `enough` had not asked to stop, `truncated` is true and
+   * `nextUrl` names the next upstream page URL to resume from. */
   async pages<T>(
     where: string,
     query: Query = {},
-    opts: { enough?: (page: readonly T[]) => boolean; maxPages?: number } = {},
-  ): Promise<{ items: T[]; truncated: boolean }> {
+    opts: { enough?: (page: readonly T[]) => boolean; maxPages?: number; startUrl?: string; perPage?: number } = {},
+  ): Promise<{ items: T[]; truncated: boolean; nextUrl?: string }> {
     const items: T[] = [];
-    const bound = opts.maxPages ?? MAX_PAGES;
-    let next: string | undefined = this.#url(where, { per_page: 100, ...query, page: 1 });
-    for (let read = 0; next !== undefined; read += 1) {
-      if (read >= bound) return { items, truncated: true };
-      const answer: Cached = await this.#read(next, {});
-      const got = answer.body as T[];
-      items.push(...got);
-      if (opts.enough?.(got) === true) break;
-      next = answer.next;
+    const iter = this.iteratePages<T>(where, query, {
+      startUrl: opts.startUrl,
+      perPage: opts.perPage,
+      maxPages: opts.maxPages,
+    });
+    for (;;) {
+      const step = await iter.next();
+      if (step.done) {
+        return { items, truncated: step.value.truncated, ...(step.value.nextUrl === undefined ? {} : { nextUrl: step.value.nextUrl }) };
+      }
+      items.push(...step.value.items);
+      if (opts.enough?.(step.value.items) === true) {
+        await iter.return({ truncated: false });
+        return { items, truncated: false };
+      }
     }
-    return { items, truncated: false };
   }
 
   /** Read a resource of bytes, such as a release asset, and its SHA-256. */

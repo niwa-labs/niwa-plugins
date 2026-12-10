@@ -89,3 +89,24 @@ test("an error says the path and the server's words, never the token", async () 
   expect(error.message).toContain("/api/v4/projects/42");
   expect(error.message).not.toContain("glpat");
 });
+
+test("iteratePages streams past 20 pages without silent truncation and supports resuming from nextPage", async () => {
+  const server = new FakeGitLab();
+  server.project(42, "acme/billing");
+  const totalPages = 23;
+  for (let p = 1; p <= totalPages; p += 1) {
+    server.queue("GET", /\/pipelines$/, 200, [{ id: p }], p < totalPages ? { "X-Next-Page": String(p + 1) } : {});
+  }
+  const gitlab = client(server);
+  const all = await gitlab.list<{ id: number }>("/projects/42/pipelines");
+  expect(all.map((one) => one.id)).toEqual(Array.from({ length: totalPages }, (_, i) => i + 1));
+
+  // With maxPages, pages() returns nextPage so the caller can continue cleanly.
+  for (let p = 1; p <= 4; p += 1) {
+    server.queue("GET", /\/pipelines$/, 200, [{ id: p }], p < 4 ? { "X-Next-Page": String(p + 1) } : {});
+  }
+  const first = await gitlab.pages<{ id: number }>("/projects/42/pipelines", {}, { maxPages: 2 });
+  expect(first).toEqual({ items: [{ id: 1 }, { id: 2 }], truncated: true, nextPage: "3" });
+  const rest = await gitlab.pages<{ id: number }>("/projects/42/pipelines", {}, { startPage: first.nextPage, maxPages: 5 });
+  expect(rest).toEqual({ items: [{ id: 3 }, { id: 4 }], truncated: false });
+});

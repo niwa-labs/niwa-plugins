@@ -92,6 +92,62 @@ export function cancelInput(pending: PendingMerge): { repo: RepoName; number: nu
   return pending.cancel.action === forgePrMergeCancel.name ? pending.cancel.input : undefined;
 }
 
+/** Pull request state filter shown on the forge cockpit page. */
+export type PrFilter = "open" | "all" | "merged" | "closed";
+
+export const PR_FILTER_LABELS: Readonly<Record<PrFilter, string>> = {
+  open: "Открытые",
+  all: "Все",
+  merged: "Слитые",
+  closed: "Закрытые",
+};
+
+/** Build the paginated `forge.pr.list` input for a cockpit filter with pipelines enabled. */
+export function prListInput(
+  filter: PrFilter,
+  limit = 20,
+  cursor?: string,
+): {
+  state?: ObservedPr["state"];
+  allStates?: boolean;
+  includePipelines: true;
+  limit: number;
+  cursor?: string;
+} {
+  return {
+    ...(filter === "all" ? { allStates: true } : { state: filter }),
+    includePipelines: true,
+    limit,
+    ...(cursor === undefined ? {} : { cursor }),
+  };
+}
+
+/** Whether an observed pull request is marked as draft (`false` when omitted). */
+export function isDraft(pr: Pick<ObservedPr, "draft">): boolean {
+  return pr.draft ?? false;
+}
+
+/** Observed pipelines attached to a pull request (empty when omitted). */
+export function pipelinesOfPr(pr: Pick<ObservedPr, "pipelines">): readonly PrPipeline[] {
+  return pr.pipelines ?? [];
+}
+
+/** Walk every cursor page of a paginated action until `nextCursor` is absent. */
+export async function fetchAllPages<T>(
+  loadPage: (cursor: string | undefined) => Promise<{ items: T[]; nextCursor?: string }>,
+): Promise<T[]> {
+  const items: T[] = [];
+  let cursor: string | undefined;
+  const seen = new Set<string>();
+  for (;;) {
+    const page = await loadPage(cursor);
+    items.push(...page.items);
+    if (page.nextCursor === undefined || seen.has(page.nextCursor)) return items;
+    seen.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+}
+
 /** The pull requests by repository, in the order they came, and each repository where its first pull request stands. */
 export function byRepo(prs: readonly ObservedPr[]): Array<{ repo: Repo; prs: ObservedPr[] }> {
   const groups = new Map<string, { repo: Repo; prs: ObservedPr[] }>();

@@ -6,13 +6,16 @@
  * - `forge_merges` & `forge_merge_operations`: per-PR merge state machine and cut-off check receipts.
  */
 
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { z } from "zod";
 
+import { ValidationError, decodeCursor, encodeCursor, hashCursorFilter } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import type { ObservedPr, PrPipeline, PrState } from "./actions.ts";
+import { MAX_PIPELINES_SHOWN, PIPELINES_SHOWN } from "./prs.ts";
 import {
   ChecksObserved,
   JobObserved,
@@ -576,50 +579,162 @@ export function projectObservedRecord(client: DrizzleDb, stored: StoredRecord): 
   }
 }
 
-/** Query observed PRs from `forge_prs` + `forge_pr_pipelines`, open first then latest changed. */
+const PrListCursorKey = z.strictObject({
+  isOpen: z.union([z.literal(0), z.literal(1)]),
+  changedSeq: z.number().int(),
+  host: z.string(),
+  projectId: z.number().int(),
+  number: z.number().int(),
+});
+
+export interface ObservedPrFilter {
+  readonly repo?: RepoName | undefined;
+  readonly state?: PrState | undefined;
+  readonly allStates?: boolean | undefined;
+  readonly includePipelines?: boolean | undefined;
+  readonly limit?: number | undefined;
+  readonly cursor?: string | undefined;
+}
+
+export interface ObservedPrPage {
+  readonly items: ObservedPr[];
+  readonly nextCursor?: string;
+  readonly hasMore?: true;
+}
+
+/**
+ * Query a page of observed PRs from `forge_prs` FIRST, then enrich ONLY the selected page rows with
+ * pipelines when `includePipelines: true`. Defaults to `state: "open"` and `limit: 10`.
+ */
 export function queryObservedPrs(
   db: PluginDb,
-  filter: { repo?: RepoName | undefined; state?: PrState | undefined } = {},
-  pipelinesShown = 10,
-): ObservedPr[] {
-  if (!db.open) return [];
+  filter: ObservedPrFilter = {},
+  pipelinesShown = PIPELINES_SHOWN,
+): ObservedPrPage {
+  if (filter.state !== undefined && filter.allStates === true) {
+    throw new ValidationError("state and allStates: true cannot be combined");
+  }
+  const limit = filter.limit ?? 10;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new ValidationError("limit must be an integer between 1 and 100");
+  }
+  const effectiveState: PrState | undefined = filter.allStates === true ? undefined : (filter.state ?? "open");
+  const includePipelines = filter.includePipelines === true;
+  const maxPipelines = Math.min(Math.max(1, Math.floor(pipelinesShown)), MAX_PIPELINES_SHOWN);
+  const filterHash = hashCursorFilter({
+    repo: filter.repo === undefined ? null : `${filter.repo.host}/${filter.repo.path}`,
+    state: effectiveState ?? "all",
+    includePipelines,
+  });
+  const decoded =
+    filter.cursor === undefined
+      ? undefined
+      : decodeCursor(filter.cursor, { action: "forge.pr.list", filterHash, keySchema: PrListCursorKey });
+
+  if (!db.open) return { items: [] };
+
+  const isOpenExpr = sql<number>`CASE WHEN ${forgePrsTable.state} = 'open' THEN 1 ELSE 0 END`;
   const conds = [];
-  if (filter.state !== undefined) conds.push(eq(forgePrsTable.state, filter.state));
+  if (effectiveState !== undefined) conds.push(eq(forgePrsTable.state, effectiveState));
   if (filter.repo !== undefined) {
     conds.push(eq(forgePrsTable.host, filter.repo.host));
     conds.push(eq(forgePrsTable.path, filter.repo.path));
   }
-  const rows = (
-    conds.length === 0
-      ? db.client.select().from(forgePrsTable)
-      : db.client.select().from(forgePrsTable).where(conds.length === 1 ? conds[0]! : and(...conds))
-  ).all();
+  if (decoded !== undefined) {
+    const k = decoded.key;
+    if (effectiveState === undefined) {
+      conds.push(
+        or(
+          lt(isOpenExpr, k.isOpen),
+          and(eq(isOpenExpr, k.isOpen), lt(forgePrsTable.changedSeq, k.changedSeq)),
+          and(eq(isOpenExpr, k.isOpen), eq(forgePrsTable.changedSeq, k.changedSeq), gt(forgePrsTable.host, k.host)),
+          and(
+            eq(isOpenExpr, k.isOpen),
+            eq(forgePrsTable.changedSeq, k.changedSeq),
+            eq(forgePrsTable.host, k.host),
+            gt(forgePrsTable.projectId, k.projectId),
+          ),
+          and(
+            eq(isOpenExpr, k.isOpen),
+            eq(forgePrsTable.changedSeq, k.changedSeq),
+            eq(forgePrsTable.host, k.host),
+            eq(forgePrsTable.projectId, k.projectId),
+            lt(forgePrsTable.number, k.number),
+          ),
+        )!,
+      );
+    } else {
+      conds.push(
+        or(
+          lt(forgePrsTable.changedSeq, k.changedSeq),
+          and(eq(forgePrsTable.changedSeq, k.changedSeq), gt(forgePrsTable.host, k.host)),
+          and(eq(forgePrsTable.changedSeq, k.changedSeq), eq(forgePrsTable.host, k.host), gt(forgePrsTable.projectId, k.projectId)),
+          and(
+            eq(forgePrsTable.changedSeq, k.changedSeq),
+            eq(forgePrsTable.host, k.host),
+            eq(forgePrsTable.projectId, k.projectId),
+            lt(forgePrsTable.number, k.number),
+          ),
+        )!,
+      );
+    }
+  }
 
-  rows.sort((a, b) => Number(b.state === "open") - Number(a.state === "open") || b.changedSeq - a.changedSeq);
+  const baseQuery = db.client.select().from(forgePrsTable);
+  const filteredQuery = conds.length === 0 ? baseQuery : baseQuery.where(conds.length === 1 ? conds[0]! : and(...conds));
+  const orderedQuery =
+    effectiveState === undefined
+      ? filteredQuery.orderBy(
+          desc(isOpenExpr),
+          desc(forgePrsTable.changedSeq),
+          asc(forgePrsTable.host),
+          asc(forgePrsTable.projectId),
+          desc(forgePrsTable.number),
+        )
+      : filteredQuery.orderBy(
+          desc(forgePrsTable.changedSeq),
+          asc(forgePrsTable.host),
+          asc(forgePrsTable.projectId),
+          desc(forgePrsTable.number),
+        );
+  const rows = orderedQuery.limit(limit + 1).all();
 
-  return rows.map((row) => {
-    const pipelineRows = db.client
-      .select()
-      .from(forgePrPipelinesTable)
-      .where(
-        and(
-          eq(forgePrPipelinesTable.host, row.host),
-          eq(forgePrPipelinesTable.projectId, row.projectId),
-          eq(forgePrPipelinesTable.prNumber, row.number),
-        ),
-      )
-      .orderBy(desc(forgePrPipelinesTable.pipeline))
-      .limit(pipelinesShown)
-      .all();
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
 
-    const pipelines: PrPipeline[] = pipelineRows.map((p) => ({
-      pipeline: p.pipeline,
-      kind: p.kind as PipelineKind,
-      state: p.state as RunState,
-      sourceSha: p.sourceSha,
-      ...(p.targetSha === null ? {} : { targetSha: p.targetSha }),
-      ...(p.mergeSha === null ? {} : { mergeSha: p.mergeSha }),
-    }));
+  const items: ObservedPr[] = pageRows.map((row) => {
+    let pipelines: PrPipeline[] | undefined;
+    let pipelinesTotal: number | undefined;
+    if (includePipelines) {
+      const prCond = and(
+        eq(forgePrPipelinesTable.host, row.host),
+        eq(forgePrPipelinesTable.projectId, row.projectId),
+        eq(forgePrPipelinesTable.prNumber, row.number),
+      );
+      const countRow = db.client
+        .select({ total: sql<number>`count(*)` })
+        .from(forgePrPipelinesTable)
+        .where(prCond)
+        .get();
+      pipelinesTotal = Number(countRow?.total ?? 0);
+
+      const pipelineRows = db.client
+        .select()
+        .from(forgePrPipelinesTable)
+        .where(prCond)
+        .orderBy(desc(forgePrPipelinesTable.pipeline))
+        .limit(maxPipelines)
+        .all();
+
+      pipelines = pipelineRows.map((p) => ({
+        pipeline: p.pipeline,
+        kind: p.kind as PipelineKind,
+        state: p.state as RunState,
+        sourceSha: p.sourceSha,
+        ...(p.targetSha === null ? {} : { targetSha: p.targetSha }),
+        ...(p.mergeSha === null ? {} : { mergeSha: p.mergeSha }),
+      }));
+    }
 
     return {
       pr: { repo: { host: row.host, path: row.path, projectId: row.projectId }, number: row.number },
@@ -627,13 +742,28 @@ export function queryObservedPrs(
       title: row.title,
       branch: row.branch,
       base: row.base,
-      draft: row.draft !== 0,
+      ...(row.draft !== 0 ? { draft: true as const } : {}),
       ...(row.author === null ? {} : { author: row.author }),
       ...(row.head === null ? {} : { head: row.head }),
       checks: row.checks as ChecksState,
-      pipelines,
+      ...(includePipelines ? { pipelines: pipelines ?? [], pipelinesTotal: pipelinesTotal ?? 0 } : {}),
     };
   });
+
+  if (!hasMore || pageRows.length === 0) return { items };
+  const last = pageRows.at(-1)!;
+  const nextCursor = encodeCursor({
+    a: "forge.pr.list",
+    f: filterHash,
+    k: {
+      isOpen: last.state === "open" ? 1 : 0,
+      changedSeq: last.changedSeq,
+      host: last.host,
+      projectId: last.projectId,
+      number: last.number,
+    },
+  });
+  return { items, nextCursor, hasMore: true };
 }
 
 /** Load the `Seen` state of one repository directly from `forge_prs` and `forge_seen`. */

@@ -58,6 +58,23 @@ test("a pipeline that already settled answers at once", async () => {
   expect(seen.waits).toEqual([]);
 });
 
+test("untilPipeline paginates all forge.pipeline.read pages before deciding on checks", async () => {
+  const seen = scriptWith({
+    calls: {
+      "forge.pipeline.read": [
+        { items: [pipeline(4, "failed")], nextCursor: "page-2" },
+        { items: [pipeline(9, "success")] },
+      ],
+    },
+    clock: [0],
+  });
+  expect(await untilPipeline("ci", { repo, sha: head, deadline: "40m" })).toEqual({ outcome: "green", pipeline: 9 });
+  expect(seen.calls).toEqual([
+    { name: "forge.pipeline.read", input: { repo, sha: head, limit: 100 }, label: "ci-read-1" },
+    { name: "forge.pipeline.read", input: { repo, sha: head, limit: 100, cursor: "page-2" }, label: "ci-read-1-p2" },
+  ]);
+});
+
 test("a running pipeline is waited for by its commit, and read again when a record of it arrives", async () => {
   const seen = scriptWith({
     calls: { "forge.pipeline.read": [{ items: [pipeline(5, "running", "merge-result")] }, { items: [pipeline(5, "failed", "merge-result")] }] },

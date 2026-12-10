@@ -82,7 +82,7 @@ test("a script reads a pipeline's records and waits for a pull request's merge b
     "  return { states, merged: true, mergeSha: mergeSha ?? null };",
     "});",
   ]);
-  expect((await call(host, "workflow.check", { file })).errors).toEqual([]);
+  expect((await call(host, "workflow.check", { file })).errors ?? []).toEqual([]);
   const { run } = await call(host, "workflow.start", { file });
   await suspended(host);
   Object.assign(mr, { state: "merged", merge_commit_sha: sha("merge-7") });
@@ -106,7 +106,7 @@ test("flow helpers imported by a script wait for the head of a pull request and 
     "  return { moved: true, head: moved.head, previous: moved.previous ?? null, ci: ci.outcome };",
     "});",
   ]);
-  expect((await call(host, "workflow.check", { file })).errors).toEqual([]);
+  expect((await call(host, "workflow.check", { file })).errors ?? []).toEqual([]);
   const { run } = await call(host, "workflow.start", { file });
   await suspended(host);
   mr.sha = sha("topic-2");
@@ -126,7 +126,7 @@ test("the check of a script holds the data of a builder's wait to the record's s
       `  return "timedOut" in moved ? null : ${access};`,
       "});",
     ]);
-  expect((await call(host, "workflow.check", { file: await script("moved.data.head") })).errors).toEqual([]);
+  expect((await call(host, "workflow.check", { file: await script("moved.data.head") })).errors ?? []).toEqual([]);
   const wrong = (await call(host, "workflow.check", { file: await script("moved.data.tip") })).errors as Array<{ code: string }>;
   expect(wrong.map((one) => one.code)).toEqual(["TS2339"]);
 }, 60_000);

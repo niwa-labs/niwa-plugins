@@ -21,8 +21,19 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
+import { z } from "zod";
 
-import { action } from "@niwa-labs/core";
+import {
+  SUMMARY_DEFAULT_MAX_BYTES,
+  ValidationError,
+  action,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  packPageWithinBytes,
+  previewText,
+  sliceFieldUtf8,
+} from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, COCKPIT_MODULE, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
 import type { Plugin } from "@niwa-labs/plugin";
 
@@ -56,7 +67,7 @@ import {
   forgeRepoUnwatch,
   forgeRepoWatch,
 } from "./actions.ts";
-import type { RepoStatus } from "./actions.ts";
+import type { Comment, Job, PipelineItem, RepoStatus } from "./actions.ts";
 import {
   FORGE_MIGRATIONS,
   forgeReposTable,
@@ -64,9 +75,9 @@ import {
 } from "./db.ts";
 import { ForgeError } from "./gitlab.ts";
 import type { FetchLike, GitLab } from "./gitlab.ts";
-import { cancelMerge, checkCancel, checkMerge, merge, pendingMerges, settleMerges, unresolvedClaims } from "./merge.ts";
+import { cancelMerge, checkCancel, checkMerge, merge, pendingMerges, pendingMergesPage, settleMerges, unresolvedClaims } from "./merge.ts";
 import type { CheckPlace } from "./merge.ts";
-import { checksOf, lookupsOf, pipelineOf, pullRequestOf, runStateOf } from "./normalize.ts";
+import { checksOf, kindOf, lookupsOf, pipelineOf, pullRequestOf, runStateOf } from "./normalize.ts";
 import { DEFAULT_INTERVALS, Poller, Seen, sync } from "./observe.ts";
 import type { PollIntervals } from "./observe.ts";
 import { PIPELINES_SHOWN } from "./prs.ts";
@@ -79,9 +90,9 @@ import type { ForgeServer } from "./servers.ts";
 
 export * from "./records.ts";
 export { ForgeError } from "./gitlab.ts";
-export type { FetchLike, ForgeErrorCode } from "./gitlab.ts";
+export type { FetchLike, ForgeErrorCode, GitLabPage } from "./gitlab.ts";
 export { GitHub, apiRoot } from "./github.ts";
-export type { GitHubOptions } from "./github.ts";
+export type { GitHubOptions, GitHubPage } from "./github.ts";
 export { githubReleaseReader } from "./github-release.ts";
 export type {
   CheckResult,
@@ -126,11 +137,57 @@ export interface ForgeOptions {
   readonly pushReaction?: { readonly checkouts?: Readonly<Record<string, readonly string[]>> };
 }
 
+/** Concise domain summary advertised by the forge plugin. */
+const FORGE_SUMMARY = "GitLab PRs, checks, pipelines, jobs, and logs";
+
 /** The script of the push reaction, as it ships with the module. */
 const PUSH_REACTION_SCRIPT = fileURLToPath(new URL("./workflows/push-reaction.ts", import.meta.url));
 
-/** The most bytes of a job log a read answers by default. */
-const LOG_BYTES = 65_536;
+/** Default raw bytes read from the tail of a job log (`4 KiB`). */
+const DEFAULT_LOG_BYTES = 4096;
+
+/** Per-call upstream page scan budget before emitting an upstream continuation cursor. */
+const UPSTREAM_SCAN_PAGES = 10;
+
+/** ANSI escape sequences (CSI, OSC, and 2-byte ESC controls) stripped from job logs by default. */
+const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
+function stripAnsiEscapes(text: string): string {
+  return text.replace(ANSI_ESCAPE, "");
+}
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function toPipelineItem({ repo: _repo, ...item }: Pipeline): PipelineItem {
+  return item;
+}
+
+const StringCursorKey = z.string().min(1);
+
+const PipelineProjectCursorKey = z.strictObject({
+  mode: z.literal("project"),
+  upstreamPage: z.string().min(1),
+  lastId: z.number().int().positive().optional(),
+});
+
+const PipelineShaCursorKey = z.strictObject({
+  mode: z.literal("sha"),
+  lastId: z.number().int().positive(),
+});
+
+const JobCursorKey = z.strictObject({
+  upstreamPage: z.string().min(1),
+  lastJobId: z.number().int().positive().optional(),
+  indexInPage: z.number().int().nonnegative().optional(),
+});
+
+const CommentCursorKey = z.strictObject({
+  upstreamPage: z.string().min(1),
+  discussionId: z.string().optional(),
+  noteIndex: z.number().int().nonnegative().optional(),
+});
 
 /** A discussion of a merge request, as much of it as the module reads. */
 interface GitLabDiscussion {
@@ -170,7 +227,29 @@ export function forge(options: ForgeOptions): Plugin {
         description: "Tell which worktrees a push to their base left behind",
         triggers: [Pushed],
       });
-      api.action(action(forgePushConfig, { recovery: "repeat", effect: "read", world: "niwa", run: () => ({ checkouts }) }));
+      api.action(
+        action(forgePushConfig, {
+          recovery: "repeat",
+          effect: "read",
+          world: "niwa",
+          run(input) {
+            const limit = input.limit ?? 20;
+            const filterHash = hashCursorFilter({ repo: input.repo ?? null });
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, { action: forgePushConfig.name, filterHash, keySchema: StringCursorKey }).key;
+            const entries = Object.entries(checkouts)
+              .filter(([key]) => (input.repo === undefined || key === input.repo) && (after === undefined || key > after))
+              .sort((a, b) => compareStrings(a[0], b[0]));
+            const hasMore = entries.length > limit;
+            const page = hasMore ? entries.slice(0, limit) : entries;
+            if (!hasMore || page.length === 0) return { checkouts: Object.fromEntries(page) };
+            const nextCursor = encodeCursor({ a: forgePushConfig.name, f: filterHash, k: page.at(-1)![0] });
+            return { checkouts: Object.fromEntries(page), nextCursor, hasMore: true as const };
+          },
+        }),
+      );
     }
     const servers = new Servers(options.servers, { home: () => api.home(), now: () => Date.now(), fetch: fetchOf, env });
     const gitlab = (host: string): GitLab => servers.client(host);
@@ -341,7 +420,23 @@ export function forge(options: ForgeOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: () => ({ items: [...watchedReposDb(api.db).values()] }),
+        run(input) {
+          const limit = input.limit ?? 20;
+          const filterHash = hashCursorFilter({ prefix: input.prefix ?? null });
+          const after =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, { action: forgeRepoList.name, filterHash, keySchema: StringCursorKey }).key;
+          const entries = [...watchedReposDb(api.db)]
+            .filter(([key]) => (input.prefix === undefined || key.startsWith(input.prefix)) && (after === undefined || key > after))
+            .sort((a, b) => compareStrings(a[0], b[0]));
+          const hasMore = entries.length > limit;
+          const page = hasMore ? entries.slice(0, limit) : entries;
+          const items = page.map(([, repo]) => repo);
+          if (!hasMore || page.length === 0) return { items };
+          const nextCursor = encodeCursor({ a: forgeRepoList.name, f: filterHash, k: page.at(-1)![0] });
+          return { items, nextCursor, hasMore: true as const };
+        },
       }),
     );
 
@@ -365,11 +460,23 @@ export function forge(options: ForgeOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: (input) => ({
-          items: [...watchingDb(api.db)]
-            .filter(([key]) => input.repo === undefined || key === repoKey(input.repo))
-            .map(([key, one]) => ({ repo: one.repo, ...statuses.get(key) })),
-        }),
+        run(input) {
+          const limit = input.limit ?? 20;
+          const filterHash = hashCursorFilter({ repo: input.repo === undefined ? null : repoKey(input.repo) });
+          const after =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, { action: forgeRepoStatus.name, filterHash, keySchema: StringCursorKey }).key;
+          const entries = [...watchingDb(api.db)]
+            .filter(([key]) => (input.repo === undefined || key === repoKey(input.repo)) && (after === undefined || key > after))
+            .sort((a, b) => compareStrings(a[0], b[0]));
+          const hasMore = entries.length > limit;
+          const page = hasMore ? entries.slice(0, limit) : entries;
+          const items = page.map(([key, one]) => ({ repo: one.repo, ...statuses.get(key) }));
+          if (!hasMore || page.length === 0) return { items };
+          const nextCursor = encodeCursor({ a: forgeRepoStatus.name, f: filterHash, k: page.at(-1)![0] });
+          return { items, nextCursor, hasMore: true as const };
+        },
       }),
     );
 
@@ -427,41 +534,160 @@ export function forge(options: ForgeOptions): Plugin {
         effect: "read",
         world: "external",
         async run(input) {
+          const limit = input.limit ?? 10;
+          const filterHash = hashCursorFilter({
+            repo: repoKey(input.repo),
+            pipeline: input.pipeline ?? null,
+            sha: input.sha ?? null,
+            kind: input.kind ?? null,
+            state: input.state ?? null,
+          });
+          if (input.pipeline !== undefined && input.cursor !== undefined) {
+            throw new ValidationError("cursor cannot be used when reading a single pipeline by id");
+          }
           const repo = await repoOf(input.repo);
           const client = gitlab(repo.host);
-          const raw =
-            input.pipeline !== undefined
-              ? [await client.get<GitLabPipeline>(projectPath(repo, `/pipelines/${String(input.pipeline)}`))]
-              : await client.list<GitLabPipeline>(projectPath(repo, "/pipelines"), input.sha === undefined ? {} : { sha: input.sha });
-          const items = await pipelinesOf(repo, raw);
-          // A merge result runs on the merge commit of its own, so the pipelines of a change are found
-          // through the pull requests whose head is the commit, each of which lists its own pipelines.
-          if (input.sha !== undefined && input.pipeline === undefined) {
-            const seen = new Set(items.map((one) => one.pipeline));
-            const requests = await client.list<GitLabMr>(projectPath(repo, `/repository/commits/${input.sha}/merge_requests`));
-            for (const mr of requests) {
-              const ofRequest = await pipelinesOf(repo, await client.list<GitLabPipeline>(projectPath(repo, `/merge_requests/${String(mr.iid)}/pipelines`)));
-              for (const one of ofRequest) {
-                if (one.sourceSha !== input.sha || seen.has(one.pipeline)) continue;
-                seen.add(one.pipeline);
-                items.push(one);
+          const lookups = lookupsOf(client, repo);
+
+          const matchesPreFilter = (raw: GitLabPipeline): boolean => {
+            if (input.state !== undefined && runStateOf(raw.status) !== input.state) return false;
+            if (input.kind !== undefined) {
+              const guessed = kindOf(raw).kind;
+              if (input.kind === "branch" || input.kind === "tag") {
+                if (guessed !== "branch" && guessed !== "tag") return false;
+              } else if (guessed !== input.kind) {
+                return false;
               }
             }
+            return true;
+          };
+
+          const matchesNormalized = (one: Pipeline): boolean =>
+            (input.sha === undefined || one.sourceSha === input.sha) &&
+            (input.kind === undefined || one.kind === input.kind) &&
+            (input.state === undefined || one.state === input.state);
+
+          // Exact pipeline id: fetch one object without scanning history.
+          if (input.pipeline !== undefined) {
+            const raw = await client.get<GitLabPipeline>(projectPath(repo, `/pipelines/${String(input.pipeline)}`));
+            const normalized = await pipelineOf(repo, raw, lookups);
+            const items = normalized !== undefined && matchesNormalized(normalized) ? [toPipelineItem(normalized)] : [];
+            return { repo, items };
           }
-          const wanted = input.kind === undefined ? items : items.filter((one) => one.kind === input.kind);
-          return { items: wanted.sort((a, b) => b.pipeline - a.pipeline) };
+
+          // Pipelines for a commit SHA: include MR pipelines (merge-result / train run on a synthetic merge commit).
+          if (input.sha !== undefined) {
+            const afterId =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, { action: forgePipelineRead.name, filterHash, keySchema: PipelineShaCursorKey }).key.lastId;
+            const seen = new Set<number>();
+            const items: Pipeline[] = [];
+            const absorbRaw = async (rawList: readonly GitLabPipeline[]) => {
+              for (const raw of rawList) {
+                if (seen.has(raw.id) || !matchesPreFilter(raw)) continue;
+                const normalized = await pipelineOf(repo, raw, lookups);
+                if (normalized === undefined || !matchesNormalized(normalized)) continue;
+                seen.add(normalized.pipeline);
+                items.push(normalized);
+              }
+            };
+
+            if (input.kind !== "merge-result" && input.kind !== "train") {
+              for await (const batch of client.iteratePages<GitLabPipeline>(projectPath(repo, "/pipelines"), { sha: input.sha })) {
+                await absorbRaw(batch.items);
+              }
+            }
+            for await (const mrBatch of client.iteratePages<GitLabMr>(projectPath(repo, `/repository/commits/${input.sha}/merge_requests`))) {
+              for (const mr of mrBatch.items) {
+                for await (const pBatch of client.iteratePages<GitLabPipeline>(projectPath(repo, `/merge_requests/${String(mr.iid)}/pipelines`))) {
+                  await absorbRaw(pBatch.items);
+                }
+              }
+            }
+
+            items.sort((a, b) => b.pipeline - a.pipeline);
+            const filtered = afterId === undefined ? items : items.filter((one) => one.pipeline < afterId);
+            const hasMore = filtered.length > limit;
+            const page = hasMore ? filtered.slice(0, limit) : filtered;
+            if (!hasMore || page.length === 0) return { repo, items: page.map(toPipelineItem) };
+            const nextCursor = encodeCursor({
+              a: forgePipelineRead.name,
+              f: filterHash,
+              k: { mode: "sha" as const, lastId: page.at(-1)!.pipeline },
+            });
+            return { repo, items: page.map(toPipelineItem), nextCursor, hasMore: true as const };
+          }
+
+          // Project-wide pipeline stream with per-call scan budget and upstream continuation.
+          const decoded =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, { action: forgePipelineRead.name, filterHash, keySchema: PipelineProjectCursorKey }).key;
+          const startPage = decoded?.upstreamPage ?? "1";
+          const afterId = decoded?.lastId;
+          const collected: Array<{ item: PipelineItem; upstreamPage: string }> = [];
+          const iter = client.iteratePages<GitLabPipeline>(projectPath(repo, "/pipelines"), {}, { startPage, maxPages: UPSTREAM_SCAN_PAGES });
+          let truncatedByBudget = false;
+          let nextUpstreamPage: string | undefined;
+
+          for (;;) {
+            const step = await iter.next();
+            if (step.done) {
+              truncatedByBudget = step.value.truncated;
+              nextUpstreamPage = step.value.nextPage;
+              break;
+            }
+            const batch = step.value;
+            let hitLookahead = false;
+            for (const raw of batch.items) {
+              if (batch.page === startPage && afterId !== undefined && raw.id >= afterId) continue;
+              if (!matchesPreFilter(raw)) continue;
+              const normalized = await pipelineOf(repo, raw, lookups);
+              if (normalized === undefined || !matchesNormalized(normalized)) continue;
+              collected.push({ item: toPipelineItem(normalized), upstreamPage: batch.page });
+              if (collected.length > limit) {
+                hitLookahead = true;
+                break;
+              }
+            }
+            if (hitLookahead) {
+              await iter.return({ truncated: false });
+              break;
+            }
+          }
+
+          if (collected.length > limit) {
+            const page = collected.slice(0, limit);
+            const last = page.at(-1)!;
+            const nextCursor = encodeCursor({
+              a: forgePipelineRead.name,
+              f: filterHash,
+              k: { mode: "project" as const, upstreamPage: last.upstreamPage, lastId: last.item.pipeline },
+            });
+            return { repo, items: page.map((e) => e.item), nextCursor, hasMore: true as const };
+          }
+          if (truncatedByBudget && nextUpstreamPage !== undefined) {
+            const nextCursor = encodeCursor({
+              a: forgePipelineRead.name,
+              f: filterHash,
+              k: { mode: "project" as const, upstreamPage: nextUpstreamPage },
+            });
+            return { repo, items: collected.map((e) => e.item), nextCursor, hasMore: true as const };
+          }
+          return { repo, items: collected.map((e) => e.item) };
         },
       }),
     );
 
-    const jobOf = (job: GitLabJob) => ({
+    const jobOf = (job: GitLabJob): Job => ({
       job: job.id,
       pipeline: job.pipeline.id,
       name: job.name,
       stage: job.stage,
       ref: job.ref,
       state: runStateOf(job.status),
-      manual: job.status === "manual",
+      ...(job.status === "manual" ? { manual: true as const } : {}),
     });
 
     api.action(
@@ -470,11 +696,99 @@ export function forge(options: ForgeOptions): Plugin {
         effect: "read",
         world: "external",
         async run(input) {
+          const limit = input.limit ?? 10;
+          if (input.job !== undefined && input.cursor !== undefined) {
+            throw new ValidationError("cursor cannot be used when reading a single job by id");
+          }
+          if (input.job === undefined && input.pipeline === undefined) {
+            throw new ForgeError("refused", "forge.job.read needs a pipeline or a job");
+          }
+          const matchesFilter = (item: Job): boolean =>
+            (input.stage === undefined || item.stage === input.stage) && (input.state === undefined || item.state === input.state);
+
           const repo = await repoOf(input.repo);
           const client = gitlab(repo.host);
-          if (input.job !== undefined) return { items: [jobOf(await client.get<GitLabJob>(projectPath(repo, `/jobs/${String(input.job)}`)))] };
-          if (input.pipeline === undefined) throw new ForgeError("refused", "forge.job.read needs a pipeline or a job");
-          return { items: (await client.list<GitLabJob>(projectPath(repo, `/pipelines/${String(input.pipeline)}/jobs`))).map(jobOf) };
+          if (input.job !== undefined) {
+            const one = jobOf(await client.get<GitLabJob>(projectPath(repo, `/jobs/${String(input.job)}`)));
+            return { items: matchesFilter(one) ? [one] : [] };
+          }
+
+          const pipelineId = input.pipeline!;
+          const filterHash = hashCursorFilter({
+            repo: repoKey(input.repo),
+            pipeline: pipelineId,
+            stage: input.stage ?? null,
+            state: input.state ?? null,
+          });
+          const decoded =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, { action: forgeJobRead.name, filterHash, keySchema: JobCursorKey }).key;
+          const startPage = decoded?.upstreamPage ?? "1";
+          const resumeJobId = decoded?.lastJobId;
+          const resumeIndex = decoded?.indexInPage;
+
+          const collected: Array<{ item: Job; upstreamPage: string; indexInPage: number }> = [];
+          const iter = client.iteratePages<GitLabJob>(
+            projectPath(repo, `/pipelines/${String(pipelineId)}/jobs`),
+            {},
+            { startPage, maxPages: UPSTREAM_SCAN_PAGES },
+          );
+          let truncatedByBudget = false;
+          let nextUpstreamPage: string | undefined;
+
+          for (;;) {
+            const step = await iter.next();
+            if (step.done) {
+              truncatedByBudget = step.value.truncated;
+              nextUpstreamPage = step.value.nextPage;
+              break;
+            }
+            const batch = step.value;
+            let startIdx = 0;
+            if (batch.page === startPage && (resumeJobId !== undefined || resumeIndex !== undefined)) {
+              if (resumeJobId !== undefined) {
+                const found = batch.items.findIndex((raw) => raw.id === resumeJobId);
+                startIdx = found !== -1 ? found + 1 : (resumeIndex ?? -1) + 1;
+              } else {
+                startIdx = (resumeIndex ?? -1) + 1;
+              }
+            }
+            let hitLookahead = false;
+            for (let i = startIdx; i < batch.items.length; i += 1) {
+              const mapped = jobOf(batch.items[i]!);
+              if (!matchesFilter(mapped)) continue;
+              collected.push({ item: mapped, upstreamPage: batch.page, indexInPage: i });
+              if (collected.length > limit) {
+                hitLookahead = true;
+                break;
+              }
+            }
+            if (hitLookahead) {
+              await iter.return({ truncated: false });
+              break;
+            }
+          }
+
+          if (collected.length > limit) {
+            const page = collected.slice(0, limit);
+            const last = page.at(-1)!;
+            const nextCursor = encodeCursor({
+              a: forgeJobRead.name,
+              f: filterHash,
+              k: { upstreamPage: last.upstreamPage, lastJobId: last.item.job, indexInPage: last.indexInPage },
+            });
+            return { items: page.map((e) => e.item), nextCursor, hasMore: true as const };
+          }
+          if (truncatedByBudget && nextUpstreamPage !== undefined) {
+            const nextCursor = encodeCursor({
+              a: forgeJobRead.name,
+              f: filterHash,
+              k: { upstreamPage: nextUpstreamPage },
+            });
+            return { items: collected.map((e) => e.item), nextCursor, hasMore: true as const };
+          }
+          return { items: collected.map((e) => e.item) };
         },
       }),
     );
@@ -486,9 +800,37 @@ export function forge(options: ForgeOptions): Plugin {
         world: "external",
         async run(input) {
           const repo = await repoOf(input.repo);
-          const keep = input.bytes ?? LOG_BYTES;
-          const { text, size } = await gitlab(repo.host).tail(projectPath(repo, `/jobs/${String(input.job)}/trace`), keep);
-          return { job: input.job, log: text, size, truncated: size > keep };
+          const keep = input.bytes ?? DEFAULT_LOG_BYTES;
+          const { text, startByte, endByte, size } = await gitlab(repo.host).tail(
+            projectPath(repo, `/jobs/${String(input.job)}/trace`),
+            keep,
+            input.beforeBytes,
+          );
+          let log = input.stripAnsi === false ? text : stripAnsiEscapes(text);
+          let linesCut = false;
+          if (input.query !== undefined || input.lines !== undefined) {
+            const hadTrailingNewline = log.endsWith("\n");
+            let rows = log.length === 0 ? [] : (hadTrailingNewline ? log.slice(0, -1) : log).split("\n");
+            if (input.query !== undefined) {
+              rows = rows.filter((line) => line.includes(input.query!));
+            }
+            if (input.lines !== undefined && rows.length > input.lines) {
+              rows = rows.slice(-input.lines);
+              linesCut = true;
+            }
+            log = rows.length === 0 ? "" : rows.join("\n") + (hadTrailingNewline ? "\n" : "");
+          }
+          const hasEarlier = startByte > 0;
+          const truncated = hasEarlier || linesCut;
+          return {
+            job: input.job,
+            log,
+            startByte,
+            endByte,
+            size,
+            ...(truncated ? { truncated: true as const } : {}),
+            ...(hasEarlier ? { earlierCall: { beforeBytes: startByte } } : {}),
+          };
         },
       }),
     );
@@ -499,21 +841,197 @@ export function forge(options: ForgeOptions): Plugin {
         effect: "read",
         world: "external",
         async run(input) {
-          const repo = await repoOf(input.repo);
-          const discussions = await gitlab(repo.host).list<GitLabDiscussion>(projectPath(repo, `/merge_requests/${String(input.number)}/discussions`));
-          return {
-            items: discussions.flatMap((discussion) =>
-              discussion.notes.map((note) => ({
-                comment: note.id,
-                discussion: discussion.id,
-                author: note.author?.username ?? "",
-                body: note.body,
-                resolvable: note.resolvable ?? false,
-                resolved: note.resolved ?? false,
-                system: note.system ?? false,
-              })),
-            ),
+          if (input.offsetBytes !== undefined && input.comment === undefined) {
+            throw new ValidationError("offsetBytes requires specifying a single comment id");
+          }
+          const targetCommentId = input.comment === undefined ? undefined : Number(input.comment);
+          const includeSystem = input.includeSystem === true;
+          const unresolvedOnly = input.unresolvedOnly === true;
+          const detail = input.detail ?? (targetCommentId !== undefined ? "full" : "summary");
+          const limit = input.limit ?? 20;
+          const byteBudget = input.maxBytes ?? SUMMARY_DEFAULT_MAX_BYTES;
+          const filterHash = hashCursorFilter({
+            repo: repoKey(input.repo),
+            number: input.number,
+            unresolvedOnly,
+            includeSystem,
+            author: input.author ?? null,
+            comment: targetCommentId ?? null,
+            detail,
+            maxBytes: input.maxBytes ?? null,
+          });
+          const decoded =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, { action: forgeCommentRead.name, filterHash, keySchema: CommentCursorKey }).key;
+          const startPage = decoded?.upstreamPage ?? "1";
+          const resumeDiscussionId = decoded?.discussionId;
+          const resumeNoteIndex = decoded?.noteIndex;
+
+          const formatComment = (discussionId: string, note: GitLabDiscussion["notes"][number]): Comment => {
+            const flags = {
+              ...(note.resolvable === true ? { resolvable: true as const } : {}),
+              ...(note.resolved === true ? { resolved: true as const } : {}),
+              ...(note.system === true ? { system: true as const } : {}),
+            };
+            const base = {
+              comment: note.id,
+              discussion: discussionId,
+              author: note.author?.username ?? "",
+            };
+            if (targetCommentId !== undefined) {
+              const needsChunk =
+                input.offsetBytes !== undefined ||
+                input.maxBytes !== undefined ||
+                Buffer.byteLength(note.body, "utf8") > SUMMARY_DEFAULT_MAX_BYTES;
+              if (needsChunk) {
+                const chunk = sliceFieldUtf8({
+                  field: "body",
+                  content: note.body,
+                  offsetBytes: input.offsetBytes,
+                  maxBytes: input.maxBytes,
+                });
+                return {
+                  ...base,
+                  chunk,
+                  ...(chunk.nextOffsetBytes !== undefined ? { truncated: true as const } : {}),
+                  ...flags,
+                };
+              }
+              return { ...base, body: note.body, ...flags };
+            }
+            if (detail === "full") {
+              if (Buffer.byteLength(note.body, "utf8") > byteBudget) {
+                const chunk = sliceFieldUtf8({
+                  field: "body",
+                  content: note.body,
+                  offsetBytes: 0,
+                  maxBytes: byteBudget,
+                });
+                return {
+                  ...base,
+                  chunk,
+                  ...(chunk.nextOffsetBytes !== undefined ? { truncated: true as const } : {}),
+                  ...flags,
+                };
+              }
+              return { ...base, body: note.body, ...flags };
+            }
+            const preview = previewText(note.body, 240);
+            return {
+              ...base,
+              body: preview.text,
+              ...(preview.truncated ? { truncated: true as const, totalChars: preview.totalChars } : {}),
+              ...flags,
+            };
           };
+
+          const repo = await repoOf(input.repo);
+          const client = gitlab(repo.host);
+          const collected: Array<{ item: Comment; upstreamPage: string; discussionId: string; noteIndex: number }> = [];
+          const iter = client.iteratePages<GitLabDiscussion>(
+            projectPath(repo, `/merge_requests/${String(input.number)}/discussions`),
+            {},
+            { startPage, maxPages: UPSTREAM_SCAN_PAGES },
+          );
+          let truncatedByBudget = false;
+          let nextUpstreamPage: string | undefined;
+          let hasMoreAfterCollected = false;
+
+          for (;;) {
+            const step = await iter.next();
+            if (step.done) {
+              truncatedByBudget = step.value.truncated;
+              nextUpstreamPage = step.value.nextPage;
+              break;
+            }
+            const batch = step.value;
+            let skippingDiscussion =
+              batch.page === startPage &&
+              resumeDiscussionId !== undefined &&
+              batch.items.some((discussion) => discussion.id === resumeDiscussionId);
+            let doneEarly = false;
+
+            for (const discussion of batch.items) {
+              let noteStart = 0;
+              if (skippingDiscussion) {
+                if (discussion.id !== resumeDiscussionId) continue;
+                skippingDiscussion = false;
+                noteStart = (resumeNoteIndex ?? -1) + 1;
+              }
+              for (let noteIdx = noteStart; noteIdx < discussion.notes.length; noteIdx += 1) {
+                const note = discussion.notes[noteIdx]!;
+                if (targetCommentId !== undefined) {
+                  if (note.id !== targetCommentId) continue;
+                  await iter.return({ truncated: false });
+                  return { items: [formatComment(discussion.id, note)] };
+                }
+                if (!includeSystem && note.system === true) continue;
+                if (unresolvedOnly && !(note.resolvable === true && note.resolved !== true)) continue;
+                if (input.author !== undefined && (note.author?.username ?? "") !== input.author) continue;
+                collected.push({
+                  item: formatComment(discussion.id, note),
+                  upstreamPage: batch.page,
+                  discussionId: discussion.id,
+                  noteIndex: noteIdx,
+                });
+                if (collected.length > limit) {
+                  hasMoreAfterCollected = true;
+                  doneEarly = true;
+                  break;
+                }
+              }
+              if (doneEarly) break;
+            }
+            if (doneEarly) {
+              await iter.return({ truncated: false });
+              break;
+            }
+          }
+
+          if (targetCommentId !== undefined) {
+            if (truncatedByBudget && nextUpstreamPage !== undefined) {
+              const nextCursor = encodeCursor({
+                a: forgeCommentRead.name,
+                f: filterHash,
+                k: { upstreamPage: nextUpstreamPage },
+              });
+              return { items: [], nextCursor, hasMore: true as const };
+            }
+            return { items: [] };
+          }
+
+          const candidates = collected.slice(0, limit);
+          const hasMoreAfterCandidates = hasMoreAfterCollected || (truncatedByBudget && nextUpstreamPage !== undefined);
+          const packed = packPageWithinBytes(
+            candidates,
+            byteBudget,
+            (slice, more) => ({
+              items: slice.map((entry) => entry.item),
+              ...(more ? { nextCursor: "x".repeat(128), hasMore: true } : {}),
+            }),
+            hasMoreAfterCandidates,
+          );
+          const items = packed.items.map((entry) => entry.item);
+
+          if ((packed.stoppedByBytes || hasMoreAfterCollected) && packed.items.length > 0) {
+            const last = packed.items.at(-1)!;
+            const nextCursor = encodeCursor({
+              a: forgeCommentRead.name,
+              f: filterHash,
+              k: { upstreamPage: last.upstreamPage, discussionId: last.discussionId, noteIndex: last.noteIndex },
+            });
+            return { items, nextCursor, hasMore: true as const };
+          }
+          if (truncatedByBudget && nextUpstreamPage !== undefined) {
+            const nextCursor = encodeCursor({
+              a: forgeCommentRead.name,
+              f: filterHash,
+              k: { upstreamPage: nextUpstreamPage },
+            });
+            return { items, nextCursor, hasMore: true as const };
+          }
+          return { items };
         },
       }),
     );
@@ -688,7 +1206,7 @@ export function forge(options: ForgeOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: (input) => ({ items: queryObservedPrs(api.db, input, PIPELINES_SHOWN) }),
+        run: (input) => queryObservedPrs(api.db, input, PIPELINES_SHOWN),
       }),
     );
 
@@ -697,7 +1215,7 @@ export function forge(options: ForgeOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: () => ({ items: pendingMerges(api.db) }),
+        run: (input) => pendingMergesPage(api.db, input),
       }),
     );
 
@@ -776,5 +1294,5 @@ export function forge(options: ForgeOptions): Plugin {
         }),
       );
     }
-  });
+  }, { summary: FORGE_SUMMARY });
 }

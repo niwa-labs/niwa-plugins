@@ -73,7 +73,7 @@ export type PipelineOutcome = { outcome: "green" | "red" | "timed-out"; pipeline
  * What the latest pipeline of a list says, as the checks of a pull request say it: green or red, or
  * undefined while it is pending (a pipeline that waits on a manual job too) or was skipped.
  */
-function verdictOf(items: readonly Pipeline[]): PipelineOutcome | undefined {
+function verdictOf(items: readonly Pick<Pipeline, "pipeline" | "state">[]): PipelineOutcome | undefined {
   const latest = [...items].sort((a, b) => b.pipeline - a.pipeline)[0];
   if (latest === undefined) return undefined;
   const verdict = stateVerdict(latest.state);
@@ -98,8 +98,26 @@ export async function untilPipeline(
   const query = pipelineOf({ repo, sha: opts.sha, ...(opts.kind === undefined ? {} : { kind: opts.kind }) });
   let from: number | undefined;
   for (let round = 1; ; round += 1) {
-    const read = await api.call(forgePipelineRead.name, { repo, sha: opts.sha, ...(opts.kind === undefined ? {} : { kind: opts.kind }) }, { label: `${key}-read-${String(round)}` });
-    const settled = verdictOf((read as { items: Pipeline[] }).items);
+    const items: Array<Pick<Pipeline, "pipeline" | "state">> = [];
+    let cursor: string | undefined;
+    for (let page = 1; ; page += 1) {
+      const label = page === 1 ? `${key}-read-${String(round)}` : `${key}-read-${String(round)}-p${String(page)}`;
+      const read = (await api.call(
+        forgePipelineRead.name,
+        {
+          repo,
+          sha: opts.sha,
+          ...(opts.kind === undefined ? {} : { kind: opts.kind }),
+          limit: 100,
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+        { label },
+      )) as { items: Array<Pick<Pipeline, "pipeline" | "state">>; nextCursor?: string };
+      items.push(...read.items);
+      if (read.nextCursor === undefined) break;
+      cursor = read.nextCursor;
+    }
+    const settled = verdictOf(items);
     if (settled !== undefined) return settled;
     const now = await api.now({ label: `${key}-now-${String(round)}` });
     if (now >= until) return { outcome: "timed-out" };

@@ -102,7 +102,7 @@ test("one merge is one record for a subscriber, whether the log or a look at the
 test("a pull request closed and opened again is each state in turn, from the log and from a look at the open ones", async () => {
   const host = await watched();
   const mr = openMr(host);
-  const list = async () => (await host.niwa.call(forgePrList, {})).items.map((one) => one.state);
+  const list = async () => (await host.niwa.call(forgePrList, { allStates: true })).items.map((one) => one.state);
   await syncNow(host);
   expect(await list()).toEqual(["open"]);
   mr.state = "closed";

@@ -70,8 +70,12 @@ interface Cached {
   readonly next: string | undefined;
 }
 
-/** The most pages a list reads: past it the list is cut, rather than read for ever. */
-const MAX_PAGES = 20;
+/** One upstream page returned by a GitLab list endpoint. */
+export interface GitLabPage<T> {
+  readonly items: readonly T[];
+  readonly page: string;
+  readonly nextPage?: string;
+}
 
 /** A client of one GitLab server. */
 export class GitLab {
@@ -94,50 +98,103 @@ export class GitLab {
     return (await this.#read(this.#url(path, { ...query }))).body as T;
   }
 
+  /** Read one upstream page of a list endpoint. */
+  async readPage<T>(path: string, query: Query = {}, opts: { page?: string; perPage?: number } = {}): Promise<GitLabPage<T>> {
+    const page = opts.page ?? "1";
+    const answer: Cached = await this.#read(this.#url(path, { per_page: opts.perPage ?? 100, ...query, page }));
+    const items = answer.body as T[];
+    const nextPage = answer.next !== undefined && answer.next !== page ? answer.next : undefined;
+    return { items, page, ...(nextPage === undefined ? {} : { nextPage }) };
+  }
+
   /**
-   * Read every page of a list, up to a bound. With `enough`, the reading stops after the first page
-   * of which it says the rest is not needed.
+   * Stream pages of a list endpoint lazily starting from `startPage`, without silent truncation.
+   * When `maxPages` is set and reached while upstream still has more pages, returns `{ truncated: true, nextPage }`.
+   */
+  async *iteratePages<T>(
+    path: string,
+    query: Query = {},
+    opts: { startPage?: string; perPage?: number; maxPages?: number } = {},
+  ): AsyncGenerator<GitLabPage<T>, { nextPage?: string; truncated: boolean }> {
+    let page: string | undefined = opts.startPage ?? "1";
+    for (let read = 0; page !== undefined; read += 1) {
+      if (opts.maxPages !== undefined && read >= opts.maxPages) {
+        return { nextPage: page, truncated: true };
+      }
+      const batch: GitLabPage<T> = await this.readPage<T>(path, query, { page, perPage: opts.perPage });
+      yield batch;
+      page = batch.nextPage;
+    }
+    return { truncated: false };
+  }
+
+  /**
+   * Read every page of a list. With `enough`, the reading stops after the first page of which it
+   * says the rest is not needed.
    */
   async list<T>(path: string, query: Query = {}, enough?: (page: readonly T[]) => boolean): Promise<T[]> {
     return (await this.pages<T>(path, query, enough === undefined ? {} : { enough })).items;
   }
 
   /**
-   * The same, with the bound given, and the answer says whether the list was cut by it: `truncated`
-   * is true when the server had a page more that was not read and `enough` had not asked to stop.
+   * Read pages of a list, optionally capped at `maxPages`. When `maxPages` cuts reading while the
+   * server still has another page and `enough` had not asked to stop, `truncated` is true and
+   * `nextPage` names the next upstream page to resume from.
    */
-  async pages<T>(path: string, query: Query = {}, opts: { enough?: (page: readonly T[]) => boolean; maxPages?: number } = {}): Promise<{ items: T[]; truncated: boolean }> {
+  async pages<T>(
+    path: string,
+    query: Query = {},
+    opts: { enough?: (page: readonly T[]) => boolean; maxPages?: number; startPage?: string; perPage?: number } = {},
+  ): Promise<{ items: T[]; truncated: boolean; nextPage?: string }> {
     const items: T[] = [];
-    const bound = opts.maxPages ?? MAX_PAGES;
-    let page: string | undefined = "1";
-    for (let read = 0; page !== undefined; read += 1) {
-      if (read >= bound) return { items, truncated: true };
-      const answer: Cached = await this.#read(this.#url(path, { per_page: 100, ...query, page }));
-      const got = answer.body as T[];
-      items.push(...got);
-      if (opts.enough?.(got) === true) break;
-      page = answer.next;
+    const iter = this.iteratePages<T>(path, query, {
+      startPage: opts.startPage,
+      perPage: opts.perPage,
+      maxPages: opts.maxPages,
+    });
+    for (;;) {
+      const step = await iter.next();
+      if (step.done) {
+        return { items, truncated: step.value.truncated, ...(step.value.nextPage === undefined ? {} : { nextPage: step.value.nextPage }) };
+      }
+      items.push(...step.value.items);
+      if (opts.enough?.(step.value.items) === true) {
+        await iter.return({ truncated: false });
+        return { items, truncated: false };
+      }
     }
-    return { items, truncated: false };
   }
 
   /**
-   * Read the end of a resource that may be large, such as the log of a job: the last `keep` bytes
-   * and how many bytes the whole was. The body is streamed and only the tail is held; it is decoded
-   * after it is chosen, from the first whole character.
+   * Read up to `keep` bytes of a resource (such as a job log) ending at `beforeBytes` (default: end
+   * of log), streaming with bounded memory and reporting exact raw byte bounds and total size.
+   * Decoded from the first whole UTF-8 character within the selected byte window.
    */
-  async tail(path: string, keep: number): Promise<{ text: string; size: number }> {
+  async tail(
+    path: string,
+    keep: number,
+    beforeBytes?: number,
+  ): Promise<{ text: string; startByte: number; endByte: number; size: number }> {
     const response = await this.#fetch("GET", this.#url(path, {}), {});
+    const limitEnd = beforeBytes === undefined ? Number.POSITIVE_INFINITY : Math.max(0, beforeBytes);
     const chunks: Uint8Array[] = [];
     let held = 0;
     let size = 0;
+    let endByte = 0;
     const reader = response.body?.getReader();
     for (let chunk = await reader?.read(); chunk !== undefined && !chunk.done; chunk = await reader?.read()) {
-      chunks.push(chunk.value);
-      held += chunk.value.length;
+      const offset = size;
       size += chunk.value.length;
-      // The oldest chunk goes once the ones after it hold the tail.
-      while (chunks.length > 1 && held - (chunks[0]?.length ?? 0) >= keep) held -= chunks.shift()?.length ?? 0;
+      if (offset < limitEnd) {
+        const take = offset + chunk.value.length <= limitEnd ? chunk.value : chunk.value.subarray(0, limitEnd - offset);
+        if (take.length > 0) {
+          chunks.push(take);
+          held += take.length;
+          endByte = offset + take.length;
+          // The oldest chunk goes once the ones after it hold the requested window.
+          while (chunks.length > 1 && held - (chunks[0]?.length ?? 0) >= keep) held -= chunks.shift()?.length ?? 0;
+        }
+      }
     }
     const bytes = new Uint8Array(held);
     let at = 0;
@@ -145,10 +202,16 @@ export class GitLab {
       bytes.set(chunk, at);
       at += chunk.length;
     }
-    let start = Math.max(0, held - keep);
-    // A cut inside a character leaves its continuation bytes: start after them.
-    while (start > 0 && start < held && ((bytes[start] ?? 0) & 0xc0) === 0x80) start += 1;
-    return { text: new TextDecoder().decode(bytes.subarray(start)), size };
+    const baseOffset = endByte - held;
+    const rawLocalStart = Math.max(0, held - keep);
+    let localStart = rawLocalStart;
+    // A cut inside a UTF-8 character leaves its continuation bytes: start after them (unless that would empty the window).
+    if (baseOffset + localStart > 0) {
+      while (localStart < held && ((bytes[localStart] ?? 0) & 0xc0) === 0x80) localStart += 1;
+      if (localStart === held && held > 0) localStart = rawLocalStart;
+    }
+    const startByte = baseOffset + localStart;
+    return { text: new TextDecoder().decode(bytes.subarray(localStart)), startByte, endByte, size };
   }
 
   /**
