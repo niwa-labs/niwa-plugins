@@ -13,7 +13,7 @@
     },
     "packages/commitments": {
       "name": "@niwa-labs/commitments",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/agent": "*",
         "@niwa-labs/cockpit-sdk": "*",
@@ -41,7 +41,7 @@
     },
     "packages/delegate": {
       "name": "@niwa-labs/delegate",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
@@ -55,7 +55,7 @@
     },
     "packages/evidence": {
       "name": "@niwa-labs/evidence",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
@@ -80,7 +80,7 @@
     },
     "packages/forge": {
       "name": "@niwa-labs/forge",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
@@ -105,7 +105,7 @@
     },
     "packages/memory": {
       "name": "@niwa-labs/memory",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/agent": "*",
         "@niwa-labs/cockpit-sdk": "*",
@@ -134,7 +134,7 @@
     },
     "packages/plan": {
       "name": "@niwa-labs/plan",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
@@ -159,7 +159,7 @@
     },
     "packages/retry": {
       "name": "@niwa-labs/retry",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/plugin": "*",
         "@niwa-labs/sessions": "*",
@@ -172,7 +172,7 @@
     },
     "packages/triage": {
       "name": "@niwa-labs/triage",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
@@ -189,7 +189,7 @@
     },
     "packages/watch": {
       "name": "@niwa-labs/watch",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
