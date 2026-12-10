@@ -14,6 +14,7 @@ import { RequestId } from "@niwa-labs/requests/records";
 import { BriefingSectionInput, BriefingSectionOutput, SessionRefText, TurnAuthor } from "@niwa-labs/agent/records";
 
 import {
+  ConsolidationCounts,
   ContextItem,
   Directory,
   MAX_NOTES,
@@ -25,6 +26,7 @@ import {
   NoteId,
   NoteSource,
   NoteStatus,
+  NoteSummary,
   NoteText,
   NoteView,
   PageChangeResult,
@@ -62,6 +64,7 @@ import {
   memoryTop,
 } from "./actions.ts";
 export {
+  ConsolidationCounts,
   ContextItem,
   MAX_NOTES,
   MemoryName,
@@ -71,6 +74,7 @@ export {
   NoteId,
   NoteSource,
   NoteStatus,
+  NoteSummary,
   NoteView,
   PageItemId,
   PageItemView,
@@ -258,8 +262,7 @@ export const MEMORY_TYPES = [NoteWritten, NoteCorroborated, NoteConfirmed, NoteC
 
 /** The section of an agent's briefing the module writes: the top layer of its memory, for its project. */
 export const memoryBrief = actionRef("memory.brief", {
-  description:
-    "The memory's section of an agent's briefing: the top layer of its memory for the project it works on (its own, or the directory of the session attached last).",
-  input: BriefingSectionInput,
+  description: "Build an agent's top-layer memory briefing section for its active project.",
+  input: BriefingSectionInput.extend({ agent: BriefingSectionInput.shape.agent.describe("Agent name") }),
   output: BriefingSectionOutput,
 });

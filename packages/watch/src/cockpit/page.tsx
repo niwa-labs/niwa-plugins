@@ -1,7 +1,9 @@
 /** What every session and run is doing, which of them the watch flagged, and how the flags came and went. */
 
-import { EntityLink, recordList, useCall, useProjection } from "@niwa-labs/cockpit-sdk";
-import { CopyValue, StateRing } from "@niwa-labs/ui-kit";
+import { useState } from "react";
+
+import { EntityLink, recordList, useCall, useHost, useProjection } from "@niwa-labs/cockpit-sdk";
+import { Button, CopyValue, StateRing } from "@niwa-labs/ui-kit";
 
 import { decisionText, decisionTypes } from "./decisions.ts";
 import { watchList, type Reading } from "../records.ts";
@@ -57,14 +59,36 @@ function IncidentRow({ incident, now }: { incident: Incident; now: number }) {
 }
 
 export function WatchPage() {
-  const subjects = useCall(watchList, {}, { refreshOn: { types: REFRESH_ON.types } });
+  const host = useHost();
+  const subjects = useCall(watchList, { limit: 100 }, { refreshOn: { types: REFRESH_ON.types } });
+  const [extra, setExtra] = useState<{ subjects: Reading[]; nextCursor?: string }>({ subjects: [] });
+  const [loadingMore, setLoadingMore] = useState(false);
+
   const flags = incidents(useProjection(FLAGS));
   const decisions = useProjection(DECISIONS).flatMap(row => {
     const text = decisionText(row);
     return text ? [{ id: row.id, at: row.at, text }] : [];
   });
   const now = Date.now();
-  const rows = ordered(subjects.data?.subjects ?? []);
+  const firstSubjects = subjects.data?.subjects ?? [];
+  const seen = new Set(firstSubjects.map((one) => one.subject));
+  const combined = [...firstSubjects, ...extra.subjects.filter((one) => !seen.has(one.subject))];
+  const nextCursor = extra.subjects.length > 0 ? extra.nextCursor : subjects.data?.nextCursor;
+
+  const loadMore = async (): Promise<void> => {
+    if (nextCursor === undefined || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await host.call(watchList, { limit: 100, cursor: nextCursor });
+      setExtra((prev) => ({ subjects: [...prev.subjects, ...page.subjects], nextCursor: page.nextCursor }));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const rows = ordered(combined);
+  const counts = subjects.data?.counts ?? {};
+  const urgentCount = (counts.stuck ?? 0) + (counts.looping ?? 0) + (counts["waiting-human"] ?? 0);
   const needsAttention = (one: Reading) => troubled(one.state) || one.state === "waiting-human";
   const urgent = rows.filter(needsAttention);
   const rest = rows.filter((one) => !needsAttention(one));
@@ -84,13 +108,22 @@ export function WatchPage() {
       ) : (
         <>
           <section className="flex min-w-0 flex-col gap-2">
-            <h3 className="text-sm font-semibold">Требуют внимания</h3>
+            <h3 className="text-sm font-semibold">
+              Требуют внимания{urgentCount > 0 ? ` (${String(urgentCount)})` : ""}
+            </h3>
             {urgent.length ? list(urgent) : <p className="text-sm text-muted-foreground">Ничего не застряло и не ждёт ответа.</p>}
           </section>
           {rest.length ? <section className="flex min-w-0 flex-col gap-2">
             <h3 className="text-sm font-semibold">Остальные сессии и запуски</h3>
             {list(rest)}
           </section> : null}
+          {nextCursor !== undefined ? (
+            <div>
+              <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? "Загружаем…" : "Показать ещё"}
+              </Button>
+            </div>
+          ) : null}
         </>
       )}
       {decisions.length > 0 && <section>

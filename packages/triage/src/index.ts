@@ -13,10 +13,11 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lt, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { z } from "zod";
 
-import { action } from "@niwa-labs/core";
+import { action, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
@@ -42,7 +43,7 @@ import {
   triageGet,
   triageList,
 } from "./records.ts";
-import type { TriageId, TriageReport } from "./records.ts";
+import type { TriageAnalyzeOutput, TriageId, TriageListItem, TriageReport } from "./records.ts";
 
 export * from "./records.ts";
 export { DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_MAX_TOOL_CALLS, DiagnosticAgentError, UnsafeTriageActions } from "./agent.ts";
@@ -143,7 +144,57 @@ CREATE TABLE IF NOT EXISTS triage_cooldowns (
 );
 `,
   },
+  {
+    version: 2,
+    name: "index_triage_reports_at_id_trigger",
+    sql: `
+CREATE INDEX IF NOT EXISTS triage_reports_at_id_idx ON triage_reports (at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS triage_reports_trigger_idx ON triage_reports (trigger);
+`,
+  },
 ];
+
+const DEFAULT_TRIAGE_LIST_LIMIT = 10;
+const TriageCursorKeySchema = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+
+function sanitizeReport(report: TriageReport): TriageReport {
+  if (report.escalationNote === "") {
+    const { escalationNote: _empty, ...rest } = report;
+    return rest;
+  }
+  return report;
+}
+
+function receiptOfReport(report: TriageReport): TriageAnalyzeOutput {
+  return {
+    id: report.id,
+    subject: report.subject,
+    tier: report.tier,
+    at: report.at,
+    verdict: {
+      category: report.verdict.category,
+      confidence: report.verdict.confidence,
+      summary: report.verdict.summary,
+    },
+  };
+}
+
+function listCardOfReport(report: TriageReport): TriageListItem {
+  const preview = previewText(report.verdict.summary, 240);
+  return {
+    id: report.id,
+    subject: report.subject,
+    trigger: report.trigger,
+    tier: report.tier,
+    at: report.at,
+    verdict: {
+      category: report.verdict.category,
+      confidence: report.verdict.confidence,
+      summary: preview.text,
+      ...(preview.truncated ? { summaryTruncated: true as const } : {}),
+    },
+  };
+}
 
 function nextTriageId(): TriageId {
   return TriageIdSchema.parse(`triage-${randomBytes(6).toString("hex")}`);
@@ -340,11 +391,12 @@ export function triage(options: TriageOptions = {}): Plugin {
             }
           }
 
+          const sanitized = sanitizeReport(report);
           ctx.db.transaction((tx) => {
-            const stored = tx.emit(TriageReported, report);
-            insertReport(tx.client, report, Number(stored.seq));
+            const stored = tx.emit(TriageReported, sanitized);
+            insertReport(tx.client, sanitized, Number(stored.seq));
           });
-          return report;
+          return input.includeReport === true ? sanitized : receiptOfReport(sanitized);
         },
       }),
     );
@@ -355,31 +407,78 @@ export function triage(options: TriageOptions = {}): Plugin {
         effect: "read",
         world: "niwa",
         run: (input) => {
-          if (!api.db.open) return { reports: [] };
+          const detail = input.detail ?? "summary";
+          const limit = input.limit ?? DEFAULT_TRIAGE_LIST_LIMIT;
           const journal = api.journal?.();
           let targetSubject: Subject | undefined;
+          let unresolvedSubject = false;
           if (input.subject !== undefined && journal !== undefined) {
             try {
               targetSubject = resolveSubject(journal, input.subject).subject;
             } catch {
-              return { reports: [] };
+              unresolvedSubject = true;
             }
           }
+          const filterHash = hashCursorFilter({
+            subject: targetSubject ?? input.subject?.trim(),
+            category: input.category,
+            tier: input.tier,
+            trigger: input.trigger,
+            since: input.since,
+            detail,
+          });
+          const cursor =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: triageList.name,
+                  filterHash,
+                  keySchema: TriageCursorKeySchema,
+                }).key;
+          if (!api.db.open || unresolvedSubject) return { reports: [] };
           const conditions = [];
           if (targetSubject !== undefined) conditions.push(eq(triageReportsTable.subject, targetSubject));
           if (input.category !== undefined) conditions.push(eq(triageReportsTable.category, input.category));
           if (input.tier !== undefined) conditions.push(eq(triageReportsTable.tier, input.tier));
-          const limit = input.limit ?? 20;
+          if (input.trigger !== undefined) conditions.push(eq(triageReportsTable.trigger, input.trigger));
+          if (input.since !== undefined) conditions.push(gte(triageReportsTable.at, input.since));
+          if (cursor !== undefined) {
+            const [cursorAt, cursorId] = cursor;
+            conditions.push(
+              or(
+                lt(triageReportsTable.at, cursorAt),
+                and(eq(triageReportsTable.at, cursorAt), lt(triageReportsTable.id, cursorId)),
+              )!,
+            );
+          }
           const query = api.db.client.select().from(triageReportsTable);
-          const rows = (
+          const fetched = (
             conditions.length === 0
               ? query
               : query.where(conditions.length === 1 ? conditions[0]! : and(...conditions))
           )
-            .orderBy(desc(triageReportsTable.seq))
-            .limit(limit)
+            .orderBy(desc(triageReportsTable.at), desc(triageReportsTable.id))
+            .limit(limit + 1)
             .all();
-          return { reports: rows.map((row) => JSON.parse(row.reportJson) as TriageReport) };
+          const hasMore = fetched.length > limit;
+          const pageRows = hasMore ? fetched.slice(0, limit) : fetched;
+          const reports: TriageListItem[] = pageRows.map((row) => {
+            const parsed = sanitizeReport(JSON.parse(row.reportJson) as TriageReport);
+            return detail === "full" ? parsed : listCardOfReport(parsed);
+          });
+          const last = pageRows.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: triageList.name,
+                  f: filterHash,
+                  k: [last.at, last.id] as const,
+                })
+              : undefined;
+          return {
+            reports,
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+          };
         },
       }),
     );
@@ -397,7 +496,7 @@ export function triage(options: TriageOptions = {}): Plugin {
             .where(eq(triageReportsTable.id, input.id))
             .get();
           if (row === undefined) throw new UnknownTriageReport(input.id);
-          return JSON.parse(row.reportJson) as TriageReport;
+          return sanitizeReport(JSON.parse(row.reportJson) as TriageReport);
         },
       }),
     );
@@ -476,5 +575,5 @@ export function triage(options: TriageOptions = {}): Plugin {
       }
       return counts;
     });
-  });
+  }, { summary: "Diagnose stuck or failing runs and sessions" });
 }

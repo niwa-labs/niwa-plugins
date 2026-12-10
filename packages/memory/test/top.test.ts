@@ -25,18 +25,20 @@ test("the top layer of a project holds the lifted notes about the owner, for the
   for (const note of [nightly, general, elsewhere]) expect(await host.as(rin, "memory.lift", { note })).toEqual({ note, top: true });
   await host.as(owner, "memory.lift", { memory: "rin", note: tea });
 
-  const top = await host.as<Top>(rin, "memory.top", { project: "/work/billing" });
+  const topDefault = await host.as<{ memory: string; text: string; notes?: string[]; left: number }>(rin, "memory.top", { project: "/work/billing" });
+  expect(topDefault.notes).toBeUndefined();
+  const top = await host.as<Top>(rin, "memory.top", { project: "/work/billing", includeNotes: true });
   expect(top.notes).toEqual([tea, nightly, general]);
   expect(top.text).toBe(
     ["About the owner:", `- I drink tea, not coffee. (${tea})`, "For /work/billing:", `- Invoices are made nightly. (${nightly})`, "In general:", `- Reviews come before merges. (${general})`].join("\n"),
   );
   expect(top.notes).not.toContain(unlifted);
   // Without a project, the top layer is the owner and what holds in general.
-  expect((await host.as<Top>(rin, "memory.top", {})).notes).toEqual([tea, general]);
+  expect((await host.as<Top>(rin, "memory.top", { includeNotes: true })).notes).toEqual([tea, general]);
 
   await host.as(rin, "memory.drop", { note: general });
   await host.as(rin, "memory.retract", { note: nightly });
-  expect((await host.as<Top>(rin, "memory.top", { project: "/work/billing" })).notes).toEqual([tea]);
+  expect((await host.as<Top>(rin, "memory.top", { project: "/work/billing", includeNotes: true })).notes).toEqual([tea]);
   await expect(host.as(bob, "memory.lift", { memory: "rin", note: tea })).rejects.toThrow(/only its own memory/);
 });
 
@@ -48,7 +50,7 @@ test("the top layer stays within its size, and says how many lifted notes it lef
     await host.as(rin, "memory.lift", { note });
     notes.push(note);
   }
-  const top = await host.as<Top>(rin, "memory.top", {});
+  const top = await host.as<Top>(rin, "memory.top", { includeNotes: true });
   expect(top.text.length).toBeLessThanOrEqual(120);
   expect(top.notes.length + top.left).toBe(4);
   expect(top.left).toBeGreaterThan(0);

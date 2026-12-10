@@ -7,7 +7,7 @@
  * bounds; and what nobody may decide it forwards to the owner, whose answer becomes his decision.
  */
 
-import { Address, AnswerSchema, EntityDescription, IdText, QuestionSchema, actionRef, idSchema, listRef, record } from "@niwa-labs/core";
+import { Address, AnswerSchema, EntityDescription, IdText, QuestionSchema, actionRef, idSchema, record } from "@niwa-labs/core";
 import type { Id } from "@niwa-labs/core";
 import { QuestionName, RequestId } from "@niwa-labs/requests/records";
 import { z } from "zod";
@@ -70,8 +70,12 @@ export const DELEGATE_TYPES = [HandlingStarted, DecisionMade, DecisionRevoked, R
 
 export const delegateRecall = actionRef("delegate.recall", {
   description:
-    "Says what the owner decided about a question in its area: the same question name and what was asked, without the area. Give asOf, a journal position, to read the decisions as they stood then. A question without an area recalls nothing.",
-  input: z.strictObject({ question: QuestionName, input: QuestionSchema, asOf: JournalPosition.optional() }),
+    "Look up a standing policy decision matching a question name and input, optionally as of journal position asOf.",
+  input: z.strictObject({
+    question: QuestionName.describe("Question identifier"),
+    input: QuestionSchema.describe("Question payload carrying policy area"),
+    asOf: JournalPosition.optional().describe("Read decisions as of this journal sequence"),
+  }),
   output: z.union([
     z.object({ found: z.literal(false) }),
     z.object({ found: z.literal(true), answer: AnswerSchema, area: z.string(), decision: DecisionId }),
@@ -79,31 +83,58 @@ export const delegateRecall = actionRef("delegate.recall", {
 });
 
 export const delegateDecide = actionRef("delegate.decide", {
-  description:
-    "Decides an open request put to the agent, within bounds: the area must be the area the request names, a grant allows delegate.decide@<area>, and the answer must be one its question takes. A request is decided once: the same answer again gives the decision back, another is refused. The answer answers the request and is kept as a decision; whatever was forwarded for it is withdrawn. A decision the request did not take, because it ended otherwise first, is revoked.",
+  description: "Settle an open request within a granted policy area and record the reusable decision.",
   input: z.strictObject({
-    /** The request: its id, or a unique start or end of it among the requests put to the agent. */
-    request: IdText,
-    /** The area of the request: what the grant is checked against. */
-    area: z.string().min(1),
-    answer: AnswerSchema,
-    /** The records the decision stands on, such as the sources read for it. */
-    grounds: z.array(z.string().min(1)).default([]),
+    request: IdText.describe("Open request id (req-...) to decide"),
+    area: z.string().min(1).describe("Policy area matching request input.area and grant"),
+    answer: AnswerSchema.describe("Decision payload ({ids}, {text}, {form}, or {cancelled})"),
+    grounds: z.array(z.string().min(1)).default([]).describe("Supporting note or rule references (default [])"),
   }),
   output: z.object({ decision: DecisionId }),
   target: (input) => input.area,
 });
 
 export const delegateRevoke = actionRef("delegate.revoke", {
-  description: "Revokes a decision so it is no longer recalled. Only the owner may.",
-  input: z.strictObject({ decision: IdText, reason: z.string().min(1).optional() }),
+  description: "Revoke a recorded policy decision so future requests no longer recall it (owner only).",
+  input: z.strictObject({
+    decision: IdText.describe("Decision id from delegate.decision.list"),
+    reason: z.string().min(1).optional().describe("Optional revocation reason"),
+  }),
   output: z.object({ decision: DecisionId }),
 });
 
-export const delegateDecisionList = listRef("delegate.decision.list", {
-  kind: "decision",
-  noun: "decision",
-  detail: "Oldest first, revoked ones too; the filters narrow by area and by who decided.",
-  filter: { area: z.string().min(1).optional(), kind: DecisionKind.optional() },
-  item: { area: z.string(), kind: DecisionKind, request: RequestId, revoked: z.boolean() },
+export const DecisionListItem = z.object({
+  id: DecisionId,
+  description: EntityDescription,
+  area: z.string(),
+  kind: DecisionKind,
+  request: RequestId,
+  revoked: z.literal(true).optional(),
+  question: z.string().optional(),
+  answer: AnswerSchema.optional(),
+  grounds: z.array(z.string().min(1)).optional(),
+  by: Address.optional(),
+  madeSeq: z.number().int().nonnegative().optional(),
+  revokedSeq: z.number().int().nonnegative().optional(),
+  revokedBy: Address.optional(),
+  revokedReason: z.string().optional(),
+});
+export type DecisionListItem = z.output<typeof DecisionListItem>;
+
+export const delegateDecisionList = actionRef("delegate.decision.list", {
+  description:
+    "List recorded policy decisions, newest first. Excludes revoked decisions by default (limit 20); pass includeRevoked or id for details.",
+  input: z.object({
+    area: z.string().min(1).optional().describe("Filter by policy area"),
+    kind: DecisionKind.optional().describe('Filter by decider kind ("owner", "agent", or "judge")'),
+    includeRevoked: z.boolean().optional().describe("Include revoked decisions (default false)"),
+    id: IdText.optional().describe("Read one specific decision by id"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max decisions per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    items: z.array(DecisionListItem),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });

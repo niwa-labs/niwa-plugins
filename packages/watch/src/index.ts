@@ -13,8 +13,9 @@
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { z } from "zod";
 
-import { action, resolveQuery } from "@niwa-labs/core";
+import { action, decodeCursor, encodeCursor, hashCursorFilter, resolveQuery } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
@@ -22,7 +23,7 @@ import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
 import { DEFAULT_SETTINGS, Model, SOURCES, transitions } from "./readings.ts";
 import type { OpenFlag, Settings } from "./readings.ts";
 import { WATCH_TYPES, WatchRecovered, WatchStuck, watchGet, watchList } from "./records.ts";
-import type { StuckKind, Subject } from "./records.ts";
+import type { Reading, StuckKind, Subject, WatchKind, WatchState, WatchStateCounts } from "./records.ts";
 
 export * from "./records.ts";
 export type { Settings } from "./readings.ts";
@@ -65,6 +66,31 @@ export class UnknownSubject extends Error {
 }
 
 const DEFAULT_TICK = 15_000;
+const DEFAULT_WATCH_LIST_LIMIT = 20;
+const WatchCursorKeySchema = z.tuple([z.number().int().nonnegative(), z.number().int().nonnegative(), z.string().min(1)]);
+
+function statePriority(state: WatchState, prioritizeTroubled: boolean): number {
+  if (!prioritizeTroubled) return 0;
+  if (state === "stuck") return 0;
+  if (state === "looping") return 1;
+  if (state === "waiting-human") return 2;
+  return 3;
+}
+
+function matchesKind(subject: Subject, kind: WatchKind | undefined): boolean {
+  if (kind === undefined) return true;
+  return kind === "run" ? subject.startsWith("run:") : subject.startsWith("session:");
+}
+
+function compareWatchKey(a: readonly [number, number, string], b: readonly [number, number, string]): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return b[1] - a[1];
+  return a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0;
+}
+
+function watchKeyOf(reading: Reading, prioritizeTroubled: boolean): readonly [number, number, string] {
+  return [statePriority(reading.state, prioritizeTroubled), reading.last, reading.subject];
+}
 
 function settingsOf(options: WatchOptions): Settings {
   const settings: Settings = { ...DEFAULT_SETTINGS, ...stripped(options) };
@@ -187,8 +213,54 @@ export function watch(options: WatchOptions = {}): Plugin {
         effect: "read",
         world: "niwa",
         run: (input) => {
+          const limit = input.limit ?? DEFAULT_WATCH_LIST_LIMIT;
+          const prioritizeTroubled = input.state === undefined;
+          const filterHash = hashCursorFilter({ state: input.state, kind: input.kind });
+          const cursorKey =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: watchList.name,
+                  filterHash,
+                  keySchema: WatchCursorKeySchema,
+                }).key;
+
           sync();
-          return { subjects: model.readings(now(), settings).filter((one) => input.state === undefined || one.state === input.state) };
+          const allReadings = model.readings(now(), settings).filter((one) => matchesKind(one.subject, input.kind));
+          const counts: WatchStateCounts = {};
+          for (const one of allReadings) {
+            counts[one.state] = (counts[one.state] ?? 0) + 1;
+          }
+
+          const filtered =
+            input.state === undefined
+              ? allReadings
+              : allReadings.filter((one) => one.state === input.state);
+
+          filtered.sort((a, b) => compareWatchKey(watchKeyOf(a, prioritizeTroubled), watchKeyOf(b, prioritizeTroubled)));
+
+          const afterCursor =
+            cursorKey === undefined
+              ? filtered
+              : filtered.filter((one) => compareWatchKey(watchKeyOf(one, prioritizeTroubled), cursorKey) > 0);
+
+          const hasMore = afterCursor.length > limit;
+          const subjects = hasMore ? afterCursor.slice(0, limit) : afterCursor;
+          const last = subjects.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: watchList.name,
+                  f: filterHash,
+                  k: watchKeyOf(last, prioritizeTroubled),
+                })
+              : undefined;
+
+          return {
+            subjects,
+            counts,
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+          };
         },
       }),
     );
@@ -199,5 +271,5 @@ export function watch(options: WatchOptions = {}): Plugin {
       for (const one of model.readings(now(), settings)) counts[one.state] = (counts[one.state] ?? 0) + 1;
       return counts;
     });
-  });
+  }, { summary: "Session and run liveness and stall state" });
 }

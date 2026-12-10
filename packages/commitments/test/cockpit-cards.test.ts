@@ -36,6 +36,7 @@ test("a card offers a cancel to the viewer who may call it and could be let", ()
   const reader = createViewer({ id: "reader", owner: false, actions: ["commitment.list"] });
   expect(canCancel({ canCancel: true }, owner)).toBe(true);
   expect(canCancel({ canCancel: false }, agent)).toBe(false);
+  expect(canCancel({ canCancel: undefined }, agent)).toBe(false);
   expect(canCancel({ canCancel: true }, agent)).toBe(true);
   expect(canCancel({ canCancel: true }, reader)).toBe(false);
 });

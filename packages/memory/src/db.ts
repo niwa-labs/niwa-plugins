@@ -36,7 +36,6 @@ import type {
   PageItemId,
   PageItemView,
   PageName,
-  PageSummary,
   PageView,
 } from "./records.ts";
 import { words } from "./search.ts";
@@ -806,8 +805,10 @@ export function readNotes(db: PluginDb, memory: MemoryName, at?: number): NoteVi
   return [...readNotesMap(db, memory, at).values()].map(decodeNoteRow);
 }
 
+type PageHeader = Omit<PageView, "items" | "totalItems" | "nextCursor" | "hasMore">;
+
 function buildPageView(
-  summary: PageSummary,
+  summary: PageHeader,
   items: readonly StoredPageItem[],
   notes: ReadonlyMap<string, NoteRow>,
 ): PageView {
@@ -824,7 +825,7 @@ function buildPageView(
     }
   }
   visible.sort((a, b) => a.position - b.position || (a.item < b.item ? -1 : a.item > b.item ? 1 : 0));
-  return { ...summary, items: visible };
+  return { ...summary, totalItems: visible.length, items: visible };
 }
 
 /** Read one page with its resolved live items, at `at` or latest. */
@@ -865,6 +866,7 @@ export function readPage(db: PluginDb, memory: MemoryName, page: PageName, at?: 
       revision: row.revision,
       by: JSON.parse(row.byJson) as TurnAuthor,
       seq: row.seq,
+      totalItems: visible.length,
       items: visible,
     };
   }
@@ -884,7 +886,7 @@ export function readPage(db: PluginDb, memory: MemoryName, page: PageName, at?: 
     .get();
   if (rev === undefined) return undefined;
   const notes = readNotesMap(db, memory, at);
-  const summary: PageSummary = {
+  const summary: PageHeader = {
     memory: rev.memory as MemoryName,
     page: rev.page as PageName,
     title: rev.title,
@@ -918,7 +920,7 @@ export function readPages(db: PluginDb, memory: MemoryName, at?: number): PageVi
   const notes = readNotesMap(db, memory, at);
   const pages: PageView[] = [];
   for (const rev of latestByPage.values()) {
-    const summary: PageSummary = {
+    const summary: PageHeader = {
       memory: rev.memory as MemoryName,
       page: rev.page as PageName,
       title: rev.title,

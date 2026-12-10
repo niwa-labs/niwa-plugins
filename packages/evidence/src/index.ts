@@ -17,16 +17,26 @@
  */
 
 import { fileURLToPath } from "node:url";
-import { and, asc, gt, eq } from "drizzle-orm";
+import { and, asc, desc, eq, gt, lt, or } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { z } from "zod";
 
-import { CatchableError, action, seq, stableJson } from "@niwa-labs/core";
+import {
+  CatchableError,
+  ValidationError,
+  action,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  seq,
+  stableJson,
+} from "@niwa-labs/core";
 import type { Address, Caller, JournalReader, StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { Attested, EVIDENCE_TYPES, evidenceAttest, evidenceCovers, evidenceList } from "./records.ts";
-import type { Attestation, Claim, Requirement, Uncovered } from "./records.ts";
+import type { Attestation, Claim, ListedAttestation, Requirement, Uncovered } from "./records.ts";
 
 export * from "./records.ts";
 
@@ -115,7 +125,13 @@ export const principalBinding: CallerBinding = (caller) => {
 const BATCH = 500;
 
 /** The default size of a page of `evidence.list`. */
-const PAGE = 100;
+const PAGE = 20;
+
+/** The default size of a `by` page of `evidence.covers` when `includeBy: true`. */
+const COVERS_BY_PAGE = 10;
+
+const EvidenceCursorKeySchema = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+const CoversByCursorKeySchema = z.string().min(1);
 
 /**
  * Whether the host-recorded writer of a record stands behind the author in its payload. Every
@@ -166,8 +182,11 @@ export function readAttestations(
       cursor = row.seq;
       const one = attestationOf(row, bind);
       if (one === undefined) continue;
+      if (query.limit !== undefined && items.length === query.limit) {
+        const last = items.at(-1);
+        return { items, ...(last === undefined ? {} : { next: last.seq }) };
+      }
       items.push(one);
-      if (query.limit !== undefined && items.length === query.limit) return { items, next: row.seq };
     }
     if (query.subject !== undefined || rows.length < BATCH) return { items };
   }
@@ -235,44 +254,99 @@ function insertVerified(db: PluginDb, stored: StoredRecord, bind: CallerBinding)
   insertVerifiedRow(db.client, stored, bind);
 }
 
+interface EvidenceFilters {
+  readonly subject?: string;
+  readonly kind?: "ci" | "verdict";
+  readonly name?: string;
+  readonly sha?: string;
+  readonly authorKey?: string;
+}
+
+function claimHasSha(claim: Claim, sha: string): boolean {
+  if (claim.kind === "verdict" || claim.at === "head") return claim.sha === sha;
+  return claim.sourceSha === sha || claim.targetSha === sha || claim.mergeSha === sha;
+}
+
+function matchesEvidenceFilters(one: Attestation, filters: EvidenceFilters): boolean {
+  if (filters.kind !== undefined && one.claim.kind !== filters.kind) return false;
+  if (filters.name !== undefined && (one.claim.kind !== "verdict" || one.claim.name !== filters.name)) return false;
+  if (filters.sha !== undefined && !claimHasSha(one.claim, filters.sha)) return false;
+  if (filters.authorKey !== undefined && stableJson(one.author) !== filters.authorKey) return false;
+  return true;
+}
+
 function queryAttestations(
   db: PluginDb,
   bind: CallerBinding,
-  query: AttestationQuery,
-): { items: Attestation[]; next?: number } {
+  query: EvidenceFilters & {
+    readonly order: "asc" | "desc";
+    readonly after?: number;
+    readonly cursorKey?: readonly [number, string];
+    readonly limit?: number;
+  },
+): { items: Attestation[]; hasMore: boolean } {
   if (!db.open) {
     throw new EvidenceRefusal("journal-unavailable", "the journal cannot be read now, so nothing can be said about what was attested");
   }
   const items: Attestation[] = [];
-  let cursor = query.after ?? 0;
+  const targetCount = query.limit === undefined ? undefined : query.limit + 1;
+  let boundKey: readonly [number, string] | undefined = query.cursorKey;
+  let afterSeq: number | undefined = query.cursorKey === undefined && query.order === "asc" ? (query.after ?? 0) : undefined;
+
   for (;;) {
-    const cond =
-      query.subject === undefined
-        ? gt(evidenceAttestations.seq, cursor)
-        : and(eq(evidenceAttestations.subject, query.subject), gt(evidenceAttestations.seq, cursor));
-    const rows = db.client
-      .select()
-      .from(evidenceAttestations)
-      .where(cond)
-      .orderBy(asc(evidenceAttestations.seq))
+    const conditions = [];
+    if (query.subject !== undefined) conditions.push(eq(evidenceAttestations.subject, query.subject));
+    if (boundKey !== undefined) {
+      const [boundSeq, boundId] = boundKey;
+      conditions.push(
+        query.order === "asc"
+          ? or(
+              gt(evidenceAttestations.seq, boundSeq),
+              and(eq(evidenceAttestations.seq, boundSeq), gt(evidenceAttestations.id, boundId)),
+            )!
+          : or(
+              lt(evidenceAttestations.seq, boundSeq),
+              and(eq(evidenceAttestations.seq, boundSeq), lt(evidenceAttestations.id, boundId)),
+            )!,
+      );
+    } else if (afterSeq !== undefined) {
+      conditions.push(gt(evidenceAttestations.seq, afterSeq));
+    }
+
+    const baseQuery = db.client.select().from(evidenceAttestations);
+    const orderedQuery =
+      conditions.length === 0
+        ? baseQuery
+        : baseQuery.where(conditions.length === 1 ? conditions[0]! : and(...conditions));
+    const rows = orderedQuery
+      .orderBy(
+        query.order === "asc" ? asc(evidenceAttestations.seq) : desc(evidenceAttestations.seq),
+        query.order === "asc" ? asc(evidenceAttestations.id) : desc(evidenceAttestations.id),
+      )
       .limit(BATCH)
       .all();
+
     for (const row of rows) {
-      cursor = row.seq;
+      boundKey = [row.seq, row.id];
+      afterSeq = undefined;
       const author = JSON.parse(row.authorJson) as Address;
       const actor = JSON.parse(row.actorJson) as Caller;
       if (!writtenBy(actor, author, bind)) continue;
-      items.push({
+      const one: Attestation = {
         id: row.id,
         seq: row.seq,
         subject: row.subject,
         claim: JSON.parse(row.claimJson) as Claim,
         author,
         at: row.at,
-      });
-      if (query.limit !== undefined && items.length === query.limit) return { items, next: row.seq };
+      };
+      if (!matchesEvidenceFilters(one, query)) continue;
+      items.push(one);
+      if (targetCount !== undefined && items.length === targetCount) {
+        return { items: items.slice(0, query.limit), hasMore: true };
+      }
     }
-    if (rows.length < BATCH) return { items };
+    if (rows.length < BATCH) return { items, hasMore: false };
   }
 }
 
@@ -280,62 +354,181 @@ function queryAttestations(
 export function evidence(options: EvidenceOptions = {}): Plugin {
   const bind = options.bind ?? principalBinding;
 
-  return plugin("evidence", (api) => {
-    api.db.migrate(EVIDENCE_MIGRATIONS);
-    api.declare(...EVIDENCE_TYPES);
-    // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "evidence", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
+  return plugin(
+    "evidence",
+    (api) => {
+      api.db.migrate(EVIDENCE_MIGRATIONS);
+      api.declare(...EVIDENCE_TYPES);
+      // The page of this plugin in the cockpit: a client module, offered by the path of its source.
+      api.offer(COCKPIT_MODULE, { id: "evidence", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
 
-    // Index verified `evidence.attested` records written directly to the journal (skipping rows
-    // already committed atomically by `evidence.attest`), with a durable subscription for crash recovery.
-    api.onCommit((records) => {
-      for (const stored of records) {
-        if (stored.type === Attested.name) insertVerified(api.db, stored, bind);
-      }
-    });
-    api.on(Attested, { id: "evidence-index", from: "start" }, (_data, _step, stored) => {
-      insertVerified(api.db, stored, bind);
-    });
+      // Index verified `evidence.attested` records written directly to the journal (skipping rows
+      // already committed atomically by `evidence.attest`), with a durable subscription for crash recovery.
+      api.onCommit((records) => {
+        for (const stored of records) {
+          if (stored.type === Attested.name) insertVerified(api.db, stored, bind);
+        }
+      });
+      api.on(Attested, { id: "evidence-index", from: "start" }, (_data, _step, stored) => {
+        insertVerified(api.db, stored, bind);
+      });
 
-    api.action(
-      action(evidenceAttest, {
-        // The record follows the operation, so a repeat answers the attestation it wrote.
-        recovery: "repeat",
-        effect: "record",
-        world: "niwa",
-        run(input, ctx) {
-          const author = bind(ctx.caller);
-          if (author === undefined) throw new EvidenceRefusal("no-author", "an attestation needs an author, and this caller speaks for nobody");
-          return ctx.db.transaction((tx) => {
-            const stored = tx.emit(Attested, { subject: input.subject, claim: input.claim, author });
-            insertVerifiedRow(tx.client, stored, bind);
-            return { id: stored.id, author };
-          });
-        },
-      }),
-    );
+      api.action(
+        action(evidenceAttest, {
+          // The record follows the operation, so a repeat answers the attestation it wrote.
+          recovery: "repeat",
+          effect: "record",
+          world: "niwa",
+          run(input, ctx) {
+            const author = bind(ctx.caller);
+            if (author === undefined) throw new EvidenceRefusal("no-author", "an attestation needs an author, and this caller speaks for nobody");
+            return ctx.db.transaction((tx) => {
+              const stored = tx.emit(Attested, { subject: input.subject, claim: input.claim, author });
+              insertVerifiedRow(tx.client, stored, bind);
+              return { id: stored.id, author };
+            });
+          },
+        }),
+      );
 
-    api.action(
-      action(evidenceCovers, {
-        recovery: "repeat",
-        effect: "read",
-        world: "niwa",
-        run: (input) => coverage(queryAttestations(api.db, bind, { subject: input.requirement.subject }).items, input.requirement),
-      }),
-    );
+      api.action(
+        action(evidenceCovers, {
+          recovery: "repeat",
+          effect: "read",
+          world: "niwa",
+          run: (input) => {
+            const includeBy = input.includeBy === true;
+            if (input.cursor !== undefined && !includeBy) {
+              throw new ValidationError('cursor requires includeBy: true on "evidence.covers"');
+            }
+            const filterHash = hashCursorFilter({ requirement: input.requirement });
+            const cursorId =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: evidenceCovers.name,
+                    filterHash,
+                    keySchema: CoversByCursorKeySchema,
+                  }).key;
 
-    api.action(
-      action(evidenceList, {
-        recovery: "repeat",
-        effect: "read",
-        world: "niwa",
-        run: (input) =>
-          queryAttestations(api.db, bind, {
-            ...(input.subject === undefined ? {} : { subject: input.subject }),
-            ...(input.after === undefined ? {} : { after: input.after }),
-            limit: input.limit ?? PAGE,
-          }),
-      }),
-    );
-  });
+            const allForSubject = queryAttestations(api.db, bind, {
+              subject: input.requirement.subject,
+              order: "asc",
+            }).items;
+            const verdict = coverage(allForSubject, input.requirement);
+
+            if (!includeBy) {
+              return {
+                covered: verdict.covered,
+                ...(verdict.by.length > 0 ? { byCount: verdict.by.length } : {}),
+                ...(verdict.why === undefined ? {} : { why: verdict.why }),
+              };
+            }
+
+            const limit = input.limit ?? COVERS_BY_PAGE;
+            let start = 0;
+            if (cursorId !== undefined) {
+              const idx = verdict.by.indexOf(cursorId);
+              if (idx < 0) {
+                throw new ValidationError(
+                  `the cursor is not valid for "${evidenceCovers.name}": pass nextCursor from the previous page with the same requirement`,
+                );
+              }
+              start = idx + 1;
+            }
+            const pageBy = verdict.by.slice(start, start + limit);
+            const hasMore = start + pageBy.length < verdict.by.length;
+            const lastId = pageBy.at(-1);
+            const nextCursor =
+              hasMore && lastId !== undefined
+                ? encodeCursor({
+                    a: evidenceCovers.name,
+                    f: filterHash,
+                    k: lastId,
+                  })
+                : undefined;
+
+            return {
+              covered: verdict.covered,
+              by: pageBy,
+              byCount: verdict.by.length,
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+              ...(verdict.why === undefined ? {} : { why: verdict.why }),
+            };
+          },
+        }),
+      );
+
+      api.action(
+        action(evidenceList, {
+          recovery: "repeat",
+          effect: "read",
+          world: "niwa",
+          run: (input) => {
+            const order: "asc" | "desc" = input.after !== undefined || input.order === "asc" ? "asc" : "desc";
+            const limit = input.limit ?? PAGE;
+            const authorKey = input.author === undefined ? undefined : stableJson(input.author);
+            const filterHash = hashCursorFilter({
+              subject: input.subject,
+              kind: input.kind,
+              name: input.name,
+              sha: input.sha,
+              author: authorKey,
+              order,
+            });
+            const cursorKey =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: evidenceList.name,
+                    filterHash,
+                    keySchema: EvidenceCursorKeySchema,
+                  }).key;
+
+            const result = queryAttestations(api.db, bind, {
+              ...(input.subject === undefined ? {} : { subject: input.subject }),
+              ...(input.kind === undefined ? {} : { kind: input.kind }),
+              ...(input.name === undefined ? {} : { name: input.name }),
+              ...(input.sha === undefined ? {} : { sha: input.sha }),
+              ...(authorKey === undefined ? {} : { authorKey }),
+              order,
+              ...(input.after === undefined ? {} : { after: input.after }),
+              ...(cursorKey === undefined ? {} : { cursorKey }),
+              limit,
+            });
+
+            const items: ListedAttestation[] =
+              input.subject === undefined
+                ? result.items
+                : result.items.map(({ subject: _hoisted, ...rest }) => rest);
+
+            const last = result.items.at(-1);
+            if (order === "asc") {
+              return {
+                ...(input.subject === undefined ? {} : { subject: input.subject }),
+                items,
+                ...(result.hasMore && last !== undefined ? { next: last.seq, hasMore: true as const } : {}),
+              };
+            }
+
+            const nextCursor =
+              result.hasMore && last !== undefined
+                ? encodeCursor({
+                    a: evidenceList.name,
+                    f: filterHash,
+                    k: [last.seq, last.id] as const,
+                  })
+                : undefined;
+
+            return {
+              ...(input.subject === undefined ? {} : { subject: input.subject }),
+              items,
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
+          },
+        }),
+      );
+    },
+    { summary: "Code and pipeline attestations and coverage checks" },
+  );
 }

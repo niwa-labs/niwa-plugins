@@ -14,15 +14,26 @@
  */
 
 import { fileURLToPath } from "node:url";
-import { and, asc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, lt, or, sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { z } from "zod";
 
-import { CatchableError, NotSent, action, stableJson } from "@niwa-labs/core";
+import {
+  CatchableError,
+  NotSent,
+  ValidationError,
+  action,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  previewText,
+  stableJson,
+} from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { PLAN_TYPES, PlanRevised, PlanUnchanged, planGet, planList, planSet } from "./records.ts";
-import type { PlanItem, PlanRevisedData, PlanSummary, PlanView } from "./records.ts";
+import type { PlanItem, PlanRevisedData, PlanSummary, PlanView, PlanViewItem } from "./records.ts";
 
 export * from "./records.ts";
 
@@ -123,7 +134,44 @@ CREATE TABLE IF NOT EXISTS plan_operations (
 );
 `,
   },
+  {
+    version: 2,
+    name: "index_plans_at_of",
+    sql: `
+CREATE INDEX IF NOT EXISTS plans_at_of_idx ON plans (at DESC, of ASC);
+`,
+  },
 ];
+
+const DEFAULT_PLAN_PAGE_LIMIT = 20;
+const PlanListCursorKeySchema = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+const PlanGetCursorKeySchema = z.number().int().positive();
+
+function projectPlanItem(item: PlanItem, detail: "summary" | "full"): PlanViewItem {
+  const cleanedNote = item.note === undefined || item.note.trim().length === 0 ? undefined : item.note;
+  if (detail === "full") {
+    return {
+      id: item.id,
+      text: item.text,
+      state: item.state,
+      ...(cleanedNote === undefined ? {} : { note: cleanedNote }),
+    };
+  }
+  const textPreview = previewText(item.text, 240);
+  const notePreview = cleanedNote === undefined ? undefined : previewText(cleanedNote, 240);
+  return {
+    id: item.id,
+    text: textPreview.text,
+    ...(textPreview.truncated ? { textTruncated: true as const } : {}),
+    state: item.state,
+    ...(notePreview === undefined
+      ? {}
+      : {
+          note: notePreview.text,
+          ...(notePreview.truncated ? { noteTruncated: true as const } : {}),
+        }),
+  };
+}
 
 /** What a set holds, as one text: equal text is the same revision. */
 function contentOf(data: Pick<PlanRevisedData, "goal" | "items">): string {
@@ -269,22 +317,83 @@ export function plan(): Plugin {
         world: "niwa",
         run: (input): PlanView => {
           const db = requireDb(api.db);
+          const detail = input.detail ?? "summary";
+          const limit = input.limit ?? DEFAULT_PLAN_PAGE_LIMIT;
+          const filterHash = hashCursorFilter({ of: input.of, state: input.state, detail });
+          const decodedCursor =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: planGet.name,
+                  filterHash,
+                  keySchema: PlanGetCursorKeySchema,
+                });
+          if (decodedCursor !== undefined) {
+            if (typeof decodedCursor.snapshot !== "number" || !Number.isInteger(decodedCursor.snapshot) || decodedCursor.snapshot < 1) {
+              throw new ValidationError(
+                `the cursor is not valid for "${planGet.name}": pass nextCursor from the previous page with the same filters`,
+              );
+            }
+            if (input.rev !== undefined && input.rev !== decodedCursor.snapshot) {
+              throw new ValidationError(
+                `the cursor is pinned to revision ${String(decodedCursor.snapshot)}, not ${String(input.rev)}`,
+              );
+            }
+          }
+
           const head = db.client.select().from(plansTable).where(eq(plansTable.of, input.of)).get();
           if (head === undefined) throw new PlanRefusal("unknown-plan", `there is no plan of "${input.of}"`);
-          const targetRev = input.rev ?? head.rev;
+          const targetRev =
+            decodedCursor !== undefined
+              ? (decodedCursor.snapshot as number)
+              : (input.rev ?? head.rev);
           const row = db.client
             .select()
             .from(planRevisionsTable)
             .where(and(eq(planRevisionsTable.of, input.of), eq(planRevisionsTable.rev, targetRev)))
             .get();
           if (row === undefined) throw new PlanRefusal("unknown-revision", `the plan has no revision ${targetRev}`);
+
+          const allItems = JSON.parse(row.itemsJson) as PlanItem[];
+          let openCount = 0;
+          let doneCount = 0;
+          let droppedCount = 0;
+          for (const item of allItems) {
+            if (item.state === "open") openCount += 1;
+            else if (item.state === "done") doneCount += 1;
+            else if (item.state === "dropped") droppedCount += 1;
+          }
+
+          const filtered = input.state === undefined ? allItems : allItems.filter((item) => item.state === input.state);
+          const offset = decodedCursor?.key ?? 0;
+          if (offset > filtered.length) {
+            throw new ValidationError(
+              `the cursor is not valid for "${planGet.name}": pass nextCursor from the previous page with the same filters`,
+            );
+          }
+          const pageItems = filtered.slice(offset, offset + limit).map((item) => projectPlanItem(item, detail));
+          const nextOffset = offset + pageItems.length;
+          const hasMore = nextOffset < filtered.length;
+          const nextCursor = hasMore
+            ? encodeCursor({
+                a: planGet.name,
+                f: filterHash,
+                s: targetRev,
+                k: nextOffset,
+              })
+            : undefined;
+
           return {
             of: row.of,
             rev: row.rev,
             ...(row.goal === null ? {} : { goal: row.goal }),
-            items: JSON.parse(row.itemsJson) as PlanItem[],
+            items: pageItems,
+            openCount,
+            doneCount,
+            droppedCount,
             revisions: head.revisionCount,
             at: row.at,
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
           };
         },
       }),
@@ -297,25 +406,73 @@ export function plan(): Plugin {
         world: "niwa",
         run: (input) => {
           const db = requireDb(api.db);
-          const rows =
-            input.open === true
-              ? db.client
-                  .select()
-                  .from(plansTable)
-                  .where(gt(plansTable.openCount, 0))
-                  .orderBy(asc(plansTable.createdOrder))
-                  .all()
-              : db.client.select().from(plansTable).orderBy(asc(plansTable.createdOrder)).all();
-          const plans: PlanSummary[] = rows.map((row) => ({
-            of: row.of,
-            rev: row.rev,
-            ...(row.goal === null ? {} : { goal: row.goal }),
-            items: row.itemCount,
-            open: row.openCount,
-          }));
-          return { plans };
+          const limit = input.limit ?? DEFAULT_PLAN_PAGE_LIMIT;
+          const filterHash = hashCursorFilter({ open: input.open });
+          const cursorKey =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: planList.name,
+                  filterHash,
+                  keySchema: PlanListCursorKeySchema,
+                }).key;
+
+          const conditions = [];
+          if (input.open === true) conditions.push(gt(plansTable.openCount, 0));
+          else if (input.open === false) conditions.push(eq(plansTable.openCount, 0));
+          if (cursorKey !== undefined) {
+            const [cursorAt, cursorOf] = cursorKey;
+            conditions.push(
+              or(
+                lt(plansTable.at, cursorAt),
+                and(eq(plansTable.at, cursorAt), gt(plansTable.of, cursorOf)),
+              )!,
+            );
+          }
+
+          const baseQuery = db.client.select().from(plansTable);
+          const fetched = (
+            conditions.length === 0
+              ? baseQuery
+              : baseQuery.where(conditions.length === 1 ? conditions[0]! : and(...conditions))
+          )
+            .orderBy(desc(plansTable.at), asc(plansTable.of))
+            .limit(limit + 1)
+            .all();
+
+          const hasMore = fetched.length > limit;
+          const pageRows = hasMore ? fetched.slice(0, limit) : fetched;
+          const plans: PlanSummary[] = pageRows.map((row) => {
+            const goalPreview = row.goal === null ? undefined : previewText(row.goal, 240);
+            return {
+              of: row.of,
+              rev: row.rev,
+              ...(goalPreview === undefined
+                ? {}
+                : {
+                    goal: goalPreview.text,
+                    ...(goalPreview.truncated ? { goalTruncated: true as const } : {}),
+                  }),
+              items: row.itemCount,
+              open: row.openCount,
+            };
+          });
+          const last = pageRows.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: planList.name,
+                  f: filterHash,
+                  k: [last.at, last.of] as const,
+                })
+              : undefined;
+
+          return {
+            plans,
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+          };
         },
       }),
     );
-  });
+  }, { summary: "Versioned plans, goals, and checklist items" });
 }

@@ -13,7 +13,7 @@ import type { MemoryHost } from "./fixtures/host.ts";
 
 afterEach(closeAll);
 
-type Item = { note: string; text: string; about: string; project?: string; detail?: string; confirmed: boolean; source: { owner: Address; note: string; seq: number } };
+type Item = { note: string; text: string; about: string; project?: string; detail?: string; hasDetail?: true; confirmed: boolean; source: { owner: Address; note: string; seq: number } };
 type Withheld = { note: string; reason: string; status?: string };
 type Context = { memory: Address; for: Address; at: number; items: Item[]; withheld: Withheld[] };
 
@@ -46,13 +46,17 @@ async function answer(host: MemoryHost, id: string, yes: boolean): Promise<void>
 test("the memory's own agent and the owner are told everything; another agent only the conclusion and its scope", async () => {
   const host = await served();
   const note = await noted(host, { text: "Releases go out on Fridays.", detail: "Bob said so in the retro of week 40." });
-  const mine = await ask(host, rin, { query: "releases" });
-  expect(mine.for).toEqual(rin);
+  const mineCompact = await ask(host, rin, { query: "releases" });
+  expect(mineCompact.for).toEqual(rin);
+  expect(mineCompact.items).toEqual([
+    { note, text: "Releases go out on Fridays.", about: "work", hasDetail: true, confirmed: false, source: { owner: rin, note, seq: mineCompact.items[0]!.source.seq } },
+  ]);
+  const mine = await ask(host, rin, { query: "releases", includeDetail: true });
   expect(mine.items).toEqual([
     { note, text: "Releases go out on Fridays.", about: "work", detail: "Bob said so in the retro of week 40.", confirmed: false, source: { owner: rin, note, seq: mine.items[0]!.source.seq } },
   ]);
-  expect((await ask(host, owner, { query: "releases" })).items[0]?.detail).toBe("Bob said so in the retro of week 40.");
-  const theirs = await ask(host, bob, { query: "releases" });
+  expect((await ask(host, owner, { query: "releases", includeDetail: true })).items[0]?.detail).toBe("Bob said so in the retro of week 40.");
+  const theirs = await ask(host, bob, { query: "releases", includeDetail: true });
   expect(theirs.items).toEqual([{ note, text: "Releases go out on Fridays.", about: "work", confirmed: false, source: { owner: rin, note, seq: mine.items[0]!.source.seq } }]);
   expect(theirs.withheld).toEqual([]);
 });

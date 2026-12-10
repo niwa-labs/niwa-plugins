@@ -41,5 +41,5 @@ export function cancellable(status: CommitmentStatus): boolean {
 
 /** Show the cancel control when both the caller's grant and the promise allow it. */
 export function canCancel(commitment: Pick<CommitmentItem, "canCancel">, viewer: Pick<Viewer, "can">): boolean {
-  return commitment.canCancel && viewer.can(commitmentCancel);
+  return commitment.canCancel === true && viewer.can(commitmentCancel);
 }

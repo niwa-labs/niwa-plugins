@@ -15,7 +15,27 @@ import { and, asc, desc, eq, inArray } from "drizzle-orm";
 
 import { z } from "zod";
 
-import { action, actionRef, agent as agentAddress, addressText, confirmOptions, isYes, owner, recordId, recordTypeName, stableJson } from "@niwa-labs/core";
+import {
+  SUMMARY_DEFAULT_MAX_BYTES,
+  SUMMARY_HARD_MAX_BYTES,
+  ValidationError,
+  action,
+  actionRef,
+  agent as agentAddress,
+  addressText,
+  confirmOptions,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  isYes,
+  owner,
+  packPageWithinBytes,
+  previewText,
+  recordId,
+  recordTypeName,
+  sliceFieldUtf8,
+  stableJson,
+} from "@niwa-labs/core";
 import type { ActionContext, Address, Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginDb } from "@niwa-labs/plugin";
@@ -100,7 +120,7 @@ import {
   memoryTop,
   canonicalDirectory,
 } from "./records.ts";
-import type { MemoryName, NoteId, NoteSource, NoteView, PageName, PageSummary, PageView, SearchHit, Withheld } from "./records.ts";
+import type { MemoryName, NoteAbout, NoteId, NoteSource, NoteSummary, NoteView, PageName, PageSummary, PageView, SearchHit, Withheld } from "./records.ts";
 import { holds, holdsFor } from "./holds.ts";
 import { rank } from "./search.ts";
 import { SHARE_QUESTION, shareDetail } from "./share-question.ts";
@@ -178,18 +198,12 @@ function directoryOf(path: string | undefined): string | undefined {
   return path === undefined ? undefined : canonicalDirectory(path);
 }
 
-/** The start of a long text, cut at a word. */
-function opening(text: string, max = 280): string {
-  if (text.length <= max) return text;
-  const cut = text.slice(0, max);
-  const space = cut.lastIndexOf(" ");
-  return `${(space > max / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
-}
-
 /** A digest a search reads, with its text when the journal still has it. */
 export interface ReadDigest extends TakenDigest {
   readonly text: string;
 }
+
+const SEARCH_PREVIEW_MAX_CHARS = 280;
 
 /** The notes that hold, the pages and the digests of a memory, as a search ranks them. */
 export function searchable(
@@ -197,58 +211,81 @@ export function searchable(
   pages: readonly PageView[],
   digests: readonly ReadDigest[],
   project: string | undefined,
+  filter?: { readonly kind?: "note" | "page" | "session"; readonly about?: NoteAbout },
 ): Array<{ text: string; value: SearchHit }> {
   const visible = notes.filter((note) => holds(note) && holdsFor(note.project, project));
   const visibleIds = new Set(visible.map((note) => note.note));
-  const ofNotes = visible.map((note) => ({
-    order: note.written,
-    text: `${note.text}\n${note.detail ?? ""}`,
-    value: {
-      kind: "note" as const,
-      id: note.note,
-      text: note.text,
-      about: note.about,
-      ...(note.project === undefined ? {} : { project: note.project }),
-      score: 0,
-      seq: note.seq,
-    },
-  }));
-  const ofPages = pages
-    .filter((page) => holdsFor(page.project, project))
-    .map((page) => {
-      const body = page.items
-        .filter((item) => visibleIds.has(item.note))
-        .map((item) => item.context === undefined ? item.text : `${item.text}\n${item.context}`)
-        .join("\n");
-      return {
-        order: page.seq,
-        text: `${page.title}\n${body}`,
-        value: {
-          kind: "page" as const,
-          id: page.page,
-          title: page.title,
-          text: opening(body),
-          ...(page.project === undefined ? {} : { project: page.project }),
-          score: 0,
-          seq: page.seq,
-        },
-      };
-    });
-  const ofDigests = digests
-    .filter((digest) => holdsFor(digest.project, project))
-    .map((digest) => ({
-      order: digest.seq,
-      text: digest.text,
-      value: {
-        kind: "session" as const,
-        id: digest.turn,
-        title: digest.session,
-        text: opening(digest.text),
-        ...(digest.project === undefined ? {} : { project: digest.project }),
-        score: 0,
-        seq: digest.seq,
-      },
-    }));
+  const includeNotes = filter?.kind === undefined || filter.kind === "note";
+  const includePages = (filter?.kind === undefined || filter.kind === "page") && filter?.about === undefined;
+  const includeDigests = (filter?.kind === undefined || filter.kind === "session") && filter?.about === undefined;
+
+  const ofNotes = !includeNotes
+    ? []
+    : visible
+        .filter((note) => filter?.about === undefined || note.about === filter.about)
+        .map((note) => {
+          const preview = previewText(note.text, SEARCH_PREVIEW_MAX_CHARS);
+          return {
+            order: note.written,
+            text: `${note.text}\n${note.detail ?? ""}`,
+            value: {
+              kind: "note" as const,
+              id: note.note,
+              text: preview.text,
+              ...(preview.truncated ? { truncated: true as const, totalChars: preview.totalChars } : {}),
+              about: note.about,
+              ...(note.project === undefined ? {} : { project: note.project }),
+              score: 0,
+              seq: note.seq,
+            },
+          };
+        });
+  const ofPages = !includePages
+    ? []
+    : pages
+        .filter((page) => holdsFor(page.project, project))
+        .map((page) => {
+          const body = page.items
+            .filter((item) => visibleIds.has(item.note))
+            .map((item) => (item.context === undefined ? item.text : `${item.text}\n${item.context}`))
+            .join("\n");
+          const preview = previewText(body, SEARCH_PREVIEW_MAX_CHARS);
+          return {
+            order: page.seq,
+            text: `${page.title}\n${body}`,
+            value: {
+              kind: "page" as const,
+              id: page.page,
+              title: page.title,
+              text: preview.text,
+              ...(preview.truncated ? { truncated: true as const, totalChars: preview.totalChars } : {}),
+              ...(page.project === undefined ? {} : { project: page.project }),
+              score: 0,
+              seq: page.seq,
+            },
+          };
+        });
+  const ofDigests = !includeDigests
+    ? []
+    : digests
+        .filter((digest) => holdsFor(digest.project, project))
+        .map((digest) => {
+          const preview = previewText(digest.text, SEARCH_PREVIEW_MAX_CHARS);
+          return {
+            order: digest.seq,
+            text: digest.text,
+            value: {
+              kind: "session" as const,
+              id: digest.turn,
+              title: digest.session,
+              text: preview.text,
+              ...(preview.truncated ? { truncated: true as const, totalChars: preview.totalChars } : {}),
+              ...(digest.project === undefined ? {} : { project: digest.project }),
+              score: 0,
+              seq: digest.seq,
+            },
+          };
+        });
   return [...ofNotes, ...ofPages, ...ofDigests].sort((a, b) => a.order - b.order).map(({ text, value }) => ({ text, value }));
 }
 
@@ -355,6 +392,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
     // Internal handler-only action committing digest intake and share answers atomically with their records.
     const memoryRecordRef = actionRef("memory._record", {
       description: "Internal atomic recorder for memory handlers.",
+      internal: true,
       input: z.discriminatedUnion("kind", [
         z.object({ kind: z.literal("digest"), data: DigestTaken.schema }),
         z.object({ kind: z.literal("share-answered"), data: ShareAnswered.schema }),
@@ -598,6 +636,13 @@ export function memory(options: MemoryOptions = {}): Plugin {
       }),
     );
 
+    const MEMORY_LIST_CURSOR_KEY = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+    const PAGE_LIST_CURSOR_KEY = z.string().min(1);
+    const PAGE_GET_CURSOR_KEY = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+    const CONSOLIDATE_SECTIONS = ["merged", "lifted", "dropped", "retired"] as const;
+    type ConsolidateSection = (typeof CONSOLIDATE_SECTIONS)[number];
+    const CONSOLIDATE_CURSOR_KEY = z.tuple([z.enum(CONSOLIDATE_SECTIONS), z.number().int().nonnegative()]);
+
     api.action(
       action(memoryGet, {
         recovery: "repeat",
@@ -605,7 +650,30 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          return noteOf(memory, input.note, input.at);
+          if (input.field === undefined && (input.offsetBytes !== undefined || input.maxBytes !== undefined)) {
+            throw new ValidationError('offsetBytes and maxBytes require field ("detail" or "text")');
+          }
+          const note = noteOf(memory, input.note, input.at);
+          if (input.field === "detail") {
+            const chunk = sliceFieldUtf8({
+              field: "detail",
+              content: note.detail ?? "",
+              offsetBytes: input.offsetBytes,
+              maxBytes: input.maxBytes,
+            });
+            const { detail: _omitted, ...rest } = note;
+            return { ...rest, chunk };
+          }
+          if (input.field === "text") {
+            const chunk = sliceFieldUtf8({
+              field: "text",
+              content: note.text,
+              offsetBytes: input.offsetBytes,
+              maxBytes: input.maxBytes,
+            });
+            return { ...note, text: chunk.text, chunk };
+          }
+          return note;
         },
       }),
     );
@@ -617,28 +685,108 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          if (input.at === undefined) {
-            const conds = [eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.status, "live")];
-            if (input.about !== undefined) conds.push(eq(memoryNotesTable.about, input.about));
-            const rows = api.db.client
-              .select()
-              .from(memoryNotesTable)
-              .where(and(...conds))
-              .orderBy(desc(memoryNotesTable.written))
-              .all();
-            const notes = rows
-              .map(decodeNoteRow)
-              .filter((note) => holdsFor(note.project, input.project))
-              .slice(0, input.limit);
-            return { memory, notes };
-          }
-          const notes = readNotes(api.db, memory, input.at)
-            .filter(holds)
-            .filter((note) => input.about === undefined || note.about === input.about)
-            .filter((note) => holdsFor(note.project, input.project))
-            .reverse()
-            .slice(0, input.limit);
-          return { memory, notes };
+          const pageLimit = input.limit ?? 10;
+          const includeDetail = input.includeDetail ?? false;
+          const filterHash = hashCursorFilter({
+            memory,
+            project: input.project ?? null,
+            about: input.about ?? null,
+            topOnly: input.topOnly ?? false,
+            confirmed: input.confirmed ?? null,
+            includeDetail,
+            at: input.at ?? null,
+          });
+          const beforeCursor =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: "memory.list",
+                  filterHash,
+                  keySchema: MEMORY_LIST_CURSOR_KEY,
+                }).key;
+
+          const allLive: NoteView[] =
+            input.at === undefined
+              ? api.db.client
+                  .select()
+                  .from(memoryNotesTable)
+                  .where(
+                    and(
+                      eq(memoryNotesTable.memory, memory),
+                      eq(memoryNotesTable.status, "live"),
+                      ...(input.about === undefined ? [] : [eq(memoryNotesTable.about, input.about)]),
+                      ...(input.topOnly === true ? [eq(memoryNotesTable.top, 1)] : []),
+                      ...(input.confirmed === undefined ? [] : [eq(memoryNotesTable.confirmed, input.confirmed ? 1 : 0)]),
+                    ),
+                  )
+                  .orderBy(desc(memoryNotesTable.seq), desc(memoryNotesTable.note))
+                  .all()
+                  .map(decodeNoteRow)
+              : readNotes(api.db, memory, input.at)
+                  .filter(holds)
+                  .filter((note) => input.about === undefined || note.about === input.about)
+                  .filter((note) => input.topOnly !== true || note.top)
+                  .filter((note) => input.confirmed === undefined || note.confirmed === input.confirmed)
+                  .sort((a, b) => b.seq - a.seq || (a.note < b.note ? 1 : a.note > b.note ? -1 : 0));
+
+          const matching = allLive.filter((note) => holdsFor(note.project, input.project));
+          const total = matching.length;
+          const afterCursor =
+            beforeCursor === undefined
+              ? matching
+              : matching.filter(
+                  (note) => note.seq < beforeCursor[0] || (note.seq === beforeCursor[0] && note.note < beforeCursor[1]),
+                );
+
+          const hasMoreByLimit = afterCursor.length > pageLimit;
+          const windowViews = afterCursor.slice(0, pageLimit);
+          const toSummary = (n: NoteView): NoteSummary => {
+            const preview = includeDetail ? { text: n.text } : previewText(n.text, 240);
+            return {
+              note: n.note,
+              text: preview.text,
+              ...(preview.truncated ? { truncated: true as const, totalChars: preview.totalChars } : {}),
+              ...(includeDetail && n.detail !== undefined ? { detail: n.detail } : {}),
+              ...(n.detail !== undefined ? { hasDetail: true as const } : {}),
+              about: n.about,
+              ...(n.project === undefined ? {} : { project: n.project }),
+              ...(n.top ? { top: true as const } : {}),
+              ...(n.pinned ? { pinned: true as const } : {}),
+              ...(n.confirmed ? { confirmed: true as const } : {}),
+              revision: n.revision,
+            };
+          };
+          const windowSummaries = windowViews.map(toSummary);
+          const maxBytes = includeDetail ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+          const packed = packPageWithinBytes(
+            windowSummaries,
+            maxBytes,
+            (items, hasMore) => ({
+              memory,
+              notes: items,
+              total,
+              ...(hasMore ? { nextCursor: "c".repeat(96), hasMore: true as const } : {}),
+            }),
+            hasMoreByLimit,
+          );
+          const hasMore = hasMoreByLimit || packed.stoppedByBytes;
+          const lastView = packed.items.length > 0 ? windowViews[packed.items.length - 1] : undefined;
+          return {
+            memory,
+            notes: packed.items,
+            total,
+            ...(hasMore && lastView !== undefined
+              ? {
+                  nextCursor: encodeCursor({
+                    a: "memory.list",
+                    f: filterHash,
+                    ...(input.at === undefined ? {} : { s: input.at }),
+                    k: [lastView.seq, lastView.note],
+                  }),
+                  hasMore: true as const,
+                }
+              : {}),
+          };
         },
       }),
     );
@@ -1001,9 +1149,60 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          const found = readPage(api.db, memory, input.page, input.at);
+          if (input.item !== undefined && input.cursor !== undefined) {
+            throw new ValidationError("item and cursor cannot be combined");
+          }
+          const pageLimit = input.limit ?? 20;
+          const filterHash = hashCursorFilter({ memory, page: input.page, at: input.at ?? null });
+          let pinnedAt = input.at;
+          let afterCursor: readonly [number, string] | undefined;
+          if (input.cursor !== undefined) {
+            const decoded = decodeCursor(input.cursor, {
+              action: "memory.page.get",
+              filterHash,
+              keySchema: PAGE_GET_CURSOR_KEY,
+            });
+            afterCursor = decoded.key;
+            if (typeof decoded.snapshot === "number") pinnedAt = decoded.snapshot;
+          }
+          const snapshotAt = pinnedAt ?? Number(journal().last());
+          const found = readPage(api.db, memory, input.page, pinnedAt);
           if (found === undefined) throw new MemoryRefusal("no-page", `the memory of ${memory} has no page ${input.page}`);
-          return found;
+
+          if (input.item !== undefined) {
+            const matched = found.items.find((one) => one.item === input.item);
+            if (matched === undefined) {
+              throw new MemoryRefusal("no-page-item", `the page ${input.page} has no item ${input.item}`);
+            }
+            return { ...found, items: [matched] };
+          }
+
+          const remaining =
+            afterCursor === undefined
+              ? found.items
+              : found.items.filter(
+                  (one) =>
+                    one.position > afterCursor[0] ||
+                    (one.position === afterCursor[0] && one.item > afterCursor[1]),
+                );
+          const hasMore = remaining.length > pageLimit;
+          const items = remaining.slice(0, pageLimit);
+          const last = items.at(-1);
+          return {
+            ...found,
+            items,
+            ...(hasMore && last !== undefined
+              ? {
+                  nextCursor: encodeCursor({
+                    a: "memory.page.get",
+                    f: filterHash,
+                    s: snapshotAt,
+                    k: [last.position, last.item],
+                  }),
+                  hasMore: true as const,
+                }
+              : {}),
+          };
         },
       }),
     );
@@ -1015,27 +1214,54 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
+          const pageLimit = input.limit ?? 20;
+          const filterHash = hashCursorFilter({ memory, project: input.project ?? null });
+          const afterPage =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: "memory.page.list",
+                  filterHash,
+                  keySchema: PAGE_LIST_CURSOR_KEY,
+                }).key;
           const rows = api.db.client
             .select()
             .from(memoryPagesTable)
             .where(eq(memoryPagesTable.memory, memory))
             .orderBy(asc(memoryPagesTable.page))
             .all();
-          const pages: PageSummary[] = rows
+          const matching: PageSummary[] = rows
+            .filter((row) => holdsFor(row.project ?? undefined, input.project))
+            .filter((row) => afterPage === undefined || row.page > afterPage)
             .map((row) => ({
-              memory: row.memory as MemoryName,
               page: row.page as PageName,
               title: row.title,
               ...(row.project === null ? {} : { project: row.project }),
               revision: row.revision,
-              by: JSON.parse(row.byJson) as TurnAuthor,
-              seq: row.seq,
-            }))
-            .filter((page) => holdsFor(page.project, input.project));
-          return { memory, pages };
+            }));
+          const hasMore = matching.length > pageLimit;
+          const pages = matching.slice(0, pageLimit);
+          const last = pages.at(-1);
+          return {
+            memory,
+            pages,
+            ...(hasMore && last !== undefined
+              ? {
+                  nextCursor: encodeCursor({
+                    a: "memory.page.list",
+                    f: filterHash,
+                    k: last.page,
+                  }),
+                  hasMore: true as const,
+                }
+              : {}),
+          };
         },
       }),
     );
+
+    const searchTieBreak = (a: SearchHit, b: SearchHit): number =>
+      b.seq - a.seq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
     api.action(
       action(memorySearch, {
@@ -1044,9 +1270,22 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
+          const searchLimit = input.limit ?? 10;
+          const filter = { kind: input.kind, about: input.about };
           if (input.at === undefined) {
+            const candidateKinds: Array<"note" | "page" | "session"> | undefined =
+              input.about !== undefined
+                ? input.kind === undefined || input.kind === "note"
+                  ? ["note"]
+                  : []
+                : input.kind !== undefined
+                  ? [input.kind]
+                  : undefined;
+            if (candidateKinds !== undefined && candidateKinds.length === 0) {
+              return { memory, hits: [] };
+            }
             // Fast indexed candidate retrieval via SQLite FTS5 (`memory_search_fts`).
-            const candidates = queryFtsCandidates(api.db.sqlite, memory, input.query);
+            const candidates = queryFtsCandidates(api.db.sqlite, memory, input.query, candidateKinds);
             if (candidates.length === 0) return { memory, hits: [] };
 
             const noteIds = new Set<string>();
@@ -1090,14 +1329,24 @@ export function memory(options: MemoryOptions = {}): Plugin {
                 ? []
                 : readDigestsFromDb(api.db, memory, limits.sessions).filter((digest) => digestTurns.has(digest.turn));
 
-            const found = rank(input.query, searchable(matchedNotes, matchedPages, matchedDigests, input.project), input.limit);
+            const found = rank(
+              input.query,
+              searchable(matchedNotes, matchedPages, matchedDigests, input.project, filter),
+              searchLimit,
+              searchTieBreak,
+            );
             return { memory, hits: found.map(({ value, score }) => ({ ...value, score })) };
           }
 
           const notes = readNotes(api.db, memory, input.at);
           const pages = readPages(api.db, memory, input.at);
           const digests = readDigestsFromDb(api.db, memory, limits.sessions, input.at);
-          const found = rank(input.query, searchable(notes, pages, digests, input.project), input.limit);
+          const found = rank(
+            input.query,
+            searchable(notes, pages, digests, input.project, filter),
+            searchLimit,
+            searchTieBreak,
+          );
           return { memory, hits: found.map(({ value, score }) => ({ ...value, score })) };
         },
       }),
@@ -1145,7 +1394,13 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          return { memory, ...topLayer(readNotes(api.db, memory), input.project, limits.top) };
+          const layer = topLayer(readNotes(api.db, memory), input.project, limits.top);
+          return {
+            memory,
+            text: layer.text,
+            left: layer.left,
+            ...(input.includeNotes === true ? { notes: layer.notes } : {}),
+          };
         },
       }),
     );
@@ -1250,6 +1505,73 @@ export function memory(options: MemoryOptions = {}): Plugin {
       });
     };
 
+    type FullConsolidation = {
+      memory: MemoryName;
+      merged: Array<{ note: NoteId; into: NoteId }>;
+      lifted: NoteId[];
+      dropped: NoteId[];
+      retired: NoteId[];
+    };
+
+    const formatConsolidationPage = (
+      full: FullConsolidation,
+      receiptId: string,
+      opts: { section?: ConsolidateSection; offset?: number; limit: number },
+    ): z.output<typeof memoryConsolidate.output> => {
+      const counts = {
+        merged: full.merged.length,
+        lifted: full.lifted.length,
+        dropped: full.dropped.length,
+        retired: full.retired.length,
+      };
+      const filterHash = hashCursorFilter({ memory: full.memory });
+      if (opts.section !== undefined) {
+        const offset = opts.offset ?? 0;
+        const list = full[opts.section];
+        const end = offset + opts.limit;
+        const hasMore = end < list.length;
+        return {
+          memory: full.memory,
+          counts,
+          merged: opts.section === "merged" ? full.merged.slice(offset, end) : [],
+          lifted: opts.section === "lifted" ? full.lifted.slice(offset, end) : [],
+          dropped: opts.section === "dropped" ? full.dropped.slice(offset, end) : [],
+          retired: opts.section === "retired" ? full.retired.slice(offset, end) : [],
+          ...(hasMore
+            ? {
+                nextCursor: encodeCursor({
+                  a: "memory.consolidate",
+                  f: filterHash,
+                  s: receiptId,
+                  k: [opts.section, end],
+                }),
+                hasMore: true as const,
+              }
+            : {}),
+        };
+      }
+      const overflow = CONSOLIDATE_SECTIONS.find((sec) => full[sec].length > opts.limit);
+      return {
+        memory: full.memory,
+        counts,
+        merged: full.merged.slice(0, opts.limit),
+        lifted: full.lifted.slice(0, opts.limit),
+        dropped: full.dropped.slice(0, opts.limit),
+        retired: full.retired.slice(0, opts.limit),
+        ...(overflow !== undefined
+          ? {
+              nextCursor: encodeCursor({
+                a: "memory.consolidate",
+                f: filterHash,
+                s: receiptId,
+                k: [overflow, opts.limit],
+              }),
+              hasMore: true as const,
+            }
+          : {}),
+      };
+    };
+
     api.action(
       action(memoryConsolidate, {
         // A consolidation made again finds its work done: it is planned from the memory as it stands.
@@ -1258,10 +1580,51 @@ export function memory(options: MemoryOptions = {}): Plugin {
         world: "niwa",
         run: async (input, ctx) => {
           const { memory } = reach(ctx, input.memory);
-          const prior = readOp<z.output<typeof memoryConsolidate.output>>(api.db.client, String(ctx.operationId), "consolidate");
-          if (prior !== undefined) return prior;
+          const pageLimit = input.limit ?? 10;
+
+          if (input.cursor !== undefined) {
+            const decoded = decodeCursor(input.cursor, {
+              action: "memory.consolidate",
+              filterHash: hashCursorFilter({ memory }),
+              keySchema: CONSOLIDATE_CURSOR_KEY,
+            });
+            const [cursorSection, cursorOffset] = decoded.key;
+            if (input.section !== undefined && input.section !== cursorSection) {
+              throw new ValidationError(`consolidation cursor is for section "${cursorSection}", not "${input.section}"`);
+            }
+            const receiptId = typeof decoded.snapshot === "string" ? decoded.snapshot : "";
+            const stored = receiptId.length === 0 ? undefined : readOp<FullConsolidation>(api.db.client, receiptId, "consolidate");
+            if (stored === undefined || stored.memory !== memory) {
+              throw new ValidationError("consolidation cursor references an unknown or expired receipt");
+            }
+            return formatConsolidationPage(stored, receiptId, {
+              section: cursorSection,
+              offset: cursorOffset,
+              limit: pageLimit,
+            });
+          }
+
+          const prior = readOp<FullConsolidation>(api.db.client, String(ctx.operationId), "consolidate");
+          if (prior !== undefined) {
+            return formatConsolidationPage(prior, String(ctx.operationId), {
+              section: input.section,
+              limit: pageLimit,
+            });
+          }
           const recorded = wrote(ctx, Consolidated, 2);
-          if (recorded !== undefined) return memoryConsolidate.output.parse(recorded.data);
+          if (recorded !== undefined) {
+            const full: FullConsolidation = {
+              memory: recorded.data.memory,
+              merged: recorded.data.merged,
+              lifted: recorded.data.lifted,
+              dropped: recorded.data.dropped,
+              retired: recorded.data.retired,
+            };
+            return formatConsolidationPage(full, String(ctx.operationId), {
+              section: input.section,
+              limit: pageLimit,
+            });
+          }
 
           const reader = journal();
           const openingSeq = reader.openingSeq === undefined ? undefined : Number(reader.openingSeq);
@@ -1295,15 +1658,24 @@ export function memory(options: MemoryOptions = {}): Plugin {
                   })
                   .where(eq(memoryMetaTable.memory, memory))
                   .run();
-                const parsed = memoryConsolidate.output.parse(resultRecord.data);
-                saveOp(tx.client, operation, "consolidate", parsed);
-                return { operation, result: parsed };
+                const full: FullConsolidation = {
+                  memory,
+                  merged: done.merged,
+                  lifted: done.lifted,
+                  dropped: done.dropped,
+                  retired: done.retired,
+                };
+                saveOp(tx.client, operation, "consolidate", full);
+                return { operation, result: full };
               }
             }
             return undefined;
           });
           if (recovered !== undefined && recovered.operation === ctx.operationId) {
-            return recovered.result;
+            return formatConsolidationPage(recovered.result, String(ctx.operationId), {
+              section: input.section,
+              limit: pageLimit,
+            });
           }
 
           // Acquire exclusive consolidation lock and emit claim atomically in SQLite.
@@ -1332,7 +1704,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
               .run();
           });
 
-          return ctx.db.transaction((tx) => {
+          const full = ctx.db.transaction((tx) => {
             const meta = tx.select().from(memoryMetaTable).where(eq(memoryMetaTable.memory, memory)).get();
             if (meta?.activeConsolidationOp !== String(ctx.operationId)) {
               throw new Error("the consolidation claim changed");
@@ -1349,9 +1721,13 @@ export function memory(options: MemoryOptions = {}): Plugin {
               })
               .where(eq(memoryMetaTable.memory, memory))
               .run();
-            const result = { memory, ...done };
+            const result: FullConsolidation = { memory, ...done };
             saveOp(tx.client, String(ctx.operationId), "consolidate", result);
             return result;
+          });
+          return formatConsolidationPage(full, String(ctx.operationId), {
+            section: input.section,
+            limit: pageLimit,
           });
         },
       }),
@@ -1393,12 +1769,16 @@ export function memory(options: MemoryOptions = {}): Plugin {
             note,
             standing: standing(note, who, readShareState(api.db, input.memory, note.note, note.revision, reader, input.purpose, input.at)),
           }));
+          const pageLimit = input.limit ?? 5;
+          const includeDetail = input.includeDetail === true;
           // What backs a note is searched only for its own readers: a match on it would tell of it.
           const readable = stands.filter((one) => one.standing === "told").map(({ note }) => ({ text: home ? `${note.text}\n${note.detail ?? ""}` : note.text, value: note }));
-          const items = rank(input.query, readable, input.limit).map(({ value }) => conclusion(value, who));
+          const items = rank(input.query, readable, pageLimit).map(({ value }) => conclusion(value, who, includeDetail));
           // The notes about the owner that match are ranked apart: they do not use up the room of what may be told.
           const aboutOwner = stands.filter((one) => one.standing === "private").map(({ note }) => ({ text: note.text, value: note }));
-          const matched = rank(input.query, aboutOwner, input.limit).map(({ value }) => value);
+          const allPrivateMatched = rank(input.query, aboutOwner, Math.max(aboutOwner.length, 1)).map(({ value }) => value);
+          const matched = allPrivateMatched.slice(0, pageLimit);
+          const withheldCount = allPrivateMatched.length;
           const withheld: Withheld[] = [];
           const asks: NoteView[] = [];
           // An answer read again at its position asks nobody: it says only whether the owner had been asked.
@@ -1442,6 +1822,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
             at,
             items: items.filter((item) => readNote(api.db, input.memory, item.note)?.status !== "erased"),
             withheld,
+            ...(withheldCount > 0 ? { withheldCount } : {}),
           };
         },
       }),
@@ -1649,5 +2030,5 @@ export function memory(options: MemoryOptions = {}): Plugin {
     api.on(NoteRetracted, { id: "share-close-retracted" }, closeStale());
 
     api.summarize(() => ({ notes: countLiveNotes(api.db) }));
-  });
+  }, { summary: "Agent long-term notes, pages, search, and context" });
 }

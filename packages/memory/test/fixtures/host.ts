@@ -127,7 +127,7 @@ function capturing(made: Plugin, afterClaim?: () => Promise<void>): { plugin: Pl
       });
       made.setup(spy);
     },
-    { version: made.version },
+    { version: made.version, ...(made.summary === undefined ? {} : { summary: made.summary }) },
   );
   return { plugin: wrapped, actions };
 }

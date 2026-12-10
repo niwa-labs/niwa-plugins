@@ -7,7 +7,7 @@
  * reached through `agent.notify`.
  */
 
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import {
   DeniedError,
@@ -17,7 +17,11 @@ import {
   action,
   actionRef,
   confirmOptions,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
   isYes,
+  previewText,
   recordId,
   stableJson,
 } from "@niwa-labs/core";
@@ -274,6 +278,17 @@ function nextOrder(client: DrizzleDb): number {
   return (row?.maxOrder ?? 0) + 1;
 }
 
+const ACTIVE_STATUSES: readonly CommitmentStatus[] = ["proposed", "open", "due"];
+const DEFAULT_COMMITMENT_LIST_LIMIT = 20;
+const DEFAULT_BRIEFING_LIMIT = 5;
+const DEFAULT_BRIEFING_BUDGET = 2_000;
+const CommitmentCursorKeySchema = z.tuple([z.number().int().positive(), z.string().min(1)]);
+const utf8Encoder = new TextEncoder();
+
+function utf8Bytes(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
 /** The commitments plugin. */
 export function commitments(opts: CommitmentsOptions = {}): Plugin {
   const bind: CallerBinding = bindingOf(opts.messages);
@@ -289,6 +304,7 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
 
     const commitmentRecordRef = actionRef("commitment._record", {
       description: "Internal atomic recorder for commitment handlers.",
+      internal: true,
       input: z.discriminatedUnion("kind", [
         z.object({ kind: z.literal("made"), data: CommitmentMade.schema }),
         z.object({ kind: z.literal("declined"), data: CommitmentDeclined.schema }),
@@ -584,14 +600,26 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
       }),
     );
 
-    const entityOf = (found: StoredCommitment): CommitmentEntity => ({
-      ...found.terms,
-      id: found.terms.id,
-      status: found.status,
-      ...(found.basis === undefined ? {} : { basis: found.basis }),
-      ...(found.endedBy === undefined ? {} : { endedBy: found.endedBy }),
-      ...(found.note === undefined ? {} : { note: found.note }),
-    });
+    const entityOf = (found: StoredCommitment, detail: "summary" | "full"): CommitmentEntity => {
+      if (detail === "full") {
+        return {
+          ...found.terms,
+          id: found.terms.id,
+          status: found.status,
+          ...(found.basis === undefined ? {} : { basis: found.basis }),
+          ...(found.endedBy === undefined ? {} : { endedBy: found.endedBy }),
+          ...(found.note === undefined ? {} : { note: found.note }),
+        };
+      }
+      const preview = previewText(found.terms.text, 240);
+      return {
+        ...found.terms,
+        id: found.terms.id,
+        text: preview.text,
+        ...(preview.truncated ? { truncated: true as const } : {}),
+        status: found.status,
+      };
+    };
 
     api.action(
       action(commitmentList, {
@@ -599,33 +627,75 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
         effect: "read",
         world: "niwa",
         run: async (input, ctx) => {
+          const limit = input.limit ?? DEFAULT_COMMITMENT_LIST_LIMIT;
+          const activeOnly = input.status === undefined ? (input.activeOnly ?? true) : (input.activeOnly ?? false);
+          const filterHash = hashCursorFilter({ status: input.status, to: input.to, activeOnly });
+          const cursorKey =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: commitmentList.name,
+                  filterHash,
+                  keySchema: CommitmentCursorKeySchema,
+                }).key;
+
           const conditions = [];
-          if (input.status !== undefined) conditions.push(eq(commitmentsTable.status, input.status));
+          if (input.status !== undefined) {
+            conditions.push(eq(commitmentsTable.status, input.status));
+          } else if (activeOnly) {
+            conditions.push(inArray(commitmentsTable.status, [...ACTIVE_STATUSES]));
+          }
           if (input.to !== undefined) conditions.push(eq(commitmentsTable.to, input.to));
-          const rows =
+          if (cursorKey !== undefined) {
+            const [cursorOrder, cursorId] = cursorKey;
+            conditions.push(
+              or(
+                lt(commitmentsTable.createdOrder, cursorOrder),
+                and(eq(commitmentsTable.createdOrder, cursorOrder), lt(commitmentsTable.id, cursorId)),
+              )!,
+            );
+          }
+
+          const baseQuery = api.db.client.select().from(commitmentsTable);
+          const fetched = (
             conditions.length === 0
-              ? api.db.client.select().from(commitmentsTable).orderBy(asc(commitmentsTable.createdOrder)).all()
-              : api.db.client
-                  .select()
-                  .from(commitmentsTable)
-                  .where(conditions.length === 1 ? conditions[0]! : and(...conditions))
-                  .orderBy(asc(commitmentsTable.createdOrder))
-                  .all();
+              ? baseQuery
+              : baseQuery.where(conditions.length === 1 ? conditions[0]! : and(...conditions))
+          )
+            .orderBy(desc(commitmentsTable.createdOrder), desc(commitmentsTable.id))
+            .limit(limit + 1)
+            .all();
+
+          const hasMore = fetched.length > limit;
+          const pageRows = hasMore ? fetched.slice(0, limit) : fetched;
           const caller = bind(ctx.caller);
+          const items = pageRows.map((row) => {
+            const one = decodeRow(row);
+            const cancellableByCaller = mayCancel(one, caller);
+            return {
+              id: one.terms.id,
+              description: one.terms.description,
+              by: one.terms.by,
+              ...(cancellableByCaller ? { canCancel: true as const } : {}),
+              status: one.status,
+              party: one.terms.party,
+              to: one.terms.to,
+              ...(one.terms.due === undefined ? {} : { due: one.terms.due }),
+            };
+          });
+          const last = pageRows.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({
+                  a: commitmentList.name,
+                  f: filterHash,
+                  k: [last.createdOrder, last.id] as const,
+                })
+              : undefined;
+
           return {
-            items: rows.map((row) => {
-              const one = decodeRow(row);
-              return {
-                id: one.terms.id,
-                description: one.terms.description,
-                by: one.terms.by,
-                canCancel: mayCancel(one, caller),
-                status: one.status,
-                party: one.terms.party,
-                to: one.terms.to,
-                ...(one.terms.due === undefined ? {} : { due: one.terms.due }),
-              };
-            }),
+            items,
+            ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
           };
         },
       }),
@@ -636,7 +706,7 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => entityOf(requireCommitment(input.id)),
+        run: async (input) => entityOf(requireCommitment(input.id), input.detail ?? "summary"),
       }),
     );
 
@@ -647,19 +717,58 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async ({ agent }) => {
+        run: async ({ agent, budget, limit }) => {
           const self: Address = { kind: "agent", id: agent };
+          const maxItems = limit ?? DEFAULT_BRIEFING_LIMIT;
+          const maxBytes = (budget ?? DEFAULT_BRIEFING_BUDGET) * 4;
           const rows = api.db.client
             .select()
             .from(commitmentsTable)
-            .where(sql`${commitmentsTable.status} NOT IN ('kept', 'kept-late', 'missed', 'cancelled', 'declined')`)
-            .orderBy(asc(commitmentsTable.createdOrder))
+            .where(inArray(commitmentsTable.status, [...ACTIVE_STATUSES]))
             .all();
-          const lines = rows
-            .map(decodeRow)
-            .filter((one) => one.terms.to === agent || same(one.terms.by, self))
-            .map((one) => `${one.terms.id}  ${one.status}  ${one.terms.due === undefined ? "no deadline" : `due ${when(one.terms.due)}`}  ${one.terms.description}`);
-          return { text: lines.join("\n") };
+
+          const matching = rows
+            .map((row) => ({ item: decodeRow(row), createdOrder: row.createdOrder }))
+            .filter(({ item }) => item.terms.to === agent || same(item.terms.by, self))
+            .sort((a, b) => {
+              const dueA = a.item.terms.due ?? Number.POSITIVE_INFINITY;
+              const dueB = b.item.terms.due ?? Number.POSITIVE_INFINITY;
+              if (dueA !== dueB) return dueA - dueB;
+              const dueRankA = a.item.status === "due" ? 0 : 1;
+              const dueRankB = b.item.status === "due" ? 0 : 1;
+              if (dueRankA !== dueRankB) return dueRankA - dueRankB;
+              if (a.createdOrder !== b.createdOrder) return b.createdOrder - a.createdOrder;
+              return b.item.id.localeCompare(a.item.id);
+            });
+
+          if (matching.length === 0) return { text: "" };
+
+          const continuationOf = (omitted: number): string =>
+            `(${String(omitted)} more active commitment${omitted === 1 ? "" : "s"}; inspect via commitment.list({ to: ${JSON.stringify(agent)}, activeOnly: true }).)`;
+
+          const packed: string[] = [];
+          const cap = Math.min(maxItems, matching.length);
+          for (let i = 0; i < cap; i += 1) {
+            const one = matching[i]!.item;
+            const line = `${one.terms.id}  ${one.status}  ${one.terms.due === undefined ? "no deadline" : `due ${when(one.terms.due)}`}  ${one.terms.description}`;
+            const candidate = [...packed, line];
+            const remainingAfter = matching.length - candidate.length;
+            const withFooter = remainingAfter > 0 ? [...candidate, continuationOf(remainingAfter)] : candidate;
+            if (packed.length > 0 && utf8Bytes(withFooter.join("\n")) > maxBytes) break;
+            packed.push(line);
+          }
+
+          const omitted = matching.length - packed.length;
+          if (omitted > 0) {
+            packed.push(continuationOf(omitted));
+            return {
+              text: packed.join("\n"),
+              truncated: true as const,
+              omitted,
+              total: matching.length,
+            };
+          }
+          return { text: packed.join("\n") };
         },
       }),
     );
@@ -835,5 +944,5 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
       for (const row of rows) counts[row.status] = row.total;
       return counts;
     });
-  });
+  }, { summary: "Promises, deadlines, reminders, and completion status" });
 }

@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 
-import { Address, actionRef } from "@niwa-labs/core";
+import { Address, FieldChunkSchema, actionRef } from "@niwa-labs/core";
 
 const AgentName = z
   .string()
@@ -44,7 +44,9 @@ export const Directory = z.string().min(1).max(512);
  * The project a note holds for: the directory the project lives in, the key attached sessions carry. However
  * it is spelled, it is the canonical form of the directory, so two spellings of one directory are one project.
  */
-export const Project = Directory.refine((path) => path.startsWith("/"), "a project is an absolute directory").transform((path) => canonicalDirectory(path) ?? path);
+export const Project = Directory.refine((path) => path.startsWith("/"), "a project is an absolute directory").transform(
+  (path) => canonicalDirectory(path) ?? path,
+);
 
 /** Whom a note is about: the owner himself, or the work. */
 export const NoteAbout = z.enum(["owner", "work"]);
@@ -74,11 +76,15 @@ export const NoteText = z.string().trim().min(1).max(NOTE_TEXT_MAX);
 export const NoteDetail = z.string().trim().min(1).max(NOTE_DETAIL_MAX);
 
 /** The name of a page: lowercase words joined by `-`, `_`, `.` or `/`. */
-export const PageName = z.string().regex(/^[a-z0-9][a-z0-9._/-]{0,127}$/, "a page is named with lowercase letters, digits, '.', '_', '-' or '/', at most 128");
+export const PageName = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9._/-]{0,127}$/, "a page is named with lowercase letters, digits, '.', '_', '-' or '/', at most 128");
 export type PageName = z.output<typeof PageName>;
 
 /** The caller's stable name for a placement of a note on one page. */
-export const PageItemId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/, "an item is named with letters, digits, '.', '_' or '-', at most 128");
+export const PageItemId = z
+  .string()
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/, "an item is named with letters, digits, '.', '_' or '-', at most 128");
 export type PageItemId = z.output<typeof PageItemId>;
 
 export const PageTitle = z.string().min(1).max(200);
@@ -126,23 +132,45 @@ export const NoteView = z.object({
 });
 export type NoteView = z.output<typeof NoteView>;
 
+/** Compact summary of a live note returned by `memory.list`. */
+export const NoteSummary = z.object({
+  note: NoteId,
+  text: z.string(),
+  truncated: z.literal(true).optional(),
+  totalChars: z.number().int().positive().optional(),
+  detail: z.string().optional(),
+  hasDetail: z.literal(true).optional(),
+  about: NoteAbout,
+  project: Directory.optional(),
+  top: z.literal(true).optional(),
+  pinned: z.literal(true).optional(),
+  confirmed: z.literal(true).optional(),
+  revision: z.number().int().positive(),
+});
+export type NoteSummary = z.output<typeof NoteSummary>;
+
 /** A note on a page, resolved at the position of the read. */
 export const PageItemView = PageItemPlacement.extend({ text: NoteView.shape.text, source: NoteSource });
 export type PageItemView = z.output<typeof PageItemView>;
 
-/** The metadata and latest revision of a page. */
+/** Compact metadata and latest revision of a page returned by `memory.page.list`. */
 export const PageSummary = PageChangeResult.extend({
-  memory: MemoryName,
   title: PageTitle,
   project: Directory.optional(),
-  by: TurnAuthor,
-  /** The position of the journal where this revision was written. */
-  seq: z.number().int().nonnegative(),
 });
 export type PageSummary = z.output<typeof PageSummary>;
 
-/** A page as the memory holds it, with its live notes in page order. */
-export const PageView = PageSummary.extend({ items: z.array(PageItemView) });
+/** A page as the memory holds it, with its resolved live notes in page order. */
+export const PageView = PageSummary.extend({
+  memory: MemoryName,
+  by: TurnAuthor,
+  /** The position of the journal where this revision was written. */
+  seq: z.number().int().nonnegative(),
+  totalItems: z.number().int().nonnegative(),
+  items: z.array(PageItemView),
+  nextCursor: z.string().min(1).optional(),
+  hasMore: z.literal(true).optional(),
+});
 export type PageView = z.output<typeof PageView>;
 
 /** One thing a search found: a note, a page or the digest of a session, with where it stands in the journal. */
@@ -150,9 +178,11 @@ export const SearchHit = z.object({
   kind: z.enum(["note", "page", "session"]),
   /** The note's id, the page's name, or the turn that told the digest. */
   id: z.string(),
-  /** The page's title, or the session a digest tells of; the text of a note, or the start of a longer text. */
+  /** The page's title, or the session a digest tells of. */
   title: z.string().optional(),
   text: z.string(),
+  truncated: z.literal(true).optional(),
+  totalChars: z.number().int().positive().optional(),
   about: NoteAbout.optional(),
   project: Directory.optional(),
   score: z.number(),
@@ -160,138 +190,227 @@ export const SearchHit = z.object({
 });
 export type SearchHit = z.output<typeof SearchHit>;
 
-export const MAX_NOTES = 500;
+export const MAX_NOTES = 100;
 
 /** The memory a call names. A caller bound to an agent may leave it out, or name its own. */
-const Named = { memory: MemoryName.optional() };
+const Named = { memory: MemoryName.optional().describe("Memory name (defaults to caller's memory)") };
 
 /** A position of the journal: the memory as it was right after that record. */
 const At = z.number().int().nonnegative();
 
+const Cursor = z.string().min(1).max(2048);
+
 export const memoryNote = actionRef("memory.note", {
   description:
-    "Writes a note to a memory: one conclusion (`text`), what backs it (`detail`, kept home), whom it is about (the owner or the work), the project it holds for, and its source. An agent writes to its own memory; a source of `owner` is only the owner's to give. A note the memory already holds in the same words gains a source instead of a copy (`corroborated`).",
+    "Write or corroborate a conclusion note in agent memory with optional backing detail, scope (owner/work), project, and source.",
   input: z.object({
-    ...Named,
-    text: NoteText,
-    detail: NoteDetail.optional(),
-    about: NoteAbout.default("work"),
-    project: Project.optional(),
-    source: NoteSource.default({ kind: "inferred" }),
+    memory: MemoryName.optional().describe("Target memory name (defaults to calling agent's memory)"),
+    text: NoteText.describe("Conclusion statement (max 1000 chars)"),
+    detail: NoteDetail.optional().describe("Private backing evidence kept home (max 4000 chars)"),
+    about: NoteAbout.default("work").describe('Subject scope ("work" default or "owner")'),
+    project: Project.optional().describe("Project path or slug (omit for general scope)"),
+    source: NoteSource.default({ kind: "inferred" }).describe('Provenance ({kind:"inferred"|"owner"|"session"|"record"})'),
   }),
   output: z.object({ memory: MemoryName, note: NoteId, corroborated: z.boolean() }),
 });
 
 export const memoryGet = actionRef("memory.get", {
-  description: "Gets one note of a memory, as it stands now or as it stood at a position of the journal (`at`).",
-  input: z.object({ ...Named, note: NoteId, at: At.optional() }),
-  output: NoteView,
+  description:
+    "Read one memory note in full (including backing detail and provenance), optionally as of journal position at.",
+  input: z.object({
+    ...Named,
+    note: NoteId.describe("Note id (note-...) from memory.list or memory.search"),
+    at: At.optional().describe("Read note state as of this journal sequence"),
+    field: z.enum(["detail", "text"]).optional().describe('Field ("detail" or "text") for chunked read'),
+    offsetBytes: z.number().int().nonnegative().optional().describe("UTF-8 byte offset for chunked field read"),
+    maxBytes: z.number().int().min(1024).max(65536).optional().describe("Max UTF-8 bytes per chunk (1024-65536)"),
+  }),
+  output: NoteView.extend({ chunk: FieldChunkSchema.optional() }),
 });
 
 export const memoryList = actionRef("memory.list", {
   description:
-    "Lists the notes of a memory that hold now, or held at a position of the journal (`at`), newest first; with `project`, those of that project and the general ones.",
-  input: z.object({ ...Named, project: Project.optional(), about: NoteAbout.optional(), limit: z.number().int().positive().max(MAX_NOTES).default(50), at: At.optional() }),
-  output: z.object({ memory: MemoryName, notes: z.array(NoteView) }),
+    "List live notes in a memory, newest changed first. Omits backing detail by default (limit 10); pass includeDetail or use memory.get.",
+  input: z.object({
+    ...Named,
+    project: Project.optional().describe("Include notes for this project plus general notes"),
+    about: NoteAbout.optional().describe('Filter by scope ("owner" or "work")'),
+    topOnly: z.boolean().optional().describe("Only notes currently in the top briefing layer"),
+    confirmed: z.boolean().optional().describe("Filter by owner-confirmed status"),
+    includeDetail: z.boolean().optional().describe("Include backing detail text (for authorized home reader)"),
+    at: At.optional().describe("Read memory snapshot as of this journal sequence"),
+    limit: z.number().int().min(1).max(MAX_NOTES).optional().describe("Max notes per page (default 10, max 100)"),
+    cursor: Cursor.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    memory: MemoryName,
+    notes: z.array(NoteSummary),
+    total: z.number().int().nonnegative().optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const memoryConfirm = actionRef("memory.confirm", {
-  description: "The owner confirms a note of a memory: it is his word from now on. Only the owner may.",
-  input: z.object({ memory: MemoryName, note: NoteId }),
+  description: "Confirm a memory note as authoritative owner word (owner only).",
+  input: z.object({
+    memory: MemoryName.describe("Memory name"),
+    note: NoteId.describe("Note id (note-...) to confirm"),
+  }),
   output: z.object({ note: NoteId, confirmed: z.boolean() }),
 });
 
 export const memoryCorrect = actionRef("memory.correct", {
-  description:
-    "Corrects a note: its text (and detail) are these from now on. A correction by the owner is his word; one by the agent leaves the note unconfirmed. The new text has the corrector as its only source, and earns its place in the top layer again.",
-  input: z.object({ ...Named, note: NoteId, text: NoteText, detail: NoteDetail.optional() }),
+  description: "Replace a memory note's conclusion text and optional detail as a fresh revision.",
+  input: z.object({
+    ...Named,
+    note: NoteId.describe("Note id (note-...) to update"),
+    text: NoteText.describe("Corrected conclusion statement"),
+    detail: NoteDetail.optional().describe("Replacement backing detail"),
+  }),
   output: z.object({ note: NoteId, revision: z.number().int().positive() }),
 });
 
 export const memoryRetract = actionRef("memory.retract", {
-  description: "Takes a note back: its conclusion no longer holds. It stays in the history and never reaches an answer again.",
-  input: z.object({ ...Named, note: NoteId, reason: z.string().min(1).optional() }),
+  description: "Retract a memory note so it no longer applies while preserving journal history.",
+  input: z.object({
+    ...Named,
+    note: NoteId.describe("Note id (note-...) to retract"),
+    reason: z.string().min(1).optional().describe("Optional retraction reason"),
+  }),
   output: z.object({ note: NoteId }),
 });
 
 export const memoryErase = actionRef("memory.erase", {
-  description:
-    "Erases a note: its text is never shown, searched or told again. Stronger than a retraction; an answer that once rested on it can no longer be read back.",
-  input: z.object({ ...Named, note: NoteId }),
+  description: "Erase and permanently redact a memory note so its text is never shown, searched, or shared again.",
+  input: z.object({
+    ...Named,
+    note: NoteId.describe("Note id (note-...) to erase"),
+  }),
   output: z.object({ note: NoteId }),
 });
 
 export const memoryPageWrite = actionRef("memory.page.write", {
-  description:
-    "Creates a page or sets its title and project. Give the revision it was read at to refuse a write over a change made since.",
-  input: z.object({
-    ...Named,
-    page: PageName,
-    title: PageTitle,
-    project: Project.optional(),
-    /** The revision the page was read at; 0 for a page that must be new. */
-    revision: PageRevision.optional(),
-  }).strict(),
+  description: "Create a memory page or update its title and project with optional optimistic revision check.",
+  input: z
+    .object({
+      ...Named,
+      page: PageName.describe("Page slug identifier"),
+      title: PageTitle.describe("Human-readable page title"),
+      project: Project.optional().describe("Optional project binding"),
+      revision: PageRevision.optional().describe("Expected current page revision for optimistic concurrency"),
+    })
+    .strict(),
   output: PageChangeResult,
 });
 
 export const memoryPageItemPut = actionRef("memory.page.item.put", {
   description:
-    "Places a live note from this memory on a page. Reusing an item id sets its note, position and optional context. Items are ordered by position, then id. Give the page revision to refuse a write over a change made since.",
-  input: PageItemPlacement.extend({ ...Named, page: PageName, revision: PageRevision.optional() }).strict(),
+    "Place or update a live note at an ordered position on a memory page with optional context and revision check.",
+  input: z
+    .object({
+      ...Named,
+      page: PageName.describe("Target page slug"),
+      item: PageItemId.describe("Item placement id on the page"),
+      note: NoteId.describe("Live note id (note-...) from this memory"),
+      position: z.number().int().nonnegative().describe("Non-negative sort position on the page"),
+      context: z.string().trim().min(1).max(NOTE_TEXT_MAX).optional().describe("Optional placement annotation"),
+      revision: PageRevision.optional().describe("Expected current page revision for optimistic concurrency"),
+    })
+    .strict(),
   output: PageChangeResult,
 });
 
 export const memoryPageItemRemove = actionRef("memory.page.item.remove", {
-  description: "Removes a note placement from a page by item id. Give the page revision to refuse a write over a change made since.",
-  input: z.object({ ...Named, page: PageName, item: PageItemId, revision: PageRevision.optional() }).strict(),
+  description: "Remove a note placement from a memory page by item id with optional optimistic revision check.",
+  input: z
+    .object({
+      ...Named,
+      page: PageName.describe("Target page slug"),
+      item: PageItemId.describe("Item placement id to remove"),
+      revision: PageRevision.optional().describe("Expected current page revision for optimistic concurrency"),
+    })
+    .strict(),
   output: PageChangeResult,
 });
 
 export const memoryPageGet = actionRef("memory.page.get", {
-  description: "Gets a page and its live notes, in order, as they stand now or at a position of the journal (`at`).",
-  input: z.object({ ...Named, page: PageName, at: At.optional() }),
+  description:
+    "Read a memory page and its ordered live notes, optionally as of journal position at (default 20 items; pass cursor for more).",
+  input: z.object({
+    ...Named,
+    page: PageName.describe("Page slug identifier"),
+    item: PageItemId.optional().describe("Read one specific item placement id"),
+    at: At.optional().describe("Read page state as of this journal sequence"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max page items returned (default 20, max 100)"),
+    cursor: Cursor.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
   output: PageView,
 });
 
 export const memoryPageList = actionRef("memory.page.list", {
-  description:
-    "Lists page metadata by name: the title, project, revision and author of the latest change. With `project`, lists pages of that project and general pages.",
-  input: z.object({ ...Named, project: Project.optional() }),
-  output: z.object({ memory: MemoryName, pages: z.array(PageSummary) }),
+  description: "List memory pages with title, project, and revision (default limit 20; filter by project).",
+  input: z.object({
+    ...Named,
+    project: Project.optional().describe("Include pages for this project plus general pages"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max pages per page (default 20, max 100)"),
+    cursor: Cursor.optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    memory: MemoryName,
+    pages: z.array(PageSummary),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const memorySearch = actionRef("memory.search", {
   description:
-    "Searches a memory by words: the notes that hold, the pages and the digests of attached sessions, best first. With `project`, only what holds for that project and in general. Words match whole or as the start of a longer word; nothing leaves the host.",
+    "Search live memory notes, pages, and attached session digests by word/prefix relevance (default limit 10, max 50).",
   input: z.object({
     ...Named,
-    query: z.string().min(1).max(500),
-    project: Project.optional(),
-    limit: z.number().int().positive().max(50).default(10),
-    at: At.optional(),
+    query: z.string().min(1).max(500).describe("Search keywords or prefixes"),
+    project: Project.optional().describe("Restrict to project plus general items"),
+    kind: z.enum(["note", "page", "session"]).optional().describe('Filter hits by kind ("note", "page", or "session")'),
+    about: NoteAbout.optional().describe('Filter note hits by scope ("owner" or "work")'),
+    limit: z.number().int().min(1).max(50).optional().describe("Max hits returned (default 10, max 50)"),
+    at: At.optional().describe("Search memory snapshot as of this journal sequence"),
   }),
   output: z.object({ memory: MemoryName, hits: z.array(SearchHit) }),
 });
 
 export const memoryLift = actionRef("memory.lift", {
-  description: "Lifts a note into the top layer of its memory: it is shown first, in the agent's briefing. Consolidation will not drop it.",
-  input: z.object({ ...Named, note: NoteId }),
+  description: "Pin a memory note into the top briefing layer so consolidation never drops it.",
+  input: z.object({
+    ...Named,
+    note: NoteId.describe("Note id (note-...) to pin"),
+  }),
   output: z.object({ note: NoteId, top: z.boolean() }),
 });
 
 export const memoryDrop = actionRef("memory.drop", {
-  description:
-    "Drops a note from the top layer: it is no longer shown first, but still holds and is found by a search. Consolidation will not lift it again.",
-  input: z.object({ ...Named, note: NoteId }),
+  description: "Remove a memory note from the top briefing layer while keeping it searchable.",
+  input: z.object({
+    ...Named,
+    note: NoteId.describe("Note id (note-...) to unpin from top layer"),
+  }),
   output: z.object({ note: NoteId, top: z.boolean() }),
 });
 
 export const memoryTop = actionRef("memory.top", {
   description:
-    "The top layer of a memory for a project: the notes shown first, about the owner, for the project and in general, within the size the module allows.",
-  input: z.object({ ...Named, project: Project.optional() }),
-  output: z.object({ memory: MemoryName, text: z.string(), notes: z.array(NoteId), left: z.number().int().nonnegative() }),
+    "Read the top-layer memory briefing text for a project (bounded to 4000 chars; pass includeNotes for note ids).",
+  input: z.object({
+    ...Named,
+    project: Project.optional().describe("Project scope for top-layer selection"),
+    includeNotes: z.boolean().optional().describe("Include array of note ids shown in text"),
+  }),
+  output: z.object({
+    memory: MemoryName,
+    text: z.string(),
+    notes: z.array(NoteId).optional(),
+    left: z.number().int().nonnegative(),
+  }),
 });
 
 /**
@@ -311,8 +430,9 @@ export const ContextItem = z.object({
   text: z.string(),
   about: NoteAbout,
   project: Directory.optional(),
-  /** What backs it: told only to the memory's own agent and to the owner. */
+  /** What backs it: told only to the memory's own agent and to the owner when requested with includeDetail. */
   detail: z.string().optional(),
+  hasDetail: z.literal(true).optional(),
   confirmed: z.boolean(),
   source: SourceRef,
 });
@@ -335,16 +455,16 @@ export type Withheld = z.output<typeof Withheld>;
 
 export const memoryContext = actionRef("memory.context", {
   description:
-    "Asks a memory for context: what it holds that bears on `query`, for an addressee and a purpose. Another agent is told only the conclusions with whom they are about and where they hold, never what backs them; a project's notes go to that project's agents and are not named to any other; the limit counts only the conclusions the addressee may be told; a note about the owner leaves only once the owner said yes for that addressee and purpose, and he is asked unless the request is read at a position (`at`), which asks nobody. Every conclusion carries its source: the memory's address, the note and the position of the journal; give `at` to read the memory as it stood then.",
+    "Query a memory for shareable conclusions matching query and purpose, enforcing project isolation and owner-consent rules (default limit 5).",
   input: z.object({
-    memory: MemoryName,
-    query: z.string().min(1).max(500),
-    purpose: z.string().min(1).max(500),
-    /** Whom the context is for. A caller bound to an address asks for itself; a handler names the addressee. */
-    for: Address.optional(),
-    project: Project.optional(),
-    limit: z.number().int().positive().max(20).default(5),
-    at: At.optional(),
+    memory: MemoryName.describe("Target memory name to ask"),
+    query: z.string().min(1).max(500).describe("Topic or question keywords"),
+    purpose: z.string().min(1).max(500).describe("Reason for requesting context (shown in consent checks)"),
+    for: Address.optional().describe("Addressee receiving context (defaults to caller)"),
+    project: Project.optional().describe("Project context filter"),
+    includeDetail: z.boolean().optional().describe("Include backing detail when caller owns the memory"),
+    limit: z.number().int().min(1).max(20).optional().describe("Max allowed conclusions returned (default 5, max 20)"),
+    at: At.optional().describe("Read non-interactively at journal sequence without asking owner"),
   }),
   output: z.object({
     memory: z.object({ kind: z.literal("agent"), id: MemoryName }),
@@ -353,25 +473,48 @@ export const memoryContext = actionRef("memory.context", {
     at: z.number().int().nonnegative(),
     items: z.array(ContextItem),
     withheld: z.array(Withheld),
+    withheldCount: z.number().int().nonnegative().optional(),
   }),
 });
 
 export const memoryShare = actionRef("memory.share", {
   description:
-    "The owner says whether a note about him may leave a memory for an address, without being asked. Only the owner may; his word holds for the note as it is now, and for the `purpose` he names, or for every purpose when he names none.",
-  input: z.object({ memory: MemoryName, note: NoteId, for: Address, purpose: z.string().min(1).max(500).optional(), allowed: z.boolean() }),
+    "Grant or revoke standing permission to share an owner-scoped note with an addressee and optional purpose (owner only).",
+  input: z.object({
+    memory: MemoryName.describe("Memory name holding the note"),
+    note: NoteId.describe("Owner-scoped note id (note-...)"),
+    for: Address.describe("Recipient address covered by rule"),
+    purpose: z.string().min(1).max(500).optional().describe("Specific purpose string (omit to cover all purposes)"),
+    allowed: z.boolean().describe("True to allow sharing without prompt, false to revoke"),
+  }),
   output: z.object({ note: NoteId, allowed: z.boolean() }),
 });
 
+export const ConsolidationCounts = z.object({
+  merged: z.number().int().nonnegative(),
+  lifted: z.number().int().nonnegative(),
+  dropped: z.number().int().nonnegative(),
+  retired: z.number().int().nonnegative(),
+});
+export type ConsolidationCounts = z.output<typeof ConsolidationCounts>;
+
 export const memoryConsolidate = actionRef("memory.consolidate", {
   description:
-    "Consolidates a memory: merges notes that say the same, lifts into the top layer the notes the owner confirmed or that have enough sources, drops the weakest from a part of the top layer grown too long, and retires notes that went stale unconfirmed or do not fit. Notes placed by hand are left where they are.",
-  input: z.object({ ...Named }),
+    "Merge duplicate notes, promote confirmed or corroborated notes to top layer, and retire stale unconfirmed notes.",
+  input: z.object({
+    ...Named,
+    section: z.enum(["merged", "lifted", "dropped", "retired"]).optional().describe('Paginate "merged", "lifted", "dropped", or "retired" ids'),
+    limit: z.number().int().min(1).max(100).optional().describe("Max ids per section page (default 10, max 100)"),
+    cursor: Cursor.optional().describe("Pagination cursor for stored consolidation receipt"),
+  }),
   output: z.object({
     memory: MemoryName,
+    counts: ConsolidationCounts.optional(),
     merged: z.array(z.object({ note: NoteId, into: NoteId })),
     lifted: z.array(NoteId),
     dropped: z.array(NoteId),
     retired: z.array(NoteId),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });

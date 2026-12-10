@@ -14,11 +14,11 @@
 
 import { Address, actionRef, queryOf, record } from "@niwa-labs/core";
 import type { TypeQuery } from "@niwa-labs/core";
-import { BriefingSectionInput, BriefingSectionOutput } from "@niwa-labs/agent/records";
 import { QuestionName, RequestId } from "@niwa-labs/requests/records";
 import { z } from "zod";
 
 import {
+  AgentName,
   CommitmentBasis,
   CommitmentEntity,
   CommitmentId,
@@ -134,7 +134,22 @@ export const CONFIRM_QUESTION: QuestionName = QuestionName.parse("commitment.con
 
 /** The section of an agent's briefing: the commitments delivered to it or made by it that have not ended. */
 export const commitmentBriefing = actionRef("commitment.briefing", {
-  description: "The open commitments of an agent, one line each: the ones delivered to it and the ones it made.",
-  input: BriefingSectionInput,
-  output: BriefingSectionOutput,
+  description: "Build an agent's briefing section of overdue and upcoming open commitments.",
+  input: z.object({
+    agent: AgentName.describe("Agent name"),
+    budget: z
+      .number()
+      .int()
+      .min(256)
+      .max(8_000)
+      .optional()
+      .describe("Max briefing budget in tokens (default 2000, max 8000)"),
+    limit: z.number().int().min(1).max(20).optional().describe("Max commitments to include (default 5, max 20)"),
+  }),
+  output: z.object({
+    text: z.string(),
+    truncated: z.literal(true).optional(),
+    omitted: z.number().int().positive().optional(),
+    total: z.number().int().nonnegative().optional(),
+  }),
 });

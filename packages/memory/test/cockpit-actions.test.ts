@@ -20,7 +20,7 @@ test("a note about the owner that another agent wanted is a question waiting for
   await host.as(bob, "memory.context", { memory: "rin", query: "leave May", purpose: "to plan the week" });
   await until(host, "request.created");
 
-  const { requests } = await host.as<{ requests: Parameters<typeof shareQuestions>[0] }>(owner, "request.open", {});
+  const { requests } = await host.as<{ requests: Parameters<typeof shareQuestions>[0] }>(owner, "request.open", { includeInput: true });
   const found = shareQuestions(requests, "rin");
   expect(found).toHaveLength(1);
   expect(found[0]?.title).toBe("May agent bob be told what agent rin remembers about you?");

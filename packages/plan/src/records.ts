@@ -83,16 +83,32 @@ export function planRevised(of: string, rev?: number): TypeQuery<PlanRevisedData
 /** The record types the plan plugin declares. */
 export const PLAN_TYPES = [PlanRevised, PlanUnchanged] as const;
 
+/** One step of a plan as returned by `plan.get`. */
+export const PlanViewItem = z.object({
+  id: z.string().trim().min(1),
+  text: z.string().trim().min(1),
+  textTruncated: z.literal(true).optional(),
+  state: ItemState,
+  note: z.string().trim().min(1).optional(),
+  noteTruncated: z.literal(true).optional(),
+});
+export type PlanViewItem = z.infer<typeof PlanViewItem>;
+
 /** A plan at one revision, as `plan.get` shows it. */
 export const PlanView = z.object({
   of: PlanSubject,
   rev: z.number().int().positive(),
   goal: z.string().optional(),
-  items: PlanItems,
+  items: z.array(PlanViewItem),
+  openCount: z.number().int().nonnegative(),
+  doneCount: z.number().int().nonnegative(),
+  droppedCount: z.number().int().nonnegative(),
   /** How many revisions the plan has had, the latest included. */
   revisions: z.number().int().positive(),
   /** When this revision was written, in milliseconds since the epoch. */
   at: z.number().int().nonnegative(),
+  nextCursor: z.string().min(1).optional(),
+  hasMore: z.literal(true).optional(),
 });
 export type PlanView = z.infer<typeof PlanView>;
 
@@ -101,6 +117,7 @@ export const PlanSummary = z.object({
   of: PlanSubject,
   rev: z.number().int().positive(),
   goal: z.string().optional(),
+  goalTruncated: z.literal(true).optional(),
   /** How many items the latest revision has, and how many of them are decisions still ahead. */
   items: z.number().int().nonnegative(),
   open: z.number().int().nonnegative(),
@@ -118,30 +135,43 @@ export function planTarget(of: string): string {
 
 export const planSet = actionRef("plan.set", {
   description:
-    "Write a revision of the plan of `of`: its goal and the whole list of items, each with a state (`open` is a decision still ahead). " +
-    "The revision is numbered by the plan, one after the last. Items equal to the latest revision return it without creating a revision. " +
-    "Give `expect` the revision you based the change on to refuse it when someone revised the plan since.",
+    "Write a numbered revision of a subject's plan goal and full checklist items with optional optimistic revision check.",
   input: z.object({
-    of: PlanSubject,
-    goal: z.string().trim().min(1).optional(),
-    items: PlanItems,
-    expect: z.number().int().nonnegative().optional(),
+    of: PlanSubject.describe("Plan subject key (e.g. PR or run subject)"),
+    goal: z.string().trim().min(1).optional().describe("High-level goal summary"),
+    items: PlanItems.describe("Complete ordered checklist items ([{ id, text, state, note? }])"),
+    expect: z.number().int().nonnegative().optional().describe("Expected current revision number for optimistic concurrency"),
   }),
   output: z.object({ of: PlanSubject, rev: z.number().int().positive(), revised: z.boolean() }),
   target: (input) => planTarget(input.of),
 });
 
 export const planGet = actionRef("plan.get", {
-  description: "Read the plan of `of`: its latest revision, or the one asked for with `rev`.",
-  input: z.object({ of: PlanSubject, rev: z.number().int().positive().optional() }),
+  description:
+    "Read a subject's plan goal and checklist items at the latest or specified revision (default 20 items; filter by state or cursor).",
+  input: z.object({
+    of: PlanSubject.describe("Plan subject key"),
+    rev: z.number().int().positive().optional().describe("Specific revision number (defaults to latest)"),
+    state: ItemState.optional().describe("Filter checklist items by item state"),
+    detail: z.enum(["summary", "full"]).optional().describe("Item detail level (\"summary\" default or \"full\")"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max items per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
   output: PlanView,
   target: (input) => planTarget(input.of),
 });
 
 export const planList = actionRef("plan.list", {
   description:
-    "List the plans: what each is of, its latest revision and how many of its items are decisions still ahead. " +
-    "`open: true` keeps the plans that have at least one.",
-  input: z.object({ open: z.boolean().optional() }),
-  output: z.object({ plans: z.array(PlanSummary) }),
+    "List plan summaries with latest revision and open item counts (default limit 20; pass open=true/false to filter).",
+  input: z.object({
+    open: z.boolean().optional().describe("Filter to plans with open items (true) or none (false)"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max plans per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    plans: z.array(PlanSummary),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });

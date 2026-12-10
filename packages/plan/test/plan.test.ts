@@ -328,3 +328,109 @@ test("an unchanged plan returns its original revision after another writer revis
     expect(await probe.get({ of: "p" })).toMatchObject({ rev: 2 });
   });
 });
+
+test("plan.list fixes open=false, sorts newest-first (at DESC, of ASC), previews long goal, and paginates", async () => {
+  const home = await tempHome();
+  const clock = testClock(1_000_000);
+  const niwa = createNiwa({ home: home.path, clock });
+  try {
+    niwa.use(plan());
+    await niwa.serve();
+
+    const longGoal = "G".repeat(300);
+    await niwa.call(planSet, { of: "alpha", goal: longGoal, items: [build] });
+    await clock.advance(1_000);
+    await niwa.call(planSet, { of: "beta", items: [decide] });
+    await clock.advance(1_000);
+    await niwa.call(planSet, { of: "gamma", items: [{ ...build, state: "done" }] });
+    // Same timestamp tie-break: of ASC ("delta" < "zeta")
+    await clock.advance(1_000);
+    await niwa.call(planSet, { of: "zeta", items: [decide] });
+    await niwa.call(planSet, { of: "delta", items: [build] });
+
+    const page1 = await niwa.call(planList, { limit: 3 });
+    expect(page1.plans.map((p) => p.of)).toEqual(["delta", "zeta", "gamma"]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeDefined();
+
+    const page2 = await niwa.call(planList, { limit: 3, cursor: page1.nextCursor });
+    expect(page2.plans.map((p) => p.of)).toEqual(["beta", "alpha"]);
+    expect(page2.hasMore).toBeUndefined();
+    expect(page2.nextCursor).toBeUndefined();
+
+    const alpha = page2.plans.find((p) => p.of === "alpha");
+    expect(alpha?.goalTruncated).toBe(true);
+    expect(Array.from(alpha!.goal!).length).toBeLessThanOrEqual(240);
+
+    // open: true vs open: false vs undefined
+    expect((await niwa.call(planList, { open: true })).plans.map((p) => p.of)).toEqual(["zeta", "beta"]);
+    expect((await niwa.call(planList, { open: false })).plans.map((p) => p.of)).toEqual(["delta", "gamma", "alpha"]);
+
+    // Reject invalid/mismatched cursor and bad limits.
+    await expect(niwa.call(planList, { cursor: page1.nextCursor, open: true })).rejects.toThrow();
+    await expect(niwa.call(planList, { cursor: "invalid" })).rejects.toThrow();
+    await expect(niwa.call(planList, { limit: 0 })).rejects.toThrow();
+    await expect(niwa.call(planList, { limit: 101 })).rejects.toThrow();
+  } finally {
+    await niwa.close();
+    await home.cleanup();
+  }
+});
+
+test("plan.get pins rev across cursor pages, preserves document order, reports counts, and filters by state", async () => {
+  await withPlans(async (niwa) => {
+    const longNote = "N".repeat(300);
+    const items: PlanItem[] = [
+      { id: "i1", text: "First", state: "open", note: longNote },
+      { id: "i2", text: "Second", state: "done" },
+      { id: "i3", text: "Third", state: "dropped" },
+      { id: "i4", text: "Fourth", state: "open" },
+      { id: "i5", text: "Fifth", state: "planned" },
+    ];
+    await niwa.call(planSet, { of: "big", goal: "Big plan", items });
+
+    const page1 = await niwa.call(planGet, { of: "big", limit: 2 });
+    expect(page1.rev).toBe(1);
+    expect(page1.openCount).toBe(2);
+    expect(page1.doneCount).toBe(1);
+    expect(page1.droppedCount).toBe(1);
+    expect(page1.items.map((i) => i.id)).toEqual(["i1", "i2"]);
+    expect(page1.items[0]?.noteTruncated).toBe(true);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeDefined();
+
+    // Write rev 2 while caller is paging rev 1: cursor stays pinned to rev 1!
+    await niwa.call(planSet, { of: "big", goal: "Revised", items: [{ id: "only", text: "Replaced", state: "done" }] });
+
+    const page2 = await niwa.call(planGet, { of: "big", limit: 2, cursor: page1.nextCursor });
+    expect(page2.rev).toBe(1);
+    expect(page2.items.map((i) => i.id)).toEqual(["i3", "i4"]);
+    expect(page2.hasMore).toBe(true);
+
+    const page3 = await niwa.call(planGet, { of: "big", limit: 2, cursor: page2.nextCursor });
+    expect(page3.rev).toBe(1);
+    expect(page3.items.map((i) => i.id)).toEqual(["i5"]);
+    expect(page3.hasMore).toBeUndefined();
+    expect(page3.nextCursor).toBeUndefined();
+
+    // Explicit rev mismatch with cursor is rejected.
+    await expect(niwa.call(planGet, { of: "big", rev: 2, cursor: page1.nextCursor })).rejects.toThrow();
+
+    // state filter + detail: "full"
+    const openOnly = await niwa.call(planGet, { of: "big", rev: 1, state: "open", detail: "full" });
+    expect(openOnly.items.map((i) => i.id)).toEqual(["i1", "i4"]);
+    expect(openOnly.items[0]?.note).toBe(longNote);
+    expect(openOnly.items[0]?.noteTruncated).toBeUndefined();
+    expect(openOnly.openCount).toBe(2);
+    expect(openOnly.doneCount).toBe(1);
+    expect(openOnly.droppedCount).toBe(1);
+
+    // Strict limits
+    await expect(niwa.call(planGet, { of: "big", limit: 0 })).rejects.toThrow();
+    await expect(niwa.call(planGet, { of: "big", limit: 101 })).rejects.toThrow();
+  });
+});
+
+test("plan plugin declares its summary", () => {
+  expect(plan().summary).toBe("Versioned plans, goals, and checklist items");
+});

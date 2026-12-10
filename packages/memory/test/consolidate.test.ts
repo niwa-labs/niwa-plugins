@@ -11,7 +11,14 @@ import type { MemoryHost } from "./fixtures/host.ts";
 
 afterEach(closeAll);
 
-type Plan = { memory: string; merged: Array<{ note: string; into: string }>; lifted: string[]; dropped: string[]; retired: string[] };
+type Plan = {
+  memory: string;
+  counts?: { merged: number; lifted: number; dropped: number; retired: number };
+  merged: Array<{ note: string; into: string }>;
+  lifted: string[];
+  dropped: string[];
+  retired: string[];
+};
 type View = { note: string; status: string; top: boolean; sources: number; confirmed: boolean };
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -58,9 +65,16 @@ test("a note is lifted once the owner confirmed it or it has enough sources; one
   expect(plan.lifted.sort()).toEqual([told, confirmed].sort());
   expect(await view(host, twice)).toMatchObject({ top: false });
   expect(await view(host, kept)).toMatchObject({ top: false });
-  expect((await host.as<{ notes: string[] }>(rin, "memory.top", {})).notes.sort()).toEqual([told, confirmed].sort());
+  expect((await host.as<{ notes: string[] }>(rin, "memory.top", { includeNotes: true })).notes.sort()).toEqual([told, confirmed].sort());
   // Consolidated again, nothing more is to be done.
-  expect(await host.as<Plan>(rin, "memory.consolidate", {})).toEqual({ memory: "rin", merged: [], lifted: [], dropped: [], retired: [] });
+  expect(await host.as<Plan>(rin, "memory.consolidate", {})).toEqual({
+    memory: "rin",
+    counts: { merged: 0, lifted: 0, dropped: 0, retired: 0 },
+    merged: [],
+    lifted: [],
+    dropped: [],
+    retired: [],
+  });
 });
 
 test("a part of the top layer grown too long keeps its strongest notes, and never drops one lifted by hand", async () => {
@@ -76,7 +90,7 @@ test("a part of the top layer grown too long keeps its strongest notes, and neve
   const plan = await host.as<Plan>(rin, "memory.consolidate", {});
   expect(plan.lifted).toEqual([strong]);
   expect(plan.dropped).toEqual([weak]);
-  expect((await host.as<{ notes: string[] }>(rin, "memory.top", {})).notes.sort()).toEqual([byHand, strong].sort());
+  expect((await host.as<{ notes: string[] }>(rin, "memory.top", { includeNotes: true })).notes.sort()).toEqual([byHand, strong].sort());
   // A note that would not fit is not lifted to be dropped at once.
   const weaker = await noted(host, "Weakest note with sources.", { source: session(8) });
   for (const n of [9, 10]) await noted(host, "Weakest note with sources.", { source: session(n) });
@@ -147,7 +161,7 @@ test("a corrected note stands on its new text alone: the sources of the old one 
   await host.as(rin, "memory.correct", { note, text: "Deploys need no review." });
   expect(await view(host, note)).toMatchObject({ top: false, sources: 1, confirmed: false, revision: 2, by: rin, source: { kind: "inferred" } });
   expect(await host.as<Plan>(rin, "memory.consolidate", {})).toMatchObject({ lifted: [] });
-  expect((await host.as<{ notes: string[] }>(rin, "memory.top", {})).notes).toEqual([]);
+  expect((await host.as<{ notes: string[] }>(rin, "memory.top", { includeNotes: true })).notes).toEqual([]);
   // The new text earns its own sources.
   for (const n of [4, 5]) await noted(host, "Deploys need no review.", { source: session(n) });
   expect(await view(host, note)).toMatchObject({ sources: 3 });

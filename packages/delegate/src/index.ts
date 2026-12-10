@@ -13,7 +13,7 @@
  * `delegate_forwards`) alongside emitted journal records.
  */
 
-import { and, asc, desc, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import {
   DeniedError,
@@ -24,6 +24,9 @@ import {
   action,
   actionRef,
   answerMismatch,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
   issueId,
   pickedOptions,
   recordId,
@@ -498,6 +501,7 @@ export function delegate(opts: DelegateOptions): Plugin {
 
     const delegateRecordRef = actionRef("delegate._record", {
       description: "Internal atomic recorder for delegate handlers.",
+      internal: true,
       input: z.discriminatedUnion("kind", [
         z.object({ kind: z.literal("forward"), data: RequestForwarded.schema }),
         z.object({ kind: z.literal("handling"), data: HandlingStarted.schema }),
@@ -665,7 +669,7 @@ export function delegate(opts: DelegateOptions): Plugin {
         const answer = ContextAnswer.safeParse(outcome.value);
         if (!answer.success) continue;
         items.push(...answer.data.items);
-        withheld += answer.data.withheld.length;
+        withheld += answer.data.withheldCount ?? answer.data.withheld?.length ?? 0;
       }
       return { items, withheld };
     };
@@ -963,34 +967,106 @@ export function delegate(opts: DelegateOptions): Plugin {
       }),
     );
 
+    const DECISION_LIST_CURSOR_KEY = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+
     api.action(
       action(delegateDecisionList, {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
         run: (input) => {
+          if (input.id !== undefined && input.cursor !== undefined) {
+            throw new ValidationError("id and cursor cannot be combined");
+          }
+          if (input.id !== undefined) {
+            if (!api.db.open) throw new UnknownId(input.id, "decision");
+            const resolvedId = resolveDecisionId(input.id);
+            const row = api.db.client
+              .select()
+              .from(delegateDecisionsTable)
+              .where(eq(delegateDecisionsTable.id, resolvedId))
+              .get();
+            if (row === undefined) throw new UnknownId(input.id, "decision");
+            return {
+              items: [
+                {
+                  id: row.id as DecisionId,
+                  description: row.description as EntityDescription,
+                  area: row.area,
+                  kind: row.kind as DecisionKind,
+                  request: row.request as RequestId,
+                  ...(row.revoked !== 0 ? { revoked: true as const } : {}),
+                  question: row.question,
+                  answer: JSON.parse(row.answerJson) as Answer,
+                  grounds: JSON.parse(row.groundsJson) as string[],
+                  ...(row.byJson === null ? {} : { by: JSON.parse(row.byJson) as Address }),
+                  madeSeq: row.madeSeq,
+                  ...(row.revokedSeq === null ? {} : { revokedSeq: row.revokedSeq }),
+                  ...(row.revokedByJson === null ? {} : { revokedBy: JSON.parse(row.revokedByJson) as Address }),
+                  ...(row.revokedReason === null ? {} : { revokedReason: row.revokedReason }),
+                },
+              ],
+            };
+          }
           if (!api.db.open) return { items: [] };
+          const pageLimit = input.limit ?? 20;
+          const includeRevoked = input.includeRevoked ?? false;
+          const filterHash = hashCursorFilter({
+            area: input.area ?? null,
+            kind: input.kind ?? null,
+            includeRevoked,
+          });
+          const beforeCursor =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: "delegate.decision.list",
+                  filterHash,
+                  keySchema: DECISION_LIST_CURSOR_KEY,
+                }).key;
           const conditions = [];
           if (input.area !== undefined) conditions.push(eq(delegateDecisionsTable.area, input.area));
           if (input.kind !== undefined) conditions.push(eq(delegateDecisionsTable.kind, input.kind));
-          const rows =
+          if (!includeRevoked) conditions.push(eq(delegateDecisionsTable.revoked, 0));
+          if (beforeCursor !== undefined) {
+            conditions.push(
+              or(
+                lt(delegateDecisionsTable.madeSeq, beforeCursor[0]),
+                and(eq(delegateDecisionsTable.madeSeq, beforeCursor[0]), lt(delegateDecisionsTable.id, beforeCursor[1])),
+              )!,
+            );
+          }
+          const query = api.db.client.select().from(delegateDecisionsTable);
+          const rows = (
             conditions.length === 0
-              ? api.db.client.select().from(delegateDecisionsTable).orderBy(asc(delegateDecisionsTable.madeSeq)).all()
-              : api.db.client
-                  .select()
-                  .from(delegateDecisionsTable)
-                  .where(conditions.length === 1 ? conditions[0]! : and(...conditions))
-                  .orderBy(asc(delegateDecisionsTable.madeSeq))
-                  .all();
+              ? query
+              : query.where(conditions.length === 1 ? conditions[0]! : and(...conditions))
+          )
+            .orderBy(desc(delegateDecisionsTable.madeSeq), desc(delegateDecisionsTable.id))
+            .limit(pageLimit + 1)
+            .all();
+          const hasMore = rows.length > pageLimit;
+          const page = rows.slice(0, pageLimit);
+          const last = page.at(-1);
           return {
-            items: rows.map((row) => ({
+            items: page.map((row) => ({
               id: row.id as DecisionId,
               description: row.description as EntityDescription,
               area: row.area,
               kind: row.kind as DecisionKind,
               request: row.request as RequestId,
-              revoked: row.revoked !== 0,
+              ...(row.revoked !== 0 ? { revoked: true as const } : {}),
             })),
+            ...(hasMore && last !== undefined
+              ? {
+                  nextCursor: encodeCursor({
+                    a: "delegate.decision.list",
+                    f: filterHash,
+                    k: [last.madeSeq, last.id],
+                  }),
+                  hasMore: true as const,
+                }
+              : {}),
           };
         },
       }),
@@ -1011,5 +1087,5 @@ export function delegate(opts: DelegateOptions): Plugin {
       }
       return { decisions, revoked };
     });
-  });
+  }, { summary: "Delegated request decisions, policy recall, and revocations" });
 }

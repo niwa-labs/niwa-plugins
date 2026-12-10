@@ -27,14 +27,16 @@ export function standing(note: NoteView, reader: Reader, share: ShareState | und
   return note.about === "owner" && share !== "allowed" ? "private" : "told";
 }
 
-/** What a context answer tells of a note: the conclusion and where it holds; what backs it only to its own readers. */
-export function conclusion(note: NoteView, reader: Reader): ContextItem {
+/** What a context answer tells of a note: the conclusion and where it holds; what backs it only to its own readers when requested. */
+export function conclusion(note: NoteView, reader: Reader, includeDetail = false): ContextItem {
+  const hasDetail = reader.kind === "home" && note.detail !== undefined;
   return {
     note: note.note,
     text: note.text,
     about: note.about,
     ...(note.project === undefined ? {} : { project: note.project }),
-    ...(reader.kind === "home" && note.detail !== undefined ? { detail: note.detail } : {}),
+    ...(hasDetail && includeDetail ? { detail: note.detail } : {}),
+    ...(hasDetail && !includeDetail ? { hasDetail: true as const } : {}),
     confirmed: note.confirmed,
     source: { owner: { kind: "agent", id: note.memory }, note: note.note, seq: note.seq },
   };

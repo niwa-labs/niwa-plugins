@@ -21,7 +21,7 @@ import {
   triageList,
 } from "../src/index.ts";
 import { parseVerdictValue } from "../src/agent.ts";
-import type { TriageVerdict } from "../src/index.ts";
+import type { TriageId, TriageVerdict } from "../src/index.ts";
 
 const START = 1_700_000_000_000;
 const TARGET_REF = "ncode-flash sess-001";
@@ -238,21 +238,25 @@ test("Tier 1 classifies open owner request at zero token cost", async () => {
       from: { kind: "session", harness: "ncode-flash", id: "sess-001" },
     });
 
-    // Also verifies resolving by Niwa session id (`s-aaaaaa`).
+    // Also verifies resolving by Niwa session id (`s-aaaaaa`) and compact default receipt.
     const report = await niwa.call(triageAnalyze, { subject: "s-aaaaaa" });
     expect(report.tier).toBe("deterministic");
     expect(report.subject).toBe(TARGET_SUBJECT);
     expect(report.verdict.category).toBe("waiting-human");
-    expect(report.verdict.recommendedAction).toBe("wait-for-owner");
     expect(report.verdict.confidence).toBe("high");
+    expect(report.verdict.evidence).toBeUndefined();
+    expect(report.verdict.recommendedAction).toBeUndefined();
     expect(mock.starts).toHaveLength(0);
 
     const listed = await niwa.call(triageList, { subject: "s-aaaaaa" });
     expect(listed.reports).toHaveLength(1);
     expect(listed.reports[0]?.id).toBe(report.id);
+    expect(listed.reports[0]?.verdict.evidence).toBeUndefined();
+    expect(listed.reports[0]?.verdict.suggestedFix).toBeUndefined();
 
     const fetched = await niwa.call(triageGet, { id: report.id });
     expect(fetched.id).toBe(report.id);
+    expect(fetched.verdict.recommendedAction).toBe("wait-for-owner");
   });
 });
 
@@ -269,11 +273,11 @@ test("Tier 1 classifies sandbox denial hints and box-refused failures", async ()
       hints: [{ kind: "path-denied", path: "/etc/secret-config" }],
     });
 
-    const report = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT });
+    const report = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, includeReport: true });
     expect(report.tier).toBe("deterministic");
     expect(report.verdict.category).toBe("box-denied");
     expect(report.verdict.recommendedAction).toBe("widen-box");
-    expect(report.verdict.evidence.join(" ")).toContain("/etc/secret-config");
+    expect(report.verdict.evidence?.join(" ")).toContain("/etc/secret-config");
     expect(mock.starts).toHaveLength(0);
   });
 });
@@ -288,7 +292,7 @@ test("Tier 1 classifies structured TurnFailure categories deterministically", as
       failure: { kind: "rate-limit", detail: "HTTP 429", retryAfterMs: 30_000 },
     });
 
-    const rate = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT });
+    const rate = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, includeReport: true });
     expect(rate.tier).toBe("deterministic");
     expect(rate.verdict.category).toBe("rate-limited");
     expect(rate.verdict.recommendedAction).toBe("retry");
@@ -300,7 +304,7 @@ test("Tier 1 classifies structured TurnFailure categories deterministically", as
       failure: { kind: "quota", detail: "plan quota exceeded" },
     });
 
-    const quota = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT });
+    const quota = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, includeReport: true });
     expect(quota.tier).toBe("deterministic");
     expect(quota.verdict.category).toBe("auth-or-quota");
     expect(quota.verdict.recommendedAction).toBe("switch-harness-or-model");
@@ -315,7 +319,7 @@ test("Tier 2 escalates grey-zone silent stall with niwa-only read-only tools and
     await niwa.emit(FixtureActivity, { session: TARGET_REF, tool: "Bash" });
     await niwa.emit(WatchStuck, { subject: TARGET_SUBJECT, since: START + 600_000, last: START, kind: "silent" });
 
-    const report = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "auto" });
+    const report = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "auto", includeReport: true });
     expect(report.tier).toBe("agent");
     expect(report.harness).toBe("ncode-flash");
     expect(report.triageSession).toBe("s-000001");
@@ -349,7 +353,7 @@ test("Tier 2 failure falls back gracefully in auto mode, throws in agent mode, a
     await niwa.emit(FixtureTurnStarted, { session: TARGET_REF, turn: 1 });
     mock.setResult({ status: "timed-out" });
 
-    const fallback = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "auto" });
+    const fallback = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "auto", includeReport: true });
     expect(fallback.tier).toBe("deterministic");
     expect(fallback.verdict.category).toBe("silent-stall");
     expect(fallback.escalationNote).toContain("timed-out");
@@ -417,13 +421,13 @@ test("Tier 1 classifies paused workflow run with deadline and shielded-cancel", 
     await niwa.emit(FixtureRunStarted, { run: TARGET_RUN, file: "deploy.ts" });
     await niwa.emit(FixtureRunPauseRequested, { run: TARGET_RUN, kind: "deadline" });
 
-    const deadlineReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN });
+    const deadlineReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN, includeReport: true });
     expect(deadlineReport.tier).toBe("deterministic");
     expect(deadlineReport.verdict.category).toBe("waiting-human");
     expect(deadlineReport.verdict.recommendedAction).toBe("wait-for-owner");
 
     await niwa.emit(WatchStuck, { subject: TARGET_RUN_SUBJECT, since: START + 60_000, last: START, kind: "shielded-cancel" });
-    const shieldReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN_SUBJECT });
+    const shieldReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN_SUBJECT, includeReport: true });
     expect(shieldReport.tier).toBe("deterministic");
     expect(shieldReport.verdict.category).toBe("shielded-cancel");
     expect(shieldReport.verdict.recommendedAction).toBe("cancel");
@@ -457,7 +461,7 @@ test("Tier 1 clears stale watch.stuck flag once session.ended is recorded", asyn
     await niwa.emit(WatchStuck, { subject: TARGET_SUBJECT, since: START + 600_000, last: START, kind: "silent" });
     await niwa.emit(FixtureSessionEnded, { session: TARGET_REF, reason: "manual stop" });
 
-    const report = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "auto" });
+    const report = await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "auto", includeReport: true });
     expect(report.tier).toBe("deterministic");
     expect(report.verdict.category).toBe("recovered");
     expect(report.verdict.recommendedAction).toBe("none");
@@ -485,16 +489,90 @@ test("Tier 1 reads workflow.step.* errors for paused runs and clears pause after
     });
     await niwa.emit(RunPaused, { run: TARGET_RUN as never, reason: "step failed", key: "build", choices: ["retry", "skip", "cancel"] });
 
-    const pausedReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN, mode: "deterministic" });
+    const pausedReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN, mode: "deterministic", includeReport: true });
     expect(pausedReport.verdict.category).toBe("workflow-error");
     expect(pausedReport.verdict.evidence).toContain("step error: build: sandbox blocked path /etc/secret");
 
     await niwa.emit(FixtureStepResolved, { run: TARGET_RUN, key: "build", attempt: 1, choice: "retry" });
-    const resumedReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN, mode: "deterministic" });
+    const resumedReport = await niwa.call(triageAnalyze, { subject: TARGET_RUN, mode: "deterministic", includeReport: true });
     expect(resumedReport.verdict.category).toBe("unknown");
     expect(resumedReport.verdict.evidence).toContain("step build: proc.run");
     expect(resumedReport.verdict.evidence).toContain("pause resolved (retry)");
     expect(mock.starts).toHaveLength(0);
   });
+});
+
+test("triage.list supports newest-first cursor pagination, summary truncation, trigger/since filters, and strict limits", async () => {
+  const longSummary = "A".repeat(320);
+  await withRig(
+    triage({ harness: "ncode-flash", auto: false }),
+    async ({ niwa, clock }) => {
+      await niwa.emit(FixtureSessionStarted, { session: TARGET_REF, id: "s-page01" });
+      await niwa.emit(FixtureTurnStarted, { session: TARGET_REF, turn: 1 });
+
+      const ids: TriageId[] = [];
+      for (let i = 0; i < 12; i += 1) {
+        await clock.advance(1_000);
+        const receipt = await niwa.call(triageAnalyze, {
+          subject: TARGET_SUBJECT,
+          mode: i === 11 ? "agent" : "deterministic",
+          trigger: i % 2 === 0 ? "manual" : "watch.stuck",
+        });
+        ids.push(receipt.id);
+      }
+
+      // Default limit is 10, newest-first (at DESC, id DESC).
+      const page1 = await niwa.call(triageList, {});
+      expect(page1.reports).toHaveLength(10);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextCursor).toBeDefined();
+      expect(page1.reports[0]?.id).toBe(ids[11]);
+      expect(page1.reports[0]?.verdict.summaryTruncated).toBe(true);
+      expect(Array.from(page1.reports[0]!.verdict.summary).length).toBeLessThanOrEqual(240);
+      expect(page1.reports[0]?.verdict.evidence).toBeUndefined();
+
+      const page2 = await niwa.call(triageList, { cursor: page1.nextCursor });
+      expect(page2.reports).toHaveLength(2);
+      expect(page2.hasMore).toBeUndefined();
+      expect(page2.nextCursor).toBeUndefined();
+      expect([...page1.reports, ...page2.reports].map((r) => r.id)).toEqual([...ids].reverse());
+
+      // detail: "full" returns full verdict and evidence.
+      const fullPage = await niwa.call(triageList, { detail: "full", limit: 1 });
+      expect(fullPage.reports).toHaveLength(1);
+      expect(fullPage.reports[0]?.verdict.summary).toBe(longSummary);
+      expect(fullPage.reports[0]?.verdict.evidence).toEqual(["long evidence"]);
+
+      // trigger & since filters.
+      const stuckOnly = await niwa.call(triageList, { trigger: "watch.stuck" });
+      expect(stuckOnly.reports).toHaveLength(6);
+      expect(stuckOnly.reports.every((r) => r.trigger === "watch.stuck")).toBe(true);
+
+      const recentOnly = await niwa.call(triageList, { since: START + 10_000 });
+      expect(recentOnly.reports).toHaveLength(3);
+
+      // Mismatched cursor filter or corrupted cursor is rejected.
+      await expect(niwa.call(triageList, { cursor: page1.nextCursor, trigger: "manual" })).rejects.toThrow();
+      await expect(niwa.call(triageList, { cursor: "not-a-valid-cursor!!!" })).rejects.toThrow();
+
+      // Strict integer limits (1..100).
+      await expect(niwa.call(triageList, { limit: 0 })).rejects.toThrow();
+      await expect(niwa.call(triageList, { limit: -1 })).rejects.toThrow();
+      await expect(niwa.call(triageList, { limit: 1.5 })).rejects.toThrow();
+      await expect(niwa.call(triageList, { limit: 101 })).rejects.toThrow();
+    },
+    {
+      category: "silent-stall",
+      confidence: "high",
+      summary: longSummary,
+      recommendedAction: "interrupt-and-steer",
+      evidence: ["long evidence"],
+      suggestedFix: "restart",
+    },
+  );
+});
+
+test("triage plugin declares its summary", () => {
+  expect(triage().summary).toBe("Diagnose stuck or failing runs and sessions");
 });
 

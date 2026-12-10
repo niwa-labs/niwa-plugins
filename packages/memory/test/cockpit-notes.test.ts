@@ -2,14 +2,23 @@
 
 import { expect, test } from "bun:test";
 
-import type { NoteView as Note } from "../src/actions.ts";
+import type { Note } from "../src/cockpit/notes.ts";
 import { memoryChoice, newestFirst, shareQuestions, shownText, sourceText, standingText, topParts, type Open } from "../src/cockpit/notes.ts";
 import { shareDetail, shareReferenceOf } from "../src/share-question.ts";
 
 let counter = 0;
 function note(text: string, extra: Partial<Note> = {}): Note {
   counter += 1;
-  return { memory: "rin", note: `note-${String(counter)}`, text, about: "work", source: { kind: "inferred" }, by: { kind: "owner" }, status: "live", confirmed: false, sources: 1, top: false, pinned: false, revision: 1, changed: counter, written: counter, seq: counter, ...extra };
+  return {
+    note: `note-${String(counter).padStart(8, "0")}`,
+    text,
+    about: "work",
+    source: { kind: "inferred" },
+    sources: 1,
+    revision: 1,
+    written: counter,
+    ...extra,
+  };
 }
 
 test("the top layer is by part: the owner first, then each project, then what holds in general, the newest first", () => {
@@ -68,7 +77,7 @@ test("a share question is one the memory asked, and nothing else that waits is",
       request("req-3", "deploy.approve", { kind: "agent", id: "rin" }),
       request("req-4", "memory.share", undefined),
       request("req-5", "memory.share", { kind: "session", id: "rin" }),
-      { kind: "paused", invocation: "inv-1", choices: [] },
+      { id: "req-000006", to: { kind: "owner" }, question: "other.q", kind: "confirm", title: "Other" } as unknown as Open,
     ],
     "rin",
   );

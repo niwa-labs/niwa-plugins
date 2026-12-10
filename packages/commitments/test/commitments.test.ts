@@ -141,7 +141,7 @@ test("an agent's own promise comes due into its inbox, and is missed when not do
   const w = await world();
   const made = await w.rin.call(commitmentMake, { text: "Check the nightly build", to: "rin", due: START + HOUR });
   expect(made.status).toBe("open");
-  const card = await w.owner.call(commitmentGet, { id: made.id });
+  const card = await w.owner.call(commitmentGet, { id: made.id, detail: "full" });
   expect(card).toMatchObject({ status: "open", party: "self", by: { kind: "agent", id: "rin" }, basis: { kind: "own" } });
 
   await w.clock.advance(HOUR);
@@ -187,7 +187,7 @@ test("an agent's promise for the owner without his word is only proposed, and st
 
   await w.owner.call(requestAnswer, { id: request.id, answer: { ids: ["yes"] } });
   await eventually(async () => (await w.records("commitment.made")).length === 1);
-  const card = await w.owner.call(commitmentGet, { id: proposed.id });
+  const card = await w.owner.call(commitmentGet, { id: proposed.id, detail: "full" });
   expect(card).toMatchObject({ status: "open", party: "owner", basis: { kind: "owner-confirmed", request: request.id } });
 });
 
@@ -228,7 +228,7 @@ test("a promise for the owner stands on a record of his words, and not on someon
     basis: { kind: "owner-words", record: his.record },
   });
   expect(made.status).toBe("open");
-  expect(await w.owner.call(commitmentGet, { id: made.id })).toMatchObject({ basis: { kind: "owner-words", record: his.record } });
+  expect(await w.owner.call(commitmentGet, { id: made.id, detail: "full" })).toMatchObject({ basis: { kind: "owner-words", record: his.record } });
 
   const hers = await w.rin.call(say, { text: "Remind me to sell the car" });
   const forged = w.rin.call(commitmentMake, {
@@ -296,7 +296,7 @@ test("the owner's own promise stands at once", async () => {
   const w = await world();
   const made = await w.owner.call(commitmentMake, { text: "File the taxes", to: "rin", party: "owner", due: START + HOUR });
   expect(made.status).toBe("open");
-  expect(await w.owner.call(commitmentGet, { id: made.id })).toMatchObject({ by: { kind: "owner" }, basis: { kind: "owner" } });
+  expect(await w.owner.call(commitmentGet, { id: made.id, detail: "full" })).toMatchObject({ by: { kind: "owner" }, basis: { kind: "owner" } });
 });
 
 test("a promise is made by an address: a caller that speaks as none is refused", async () => {
@@ -371,14 +371,20 @@ test("the list and the briefing show where each promise stands", async () => {
   await w.rin.call(commitmentDone, { id: kept.id });
   await w.rin.call(commitmentMake, { text: "Ask the owner about Friday", to: "rin", party: "owner" });
 
-  const all = await w.owner.call(commitmentList, {});
-  expect(all.items[0]).toMatchObject({ by: { kind: "agent", id: "rin" }, canCancel: true });
-  expect(all.items[1]).toMatchObject({ canCancel: false });
-  expect(all.items.map((item): string[] => [item.description, item.status])).toEqual([
-    ["Write the report", "open"],
-    ["Fix the typo", "kept"],
+  const active = await w.owner.call(commitmentList, {});
+  expect(active.items[0]).toMatchObject({ by: { kind: "agent", id: "rin" }, canCancel: true });
+  expect(active.items.map((item): string[] => [item.description, item.status])).toEqual([
     ["Ask the owner about Friday", "proposed"],
+    ["Write the report", "open"],
   ]);
+
+  const all = await w.owner.call(commitmentList, { activeOnly: false });
+  expect(all.items.map((item): string[] => [item.description, item.status])).toEqual([
+    ["Ask the owner about Friday", "proposed"],
+    ["Fix the typo", "kept"],
+    ["Write the report", "open"],
+  ]);
+  expect(all.items[1]?.canCancel).toBeUndefined();
   expect((await w.owner.call(commitmentList, { status: "open" })).items.map((item) => item.id)).toEqual([late.id]);
 
   const briefing = await w.owner.call(commitmentBriefing, { agent: "rin" });
@@ -397,7 +403,7 @@ test("an answer a resolver found for the owner confirms nothing", async () => {
   expect((await w.owner.call(commitmentGet, { id: proposed.id })).status).toBe("proposed");
   await w.owner.call(requestAnswer, { id, answer: { ids: ["yes"] } });
   await eventually(async () => (await w.records("commitment.made")).length === 1);
-  expect((await w.owner.call(commitmentGet, { id: proposed.id })).basis).toMatchObject({ kind: "owner-confirmed", request: id });
+  expect((await w.owner.call(commitmentGet, { id: proposed.id, detail: "full" })).basis).toMatchObject({ kind: "owner-confirmed", request: id });
 });
 
 test("a message he wrote is his words, whether it was sent by him or came in as his", async () => {
@@ -459,4 +465,105 @@ test("competing completion and cancellation leave exactly one ending", async () 
   const result = await Promise.allSettled([w.rin.call(commitmentDone, { id }), w.owner.call(commitmentCancel, { id })]);
   expect(result.filter(one => one.status === "fulfilled")).toHaveLength(1);
   expect([...(await w.records("commitment.kept")), ...(await w.records("commitment.cancelled"))]).toHaveLength(1);
+});
+
+test("commitment.list paginates newest-first, enforces activeOnly conflicts and strict limits, and omits canCancel: false", async () => {
+  const w = await world();
+  const c1 = await w.rin.call(commitmentMake, { text: "First active", to: "rin" });
+  const c2 = await w.rin.call(commitmentMake, { text: "Second active", to: "rin" });
+  const c3 = await w.owner.call(commitmentMake, { text: "Owner active", to: "rin", party: "owner" });
+  const c4 = await w.rin.call(commitmentMake, { text: "Ended promise", to: "rin" });
+  await w.rin.call(commitmentDone, { id: c4.id, note: "all set" });
+
+  // rin cannot cancel owner's promise -> canCancel omitted (never false).
+  const asRin = await w.rin.call(commitmentList, { limit: 2 });
+  expect(asRin.items.map((item) => item.id)).toEqual([c3.id, c2.id]);
+  expect(asRin.items[0]?.canCancel).toBeUndefined();
+  expect(asRin.items[1]?.canCancel).toBe(true);
+  expect(asRin.hasMore).toBe(true);
+  expect(asRin.nextCursor).toBeDefined();
+
+  const page2 = await w.rin.call(commitmentList, { limit: 2, cursor: asRin.nextCursor });
+  expect(page2.items.map((item) => item.id)).toEqual([c1.id]);
+  expect(page2.hasMore).toBeUndefined();
+  expect(page2.nextCursor).toBeUndefined();
+
+  // Conflict: activeOnly: true with an ended status is rejected.
+  await expect(w.owner.call(commitmentList, { activeOnly: true, status: "kept" })).rejects.toThrow();
+  await expect(w.owner.call(commitmentList, { cursor: asRin.nextCursor, activeOnly: false })).rejects.toThrow();
+  await expect(w.owner.call(commitmentList, { limit: 0 })).rejects.toThrow();
+  await expect(w.owner.call(commitmentList, { limit: 101 })).rejects.toThrow();
+});
+
+test("commitment.get previews long text in summary mode and returns full metadata with detail: full", async () => {
+  const w = await world();
+  const longText = "P".repeat(320);
+  const made = await w.rin.call(commitmentMake, { text: longText, description: "Long promise", to: "rin" });
+  await w.rin.call(commitmentDone, { id: made.id, note: "finished cleanly" });
+
+  const summary = await w.owner.call(commitmentGet, { id: made.id });
+  expect(summary.truncated).toBe(true);
+  expect(Array.from(summary.text).length).toBeLessThanOrEqual(240);
+  expect(summary.basis).toBeUndefined();
+  expect(summary.endedBy).toBeUndefined();
+  expect(summary.note).toBeUndefined();
+
+  const full = await w.owner.call(commitmentGet, { id: made.id, detail: "full" });
+  expect(full.text).toBe(longText);
+  expect(full.truncated).toBeUndefined();
+  expect(full.basis).toEqual({ kind: "own" });
+  expect(full.endedBy).toEqual({ kind: "agent", id: "rin" });
+  expect(full.note).toBe("finished cleanly");
+});
+
+test("commitment.briefing orders overdue and soonest first, respects 5/20 limit and token budget with continuation pointer", async () => {
+  const w = await world();
+  await w.rin.call(commitmentMake, { text: "No deadline task", description: "No deadline task", to: "rin" });
+  const third = await w.rin.call(commitmentMake, { text: "Due in 4 hours", description: "Due in 4 hours", to: "rin", due: START + 4 * HOUR });
+  const first = await w.rin.call(commitmentMake, { text: "Due in 1 hour", description: "Due in 1 hour", to: "rin", due: START + HOUR });
+  const second = await w.rin.call(commitmentMake, { text: "Due in 2 hours", description: "Due in 2 hours", to: "rin", due: START + 2 * HOUR });
+  await w.rin.call(commitmentMake, { text: "Due in 5 hours", description: "Due in 5 hours", to: "rin", due: START + 5 * HOUR });
+  await w.rin.call(commitmentMake, { text: "Due in 6 hours", description: "Due in 6 hours", to: "rin", due: START + 6 * HOUR });
+  await w.rin.call(commitmentMake, { text: "Due in 7 hours", description: "Due in 7 hours", to: "rin", due: START + 7 * HOUR });
+
+  // Default limit is 5, soonest deadlines first, with continuation pointer.
+  const briefing = await w.owner.call(commitmentBriefing, { agent: "rin" });
+  const lines = briefing.text.split("\n");
+  expect(lines).toHaveLength(6); // 5 items + 1 continuation line
+  expect(lines[0]).toContain(first.id);
+  expect(lines[1]).toContain(second.id);
+  expect(lines[2]).toContain(third.id);
+  expect(lines[5]).toContain("2 more active commitments");
+  expect(lines[5]).toContain("commitment.list");
+  expect(briefing.truncated).toBe(true);
+  expect(briefing.omitted).toBe(2);
+  expect(briefing.total).toBe(7);
+
+  // Increasing limit to 10 includes all 7 with no truncation.
+  const all = await w.owner.call(commitmentBriefing, { agent: "rin", limit: 10 });
+  expect(all.truncated).toBeUndefined();
+  expect(all.omitted).toBeUndefined();
+  expect(all.text.split("\n")).toHaveLength(7);
+
+  // Strict limit and budget bounds.
+  await expect(w.owner.call(commitmentBriefing, { agent: "rin", limit: 0 })).rejects.toThrow();
+  await expect(w.owner.call(commitmentBriefing, { agent: "rin", limit: 21 })).rejects.toThrow();
+  await expect(w.owner.call(commitmentBriefing, { agent: "rin", budget: 8_001 })).rejects.toThrow();
+});
+
+test("commitments plugin declares its summary and marks commitment._record internal", () => {
+  const p = commitments();
+  expect(p.summary).toBe("Promises, deadlines, reminders, and completion status");
+  const registered: Array<{ name: string; internal?: boolean }> = [];
+  p.setup(
+    new Proxy({} as Parameters<typeof p.setup>[0], {
+      get: (_target, prop) => {
+        if (prop === "action") return (a: { name: string; internal?: boolean }) => void registered.push(a);
+        if (prop === "db") return { migrate: () => undefined, open: false };
+        return () => undefined;
+      },
+    }),
+  );
+  const recordAction = registered.find((a) => a.name === "commitment._record");
+  expect(recordAction?.internal).toBe(true);
 });

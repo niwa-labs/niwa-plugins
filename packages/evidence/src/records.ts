@@ -101,35 +101,87 @@ export type Requirement = z.infer<typeof Requirement>;
 export const Uncovered = z.enum(["none", "target-moved", "not-merge-result", "failed", "excluded-author"]);
 export type Uncovered = z.infer<typeof Uncovered>;
 
-/** One attestation, as the module lists it. */
+/** One attestation, as stored and passed to coverage helpers. */
 export const Attestation = z.strictObject({ id: z.string(), seq: z.number().int().nonnegative(), subject: Subject, claim: Claim, author: Address, at: z.number() });
 export type Attestation = z.infer<typeof Attestation>;
 
+/** One attestation row returned by `evidence.list` (`subject` is hoisted to root when filtering by exact subject). */
+export const ListedAttestation = z.strictObject({
+  id: z.string(),
+  seq: z.number().int().nonnegative(),
+  subject: Subject.optional(),
+  claim: Claim,
+  author: Address,
+  at: z.number(),
+});
+export type ListedAttestation = z.infer<typeof ListedAttestation>;
+
 export const evidenceAttest = actionRef("evidence.attest", {
-  description:
-    "Attest something about a subject at a precise state of the code: a green merge result of a pair of commits, a green " +
-    "pipeline of a head, a verdict of a named check on a commit. The author is the caller, as the connection says; it is not " +
-    "given. Answers the attestation's id.",
-  input: z.strictObject({ subject: Subject, claim: Claim }),
+  description: "Record a caller-attributed attestation (green merge result, head pipeline, or check verdict) for a subject.",
+  input: z.strictObject({
+    subject: Subject.describe("Subject identifier (e.g. \"<host>/<path>/pr/<n>\")"),
+    claim: Claim.describe("Typed claim (merge-result, head-pipeline, or named check verdict)"),
+  }),
   output: z.strictObject({ id: z.string(), author: Address }),
 });
 
 export const evidenceCovers = actionRef("evidence.covers", {
   description:
-    "Whether a requirement is covered by an attestation of the same state, and by which. A merge result covers only the pair " +
-    "of commits it ran on: when the target branch moved, or GitLab ran an ordinary pipeline of the head instead of a merge " +
-    "result, it is not covered and `why` says so. Give the `pipeline` the forge selected for the merge request to hold the " +
-    "requirement to that pipeline alone. A read that cannot reach the journal is refused, not answered as `none`.",
-  input: z.strictObject({ requirement: Requirement }),
-  output: z.strictObject({ covered: z.boolean(), by: z.array(z.string()), why: Uncovered.optional() }),
+    "Check whether a merge-result, pipeline, or named check requirement is satisfied by recorded attestations. Pass includeBy for matching ids.",
+  input: z.strictObject({
+    requirement: Requirement.describe("Required merge-result, head-pipeline, or check state (with optional notBy)"),
+    includeBy: z.boolean().optional().describe("Include page of covering attestation entries"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max covering attestation ids per page when includeBy is true (default 10, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor when includeBy is true"),
+  }),
+  output: z.strictObject({
+    covered: z.boolean(),
+    by: z.array(z.string()).optional(),
+    byCount: z.number().int().nonnegative().optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+    why: Uncovered.optional(),
+  }),
 });
 
 export const evidenceList = actionRef("evidence.list", {
   description:
-    "The attestations of a subject, or every attestation, in the order they were written, a page at a time: `limit` of them " +
-    "(default 100) after the position `after`. `next` is the `after` of the following page, and is absent on the last one.",
-  input: z.strictObject({ subject: Subject.optional(), after: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(500).optional() }),
-  output: z.strictObject({ items: z.array(Attestation), next: z.number().int().nonnegative().optional() }),
+    "List recorded code and pipeline attestations. Defaults to newest 20; pass after or order=\"asc\" for chronological cursor replay.",
+  input: z
+    .strictObject({
+      subject: Subject.optional().describe("Filter by subject identifier"),
+      kind: z.enum(["ci", "verdict"]).optional().describe("Filter by claim kind"),
+      name: VerdictName.optional().describe("Filter check claims by check name"),
+      sha: Sha.optional().describe("Filter by commit SHA"),
+      author: Address.optional().describe("Filter by attesting author address"),
+      order: z.enum(["asc", "desc"]).optional().describe("Sort order (\"desc\" default without after, \"asc\" with after)"),
+      after: z.number().int().nonnegative().optional().describe("Read chronologically after this seq (implies order=\"asc\")"),
+      limit: z.number().int().min(1).max(500).optional().describe("Max attestations per page (default 20, max 500)"),
+      cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor for descending pages"),
+    })
+    .superRefine((value, ctx) => {
+      if (value.after !== undefined && value.order === "desc") {
+        ctx.addIssue({
+          code: "custom",
+          message: "cannot combine after with order=\"desc\": omit order or use order=\"asc\" with after",
+          path: ["order"],
+        });
+      }
+      if (value.after !== undefined && value.cursor !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          message: "cannot combine after with cursor: use after for chronological replay or cursor for descending pages",
+          path: ["cursor"],
+        });
+      }
+    }),
+  output: z.strictObject({
+    subject: Subject.optional(),
+    items: z.array(ListedAttestation),
+    next: z.number().int().nonnegative().optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 /** Every record type of the evidence module. */

@@ -22,7 +22,12 @@ const K1 = 1.2;
 const B = 0.75;
 
 /** The texts that match any word of the query, best first, with their scores; at most `limit`. */
-export function rank<T>(query: string, texts: readonly Searchable<T>[], limit: number): Array<{ value: T; score: number }> {
+export function rank<T>(
+  query: string,
+  texts: readonly Searchable<T>[],
+  limit: number,
+  tieBreak?: (a: T, b: T) => number,
+): Array<{ value: T; score: number }> {
   const wanted = [...new Set(words(query))];
   if (wanted.length === 0 || texts.length === 0) return [];
   const docs = texts.map((one) => words(one.text));
@@ -42,7 +47,7 @@ export function rank<T>(query: string, texts: readonly Searchable<T>[], limit: n
     const text = texts[order];
     if (score > 0 && text !== undefined) scored.push({ value: text.value, score, order });
   });
-  // The better score first; of two the same, the later text, which is the newer.
-  scored.sort((a, b) => b.score - a.score || b.order - a.order);
+  // The better score first; of two the same, explicit tie-breaker or the later text.
+  scored.sort((a, b) => b.score - a.score || (tieBreak !== undefined ? tieBreak(a.value, b.value) : 0) || b.order - a.order);
   return scored.slice(0, limit).map(({ value, score }) => ({ value, score: Math.round(score * 1000) / 1000 }));
 }

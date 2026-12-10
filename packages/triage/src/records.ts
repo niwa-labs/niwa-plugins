@@ -97,9 +97,51 @@ export const TriageReportSchema = z.object({
   /** Epoch milliseconds when the report was recorded. */
   at: z.number().int().nonnegative(),
   /** Note when Tier 2 was requested or needed but could not run (e.g. fallback to Tier 1). */
-  escalationNote: z.string().optional(),
+  escalationNote: z.string().min(1).optional(),
 });
 export type TriageReport = z.infer<typeof TriageReportSchema>;
+
+/** Compact or full verdict returned by `triage.analyze` and `triage.list`. */
+export const TriageVerdictViewSchema = z.object({
+  category: TriageCategory,
+  confidence: TriageConfidence,
+  summary: z.string().min(1).max(1500),
+  summaryTruncated: z.literal(true).optional(),
+  recommendedAction: TriageRecommendedAction.optional(),
+  evidence: z.array(z.string().min(1).max(400)).max(16).optional(),
+  suggestedFix: z.string().max(800).optional(),
+});
+export type TriageVerdictView = z.infer<typeof TriageVerdictViewSchema>;
+
+/** Receipt returned by `triage.analyze` (compact by default, full when `includeReport: true`). */
+export const TriageAnalyzeOutputSchema = z.object({
+  id: TriageIdSchema,
+  subject: Subject,
+  tier: TriageTier,
+  at: z.number().int().nonnegative(),
+  verdict: TriageVerdictViewSchema,
+  trigger: TriageTrigger.optional(),
+  triageSession: z.string().min(1).optional(),
+  harness: z.string().min(1).optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  escalationNote: z.string().min(1).optional(),
+});
+export type TriageAnalyzeOutput = z.infer<typeof TriageAnalyzeOutputSchema>;
+
+/** Card returned by `triage.list` (summary by default, full report when `detail: "full"`). */
+export const TriageListItemSchema = z.object({
+  id: TriageIdSchema,
+  subject: Subject,
+  trigger: TriageTrigger,
+  tier: TriageTier,
+  at: z.number().int().nonnegative(),
+  verdict: TriageVerdictViewSchema,
+  triageSession: z.string().min(1).optional(),
+  harness: z.string().min(1).optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  escalationNote: z.string().min(1).optional(),
+});
+export type TriageListItem = z.infer<typeof TriageListItemSchema>;
 
 /** A shadow triage diagnosis was produced for a session or workflow run. */
 export const TriageReported = record("triage.reported", TriageReportSchema);
@@ -147,18 +189,19 @@ export const TRIAGE_READ_ONLY_ACTIONS = [
 
 export const triageAnalyze = actionRef("triage.analyze", {
   description:
-    "Diagnoses why a session or workflow run is stuck, failing, or paused without mutating it. Accepts a watch subject (`session:<harness> <native>` or `run:<id>`), a Niwa session id (`s-...`), or a run id (`run-...`). Runs deterministic journal analysis first (Tier 1) and escalates grey-zone cases to a read-only diagnostic agent with read-only Niwa MCP tools (Tier 2).",
+    "Diagnose why a session or workflow run is stuck, paused, or failing without mutating it (Tier-1 journal rules, escalating to read-only Tier-2 agent).",
   input: z.object({
-    subject: z.string().min(1).describe("Watch subject (`session:<harness> <native>` or `run:<id>`), Niwa session id (`s-...`), or run id (`run-...`)."),
-    mode: TriageMode.optional().describe("`auto` (Tier 1 then Tier 2 only for grey zones, default), `deterministic` (Tier 1 only, 0 tokens), or `agent` (force Tier 2 read-only agent)."),
-    trigger: TriageTrigger.optional().describe("What initiated this diagnosis; defaults to `manual`."),
-    harness: z.string().min(1).optional().describe("Harness override for Tier 2 diagnostic agent."),
-    model: z.string().min(1).optional().describe("Model override for Tier 2 diagnostic agent."),
-    maxToolCalls: z.number().int().positive().max(12).optional().describe("Maximum read-only tool calls the Tier 2 agent is instructed to make."),
-    timeoutMs: z.number().int().positive().max(600_000).optional().describe("Timeout in milliseconds for the Tier 2 diagnostic turn."),
-    reason: z.string().optional().describe("Optional trigger context (e.g. pause reason or stuck kind)."),
+    subject: z.string().min(1).describe("Watch subject, session id (s-...), or run id (run-...)"),
+    mode: TriageMode.optional().describe("Diagnosis tier (\"auto\" default, \"deterministic\", or \"agent\")"),
+    trigger: TriageTrigger.optional().describe("Trigger source (\"manual\" default, \"watch.stuck\", \"workflow.run.paused\")"),
+    harness: z.string().min(1).optional().describe("Harness override for Tier-2 diagnostic agent"),
+    model: z.string().min(1).optional().describe("Model override for Tier-2 diagnostic agent"),
+    maxToolCalls: z.number().int().min(1).max(12).optional().describe("Max read-only tool calls for Tier-2 agent (max 12)"),
+    timeoutMs: z.number().int().min(1).max(600_000).optional().describe("Tier-2 diagnostic timeout in ms (max 600000)"),
+    reason: z.string().optional().describe("Optional pause or stall context note"),
+    includeReport: z.boolean().optional().describe("Include full evidence and suggestedFix in receipt"),
   }),
-  output: TriageReportSchema,
+  output: TriageAnalyzeOutputSchema,
   target: (input) => {
     const parsed = Subject.safeParse(input.subject);
     return parsed.success ? subjectTarget(parsed.data) : input.subject;
@@ -166,22 +209,29 @@ export const triageAnalyze = actionRef("triage.analyze", {
 });
 
 export const triageList = actionRef("triage.list", {
-  description: "Lists recorded shadow triage reports, most recent first, optionally filtered by subject, category, or tier.",
+  description:
+    "List triage diagnosis summaries, most recent first (default limit 10). Use triage.get for full evidence and suggestedFix.",
   input: z.object({
-    subject: z.string().min(1).optional().describe("Filter by watch subject, Niwa session id, or run id."),
-    category: TriageCategory.optional().describe("Filter by verdict category."),
-    tier: TriageTier.optional().describe("Filter by diagnosis tier (`deterministic` or `agent`)."),
-    limit: z.number().int().positive().max(200).optional().describe("Maximum number of reports to return (default 20)."),
+    subject: z.string().min(1).optional().describe("Filter by watch subject, session id, or run id"),
+    category: TriageCategory.optional().describe("Filter by verdict category (e.g. \"box-denied\", \"looping\", \"workflow-error\")"),
+    tier: TriageTier.optional().describe("Filter by tier (\"deterministic\" or \"agent\")"),
+    trigger: TriageTrigger.optional().describe("Filter by trigger source"),
+    since: z.number().int().nonnegative().optional().describe("Only reports created at or after epoch ms"),
+    detail: z.enum(["summary", "full"]).optional().describe("Response detail level (\"summary\" default or \"full\")"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max report summaries per page (default 10, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
   }),
   output: z.object({
-    reports: z.array(TriageReportSchema),
+    reports: z.array(TriageListItemSchema),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
 export const triageGet = actionRef("triage.get", {
-  description: "Returns a single triage report by its `triage-...` id.",
+  description: "Read a full triage diagnosis report, evidence items, and suggested fix by triage-... id.",
   input: z.object({
-    id: TriageIdSchema,
+    id: TriageIdSchema.describe("Triage report id (triage-...) from triage.list or triage.analyze"),
   }),
   output: TriageReportSchema,
 });

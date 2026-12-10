@@ -2,12 +2,12 @@
  * Pure browser-safe Zod schemas and typed action references of the commitments module.
  */
 
-import { Address, EntityDescription, IdText, actionRef, getRef, idSchema, listRef } from "@niwa-labs/core";
+import { Address, EntityDescription, IdText, actionRef, idSchema } from "@niwa-labs/core";
 import type { Id } from "@niwa-labs/core";
 import { RequestId } from "@niwa-labs/requests/records";
 import { z } from "zod";
 
-const AgentName = z
+export const AgentName = z
   .string()
   .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "an agent's name is lowercase letters, digits, '.', '_' or '-', at most 64");
 
@@ -66,59 +66,106 @@ export const ENDED: readonly CommitmentStatus[] = ["kept", "kept-late", "missed"
 
 export const commitmentMake = actionRef("commitment.make", {
   description:
-    "Makes a commitment: what is promised, the agent whose inbox it is delivered to at its deadline, and the deadline if it has one, in milliseconds since the epoch. Your own promise (party self) stands at once. A promise on the owner's behalf or one that sets him a deadline (party owner) stands only from his words: cite a record he wrote that holds the promise as you word it, with no deadline of your own (basis owner-words). Otherwise, including any promise with a deadline, it is proposed to him and stands once he confirms it himself. Every commitment is listed with a way to cancel it.",
+    "Record a self-promise or propose/cite an owner commitment with recipient agent and optional epoch-ms deadline.",
   input: z.strictObject({
-    text: z.string().min(1),
-    description: EntityDescription.optional(),
-    to: AgentName,
-    party: CommitmentParty.default("self"),
-    due: Moment.optional(),
+    text: z.string().min(1).describe("Full promise statement"),
+    description: EntityDescription.optional().describe("Short one-line summary (3-60 chars)"),
+    to: AgentName.describe("Agent name notified when commitment falls due"),
+    party: CommitmentParty.default("self").describe("Promising party (\"self\" default or \"owner\")"),
+    due: Moment.optional().describe("Deadline timestamp in epoch ms"),
     /** The record of the owner's words a promise for him is made from. */
-    basis: z.strictObject({ kind: z.literal("owner-words"), record: z.string().min(1) }).optional(),
+    basis: z
+      .strictObject({ kind: z.literal("owner-words"), record: z.string().min(1) })
+      .optional()
+      .describe("Owner-word citation ({ kind: \"owner-words\", record }) when party=\"owner\""),
   }),
   output: z.object({ id: CommitmentId, status: z.enum(["open", "proposed"]) }),
 });
 
 export const commitmentDone = actionRef("commitment.done", {
-  description: "Says a commitment is done. Only the one who made it, or the owner, may.",
-  input: z.strictObject({ id: IdText, note: z.string().min(1).optional() }),
+  description: "Mark an open commitment as fulfilled with an optional completion note.",
+  input: z.strictObject({
+    id: IdText.describe("Commitment id (com-...) from commitment.list"),
+    note: z.string().min(1).optional().describe("Optional completion note"),
+  }),
   output: z.object({ id: CommitmentId, status: CommitmentStatus }),
 });
 
 export const commitmentCancel = actionRef("commitment.cancel", {
-  description:
-    "Cancels a commitment that has not ended. The owner may cancel any; the one who made it may cancel its own promise, not one made for the owner.",
-  input: z.strictObject({ id: IdText, reason: z.string().min(1).optional() }),
+  description: "Cancel an active commitment (owner may cancel any; an agent may cancel only its own).",
+  input: z.strictObject({
+    id: IdText.describe("Commitment id (com-...) to cancel"),
+    reason: z.string().min(1).optional().describe("Optional cancellation reason"),
+  }),
   output: z.object({ id: CommitmentId, status: CommitmentStatus }),
 });
 
-export const commitmentList = listRef("commitment.list", {
-  kind: "commitment",
-  noun: "commitment",
-  detail: "Oldest first; the filters narrow by where it stands and by the agent it is delivered to.",
-  filter: { status: CommitmentStatus.optional(), to: AgentName.optional() },
-  item: { by: Address, canCancel: z.boolean(), status: CommitmentStatus, party: CommitmentParty, to: AgentName, due: Moment.optional() },
+export const CommitmentListItemSchema = z.object({
+  id: CommitmentId,
+  description: EntityDescription,
+  by: Address,
+  canCancel: z.boolean().optional(),
+  status: CommitmentStatus,
+  party: CommitmentParty,
+  to: AgentName,
+  due: Moment.optional(),
+});
+
+export const commitmentList = actionRef("commitment.list", {
+  description:
+    "List commitments, newest first. Defaults to active commitments (limit 20); pass status or activeOnly=false for history, and commitment.get for detail.",
+  input: z
+    .object({
+      status: CommitmentStatus.optional().describe(
+        "Exact status (\"proposed\", \"open\", \"due\", \"kept\", \"kept-late\", \"missed\", \"cancelled\", \"declined\")",
+      ),
+      activeOnly: z
+        .boolean()
+        .optional()
+        .describe("Only active proposed/open/due items (default true; conflicts with ended status)"),
+      to: AgentName.optional().describe("Filter by recipient agent name"),
+      limit: z.number().int().min(1).max(100).optional().describe("Max commitments per page (default 20, max 100)"),
+      cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+    })
+    .superRefine((value, ctx) => {
+      if (value.activeOnly === true && value.status !== undefined && ENDED.includes(value.status)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `cannot combine activeOnly: true with ended status "${value.status}"`,
+          path: ["activeOnly"],
+        });
+      }
+    }),
+  output: z.object({
+    items: z.array(CommitmentListItemSchema),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 /** One commitment as listed by `commitment.list`. */
-export type CommitmentItem = z.infer<typeof commitmentList.output>["items"][number];
+export type CommitmentItem = z.infer<typeof CommitmentListItemSchema>;
 
-/** One commitment, whole. */
+/** One commitment, whole or summary. */
 export const CommitmentEntity = z.object({
   ...CommitmentTerms,
+  truncated: z.literal(true).optional(),
   status: CommitmentStatus,
-  /** Whose word it stands on; absent while it is proposed. */
+  /** Whose word it stands on; present in `detail: "full"` once no longer proposed. */
   basis: CommitmentBasis.optional(),
-  /** Who ended it, when it was done or cancelled by an address. */
+  /** Who ended it, when it was done or cancelled by an address (`detail: "full"`). */
   endedBy: Address.optional(),
-  /** What was said when it ended: the note of a done one, the reason of a cancelled one. */
+  /** What was said when it ended: the note of a done one, the reason of a cancelled one (`detail: "full"`). */
   note: z.string().optional(),
 });
 export type CommitmentEntity = z.infer<typeof CommitmentEntity>;
 
-export const commitmentGet = getRef("commitment.get", {
-  kind: "commitment",
-  noun: "commitment",
-  detail: "It carries what was promised, who made it, whose word it stands on and where it stands.",
-  entity: CommitmentEntity,
+export const commitmentGet = actionRef("commitment.get", {
+  description:
+    "Read a commitment's promise text, parties, deadline, and status by id or fragment. Pass detail for full basis and ending metadata.",
+  input: z.object({
+    id: IdText.describe("Commitment id (com-...) or unique fragment"),
+    detail: z.enum(["summary", "full"]).optional().describe("Include full untruncated text, basis, endedBy, and note"),
+  }),
+  output: CommitmentEntity,
 });

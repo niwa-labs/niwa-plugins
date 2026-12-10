@@ -166,15 +166,33 @@ export function subjectTarget(subject: Subject): string {
 }
 
 export const watchGet = actionRef("watch.get", {
-  description: "Read the state of a session or a run from the journal: what it is doing, since when, and its last sign of life.",
-  input: z.object({ subject: Subject }),
+  description: "Read liveness state, state-entry timestamp, and last activity timestamp for a watched session or workflow run.",
+  input: z.object({
+    subject: Subject.describe("Watch subject (\"session:<harness> <native>\" or \"run:<id>\")"),
+  }),
   output: Reading,
   target: (input) => subjectTarget(input.subject),
 });
 
+export const WatchKind = z.enum(["run", "session"]);
+export type WatchKind = z.infer<typeof WatchKind>;
+
+export const WatchStateCounts = z.partialRecord(WatchState, z.number().int().nonnegative());
+export type WatchStateCounts = z.infer<typeof WatchStateCounts>;
+
 export const watchList = actionRef("watch.list", {
   description:
-    "List the sessions and runs the watch follows, each with its state. `state` keeps those in one state, such as `stuck`.",
-  input: z.object({ state: WatchState.optional() }),
-  output: z.object({ subjects: z.array(Reading) }),
+    "List watched sessions and workflow runs prioritized by stuck, looping, and waiting-human states (default limit 20; filter by state or kind).",
+  input: z.object({
+    state: WatchState.optional().describe("Filter by liveness state (e.g. \"stuck\", \"looping\", \"working\")"),
+    kind: WatchKind.optional().describe("Filter by subject kind (\"run\" or \"session\")"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max subjects per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    subjects: z.array(Reading),
+    counts: WatchStateCounts,
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });

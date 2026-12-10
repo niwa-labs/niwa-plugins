@@ -55,7 +55,9 @@ export const ContextAnswer = z.object({
   at: JournalPosition,
   items: z.array(ContextItem),
   /** What bore on the question and was not let out to this reader. */
-  withheld: z.array(z.object({ note: z.string().min(1) })),
+  withheld: z.array(z.object({ note: z.string().min(1) })).optional(),
+  /** Total count of withheld conclusions matching the request. */
+  withheldCount: z.number().int().nonnegative().optional(),
 });
 export type ContextAnswer = z.infer<typeof ContextAnswer>;
 

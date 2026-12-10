@@ -126,7 +126,9 @@ test("typed rate limits use native sleeps, and the original single and group wai
     const waiting = host.call(sessionTurnWait, { ...handle, timeoutMs: 8000 });
     const group = host.call(sessionTurnWaitMany, { handles: [handle], until: "all", timeoutMs: 8000 });
     await eventually(async () => (await host.records.read({ types: [SleepRequested] })).length === 1);
-    expect(await host.call(actionName("timer.list"), {})).toMatchObject({ sleeps: [expect.stringContaining("session-retry")] });
+    expect(await host.call(actionName("timer.list"), {})).toMatchObject({
+      sleeps: [expect.objectContaining({ key: expect.stringContaining("session-retry") })],
+    });
     expect(await host.call(sessionTurnWait, { ...handle, timeoutMs: 0 })).toEqual({ status: "timed-out" });
     await clock.advance(199);
     expect(control.sent).toHaveLength(1);
@@ -138,7 +140,7 @@ test("typed rate limits use native sleeps, and the original single and group wai
     await clock.advance(2000);
     const result = { status: "completed", value: { ok: true } } as const;
     expect(await waiting).toEqual(result);
-    expect((await group).done).toEqual([{ index: 0, handle, result }]);
+    expect((await group).done).toEqual([{ index: 0, result }]);
     expect(control.sent.map((text) => text.split("\n")[0])).toEqual(["start", "Продолжай", "Продолжай"]);
     expect(control.targets.every((id) => id.native === control.targets[0]?.native)).toBe(true);
     expect(await host.records.read({ types: [TimerSlept] })).toHaveLength(2);
@@ -458,7 +460,9 @@ test("a stored workflow imports the SDK and receives a typed answer on its origi
       '  return answer.ok;',
       '});',
     ].join("\n"));
-    expect(await host.call(actionName("workflow.check"), { file })).toMatchObject({ ok: true, errors: [] });
+    const checked = (await host.call(actionName("workflow.check"), { file })) as { ok: boolean; errors?: unknown[] };
+    expect(checked.ok).toBe(true);
+    expect(checked.errors ?? []).toEqual([]);
     const { id } = await host.call(actionName("workflow.register"), { file }) as { id: string };
     const result = host.call(actionName("workflow.start"), { id, wait: true, timeoutMs: 12_000 });
     const sleepExists = () => host.records.read({ types: [SleepRequested] }).then((rows) => rows.length === 1);
@@ -540,4 +544,8 @@ test("without the effect a rate limit settles immediately, and a missing provide
     await host.close();
     await home.cleanup();
   }
+});
+
+test("retry plugin omits summary as an internal background plugin", () => {
+  expect(retryPlugin().summary).toBeUndefined();
 });

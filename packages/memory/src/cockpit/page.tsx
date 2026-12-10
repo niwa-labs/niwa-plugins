@@ -2,8 +2,9 @@
 
 import { requestOpen } from "@niwa-labs/requests/records";
 import type { agentList } from "@niwa-labs/agent/records";
-import { EntityLink, PageCommands, PageLink, pathFor, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
-import { CopyValue, DataValue, Markdown } from "@niwa-labs/ui-kit";
+import { EntityLink, PageCommands, PageLink, pathFor, useCall, useHost, type PageProps } from "@niwa-labs/cockpit-sdk";
+import { Button, CopyValue, DataValue, Markdown } from "@niwa-labs/ui-kit";
+import { useEffect, useState } from "react";
 
 import {
   MAX_NOTES,
@@ -12,11 +13,21 @@ import {
   memoryPageGet,
   memoryPageList,
   type NoteSource,
-  type NoteView as Note,
   type PageItemView as PageItem,
   type PageSummary,
 } from "../actions.ts";
-import { memoryChoice, newestFirst, shareQuestions, shownText, sourceText, standingText, topParts, type Open, type ShareQuestion } from "./notes.ts";
+import {
+  memoryChoice,
+  newestFirst,
+  shareQuestions,
+  shownText,
+  sourceText,
+  standingText,
+  topParts,
+  type Note,
+  type Open,
+  type ShareQuestion,
+} from "./notes.ts";
 
 // `@niwa-labs/agent/records` pulls server-only `sessions` bindings, so keep only its wire contract type.
 const agentListAction = { name: "agent.list", input: { "~standard": {} }, output: { "~standard": {} } } as unknown as typeof agentList;
@@ -41,25 +52,56 @@ function SourceValue({ source }: { source: NoteSource }) {
   return <span>{label}</span>;
 }
 
-function NoteRow({ note, showId = false }: { note: Note; showId?: boolean }) {
+function NoteFullCard({ memory, noteId }: { memory: string; noteId: string }) {
+  const got = useCall(memoryGet, { memory, note: noteId }, NOTES);
+  if (got.isPending) return <p className="text-xs text-muted-foreground">Загружаем подробности…</p>;
+  if (got.isError) return <Failed what="заметку" message={got.error.message} />;
+  const full = got.data;
   return (
-    <li data-slot="note-row" data-about={note.about} data-top={note.top} className="flex min-w-0 flex-col gap-1 py-2">
+    <div data-slot="note-detail" className="mt-1 flex min-w-0 flex-col gap-1.5 rounded bg-muted/60 px-2.5 py-2 text-xs">
+      <p className="whitespace-pre-wrap break-words text-sm text-foreground">{full.text}</p>
+      {full.detail === undefined ? null : (
+        <div className="flex min-w-0 flex-col gap-0.5 rounded bg-background/80 px-2 py-1.5">
+          <span className="font-medium text-muted-foreground">Обоснование</span>
+          <span className="whitespace-pre-wrap break-words text-foreground">{full.detail}</span>
+        </div>
+      )}
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted-foreground">
+        <span>{standingText(full)}</span>
+        <span>Источник</span>
+        <SourceValue source={full.source} />
+      </div>
+    </div>
+  );
+}
+
+function NoteRow({ memory, note, showId = false }: { memory: string; note: Note; showId?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <li data-slot="note-row" data-about={note.about} data-top={note.top === true} className="flex min-w-0 flex-col gap-1 py-2">
       <span className="text-sm">{note.text}</span>
       <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <span>{note.about === "owner" ? "О владельце" : "О работе"}</span>
         {note.project === undefined ? null : <DataValue value={note.project} />}
-        <span>{standingText(note)}</span>
-        <span>Источник</span>
-        <SourceValue source={note.source} />
+        {note.confirmed ? <span>подтверждено владельцем</span> : null}
         {note.top ? <span>{note.pinned ? "Закреплено вручную" : "Показывается агенту первой"}</span> : null}
+        {note.hasDetail ? <span>есть подробности</span> : null}
         {note.revision > 1 ? <span>версия {note.revision}</span> : null}
+        <button
+          type="button"
+          className="underline-offset-2 hover:underline"
+          onClick={() => setExpanded((open) => !open)}
+        >
+          {expanded ? "Скрыть карточку" : note.truncated || note.hasDetail ? "Открыть полностью" : "Карточка"}
+        </button>
         {showId ? <span className="ml-auto"><CopyValue value={note.note} label="ID заметки" name="Скопировать ID заметки" /></span> : null}
       </div>
+      {expanded ? <NoteFullCard memory={memory} noteId={note.note} /> : null}
     </li>
   );
 }
 
-function TopLayer({ notes }: { notes: readonly Note[] }) {
+function TopLayer({ memory, notes }: { memory: string; notes: readonly Note[] }) {
   const parts = topParts(notes);
   if (parts.length === 0) return <p className="text-sm text-muted-foreground">В приоритетных заметках пока пусто.</p>;
   return (
@@ -69,7 +111,7 @@ function TopLayer({ notes }: { notes: readonly Note[] }) {
           <h4 className="truncate text-xs font-semibold text-muted-foreground">{part.heading}</h4>
           <ul className="divide-y rounded-lg border bg-card px-3 text-card-foreground">
             {part.notes.map((note) => (
-              <NoteRow key={note.note} note={note} />
+              <NoteRow key={note.note} memory={memory} note={note} />
             ))}
           </ul>
         </section>
@@ -99,22 +141,73 @@ function PageItemRow({ item }: { item: PageItem }) {
 }
 
 function PageBody({ memory, page }: { memory: string; page: string }) {
-  const got = useCall(memoryPageGet, { memory, page }, PAGE_BODY);
+  const host = useHost();
+  const got = useCall(memoryPageGet, { memory, page, limit: MAX_NOTES }, PAGE_BODY);
+  const [extraItems, setExtraItems] = useState<PageItem[]>([]);
+  const [extraRevision, setExtraRevision] = useState<number | undefined>(undefined);
+  const [extraError, setExtraError] = useState<string | undefined>(undefined);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const first = got.data;
+  useEffect(() => {
+    if (first === undefined) return;
+    if (first.nextCursor === undefined) {
+      setExtraItems([]);
+      setExtraRevision(first.revision);
+      setExtraError(undefined);
+      setLoadingMore(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingMore(true);
+    setExtraError(undefined);
+    void (async () => {
+      try {
+        const collected: PageItem[] = [];
+        let cursor: string | undefined = first.nextCursor;
+        while (cursor !== undefined) {
+          const next = await host.call(memoryPageGet, { memory, page, limit: MAX_NOTES, cursor });
+          if (cancelled) return;
+          if (next.revision !== first.revision) break;
+          collected.push(...next.items);
+          cursor = next.nextCursor;
+        }
+        if (!cancelled) {
+          setExtraItems(collected);
+          setExtraRevision(first.revision);
+        }
+      } catch (err) {
+        if (!cancelled) setExtraError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!cancelled) setLoadingMore(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [host, memory, page, first?.revision, first?.nextCursor]);
+
   if (got.isPending) return <p className="text-sm text-muted-foreground">Загружаем страницу…</p>;
   if (got.isError) return <Failed what="страницу" message={got.error.message} />;
+  const items = extraRevision === got.data.revision ? [...got.data.items, ...extraItems] : got.data.items;
   const preset = { memory, page, revision: got.data.revision };
   return (
     <article data-slot="memory-page" className="flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-3 text-card-foreground">
       <h4 className="text-sm font-semibold">{got.data.title}</h4>
-      <PageCommands key={got.data.revision} commands={[
-        { action: "memory.page.item.put", label: "Добавить или изменить элемент", preset },
-        { action: "memory.page.item.remove", label: "Убрать элемент со страницы", preset },
-      ]} />
-      {got.data.items.length === 0 ? (
+      <PageCommands
+        key={got.data.revision}
+        commands={[
+          { action: "memory.page.item.put", label: "Добавить или изменить элемент", preset },
+          { action: "memory.page.item.remove", label: "Убрать элемент со страницы", preset },
+        ]}
+      />
+      {extraError !== undefined ? <Failed what="остальные элементы страницы" message={extraError} /> : null}
+      {loadingMore ? <p className="text-xs text-muted-foreground">Догружаем элементы страницы…</p> : null}
+      {items.length === 0 ? (
         <p className="text-sm text-muted-foreground">На этой странице пока нет заметок.</p>
       ) : (
         <ol className="divide-y">
-          {got.data.items.map((item) => <PageItemRow key={item.item} item={item} />)}
+          {items.map((item) => <PageItemRow key={item.item} item={item} />)}
         </ol>
       )}
     </article>
@@ -122,10 +215,18 @@ function PageBody({ memory, page }: { memory: string; page: string }) {
 }
 
 function Pages({ memory, open }: { memory: string; open: string | undefined }) {
-  const pages = useCall(memoryPageList, { memory }, PAGES);
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const cursor = cursorStack.at(-1);
+  const pages = useCall(
+    memoryPageList,
+    cursor === undefined ? { memory, limit: MAX_NOTES } : { memory, limit: MAX_NOTES, cursor },
+    PAGES,
+  );
   if (pages.isPending) return <p className="text-sm text-muted-foreground">Загружаем страницы…</p>;
   if (pages.isError) return <Failed what="страницы" message={pages.error.message} />;
-  if (pages.data.pages.length === 0) return <p className="text-sm text-muted-foreground">Для этой памяти пока нет страниц.</p>;
+  if (pages.data.pages.length === 0 && cursorStack.length === 0) {
+    return <p className="text-sm text-muted-foreground">Для этой памяти пока нет страниц.</p>;
+  }
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <ul data-slot="pages" className="divide-y rounded-lg border bg-card px-3 text-card-foreground">
@@ -140,6 +241,24 @@ function Pages({ memory, open }: { memory: string; open: string | undefined }) {
           </li>
         ))}
       </ul>
+      {(cursorStack.length > 0 || pages.data.nextCursor !== undefined) && (
+        <div className="flex items-center gap-2">
+          {cursorStack.length > 0 && (
+            <Button variant="outline" size="sm" onClick={() => setCursorStack((stack) => stack.slice(0, -1))}>
+              Назад
+            </Button>
+          )}
+          {pages.data.nextCursor !== undefined && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setCursorStack((stack) => [...stack, pages.data.nextCursor!])}
+            >
+              Дальше
+            </Button>
+          )}
+        </div>
+      )}
       {open === undefined ? null : <PageBody key={open} memory={memory} page={open} />}
     </div>
   );
@@ -159,7 +278,7 @@ function QuestionNote({ reference }: { reference: NonNullable<ShareQuestion["ref
 }
 
 function ShareQuestions({ memory }: { memory: string }) {
-  const open = useCall(requestOpen, {}, SHARES);
+  const open = useCall(requestOpen, { includeInput: true }, SHARES);
   if (open.isPending) return <p className="text-sm text-muted-foreground">Загружаем вопросы…</p>;
   if (open.isError) return <Failed what="вопросы" message={open.error.message} />;
   const questions = shareQuestions(open.data.requests as unknown as Open[], memory);
@@ -181,7 +300,14 @@ function ShareQuestions({ memory }: { memory: string }) {
 }
 
 function MemoryView({ memory, page }: { memory: string; page: string | undefined }) {
-  const notes = useCall(memoryList, { memory, limit: MAX_NOTES }, NOTES);
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const cursor = cursorStack.at(-1);
+  const topNotes = useCall(memoryList, { memory, topOnly: true, limit: MAX_NOTES }, NOTES);
+  const notes = useCall(
+    memoryList,
+    cursor === undefined ? { memory, limit: MAX_NOTES } : { memory, limit: MAX_NOTES, cursor },
+    NOTES,
+  );
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <section className="flex min-w-0 flex-col gap-2">
@@ -190,7 +316,13 @@ function MemoryView({ memory, page }: { memory: string; page: string | undefined
       </section>
       <section className="flex min-w-0 flex-col gap-2">
         <h3 className="text-sm font-semibold text-muted-foreground">Приоритетные заметки</h3>
-        {notes.isPending ? <p className="text-sm text-muted-foreground">Загружаем заметки…</p> : notes.isError ? <Failed what="заметки" message={notes.error.message} /> : <TopLayer notes={notes.data.notes} />}
+        {topNotes.isPending ? (
+          <p className="text-sm text-muted-foreground">Загружаем заметки…</p>
+        ) : topNotes.isError ? (
+          <Failed what="заметки" message={topNotes.error.message} />
+        ) : (
+          <TopLayer memory={memory} notes={topNotes.data.notes} />
+        )}
       </section>
       <section className="flex min-w-0 flex-col gap-2">
         <h3 className="text-sm font-semibold text-muted-foreground">Все заметки</h3>
@@ -198,14 +330,34 @@ function MemoryView({ memory, page }: { memory: string; page: string | undefined
           <p className="text-sm text-muted-foreground">Загружаем заметки…</p>
         ) : notes.isError ? (
           <Failed what="заметки" message={notes.error.message} />
-        ) : notes.data.notes.length === 0 ? (
+        ) : notes.data.notes.length === 0 && cursorStack.length === 0 ? (
           <p className="text-sm text-muted-foreground">У этого агента пока нет заметок.</p>
         ) : (
-          <ul data-slot="notes" className="divide-y rounded-lg border bg-card px-3 text-card-foreground">
-            {newestFirst(notes.data.notes).map((note) => (
-              <NoteRow key={note.note} note={note} showId />
-            ))}
-          </ul>
+          <>
+            <ul data-slot="notes" className="divide-y rounded-lg border bg-card px-3 text-card-foreground">
+              {newestFirst(notes.data.notes).map((note) => (
+                <NoteRow key={note.note} memory={memory} note={note} showId />
+              ))}
+            </ul>
+            {(cursorStack.length > 0 || notes.data.nextCursor !== undefined) && (
+              <div className="flex items-center gap-2">
+                {cursorStack.length > 0 && (
+                  <Button variant="outline" size="sm" onClick={() => setCursorStack((stack) => stack.slice(0, -1))}>
+                    Назад
+                  </Button>
+                )}
+                {notes.data.nextCursor !== undefined && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setCursorStack((stack) => [...stack, notes.data.nextCursor!])}
+                  >
+                    Дальше
+                  </Button>
+                )}
+              </div>
+            )}
+          </>
         )}
       </section>
       <section className="flex min-w-0 flex-col gap-2">

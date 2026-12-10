@@ -289,3 +289,66 @@ test("the target of a call to read a subject is one a grant can name, whatever t
   }
   expect(subjectTarget(sessionSubject("pi", "a/*"))).toBe("session/pi/a%2F%2A");
 });
+
+test("watch.list prioritizes troubled states, returns aggregate counts, supports kind filter and cursor pagination", async () => {
+  const RunStarted = record("workflow.run.started", z.object({ run: z.string() }));
+  const runRecords = plugin("fixture-runs", (api) => api.declare(RunStarted));
+  await rig([runRecords, watch({ silentAfter: 5 * MINUTE, sessionLoopRepeats: 3 })], async ({ niwa, clock }) => {
+    // 1. stuck session (goes silent after 5m)
+    await niwa.emit(Started, { session: "claude s-stuck", id: "s-1" });
+    await niwa.emit(TurnStarted, { session: "claude s-stuck", turn: 1 });
+
+    await clock.advance(6 * MINUTE);
+
+    // 2. looping session
+    await niwa.emit(Started, { session: "claude s-loop", id: "s-2" });
+    await niwa.emit(TurnStarted, { session: "claude s-loop", turn: 1 });
+    for (let i = 0; i < 3; i += 1) {
+      await clock.advance(1_000);
+      await niwa.emit(Activity, { session: "claude s-loop", tool: "Read" });
+    }
+
+    // 3. waiting-human session
+    await clock.advance(1_000);
+    await niwa.emit(Started, { session: "claude s-wait", id: "s-3" });
+    await niwa.emit(TurnStarted, { session: "claude s-wait", turn: 1 });
+    await niwa.emit(Asked, { id: "req-w", to: { kind: "owner" }, from: { kind: "session", harness: "claude", id: "s-wait" } });
+
+    // 4. working run (newest last)
+    await clock.advance(1_000);
+    await niwa.emit(RunStarted, { run: "run-1" });
+
+    // 5. idle session (older last than run-1)
+    await niwa.emit(Started, { session: "claude s-idle", id: "s-4" });
+
+    const page1 = await niwa.call(watchList, { limit: 3 });
+    expect(page1.subjects.map((one) => [String(one.subject), one.state])).toEqual([
+      ["session:claude s-stuck", "stuck"],
+      ["session:claude s-loop", "looping"],
+      ["session:claude s-wait", "waiting-human"],
+    ]);
+    expect(page1.counts).toEqual({ stuck: 1, looping: 1, "waiting-human": 1, working: 1, idle: 1 });
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeDefined();
+
+    const page2 = await niwa.call(watchList, { limit: 3, cursor: page1.nextCursor });
+    expect(page2.subjects.map((one) => String(one.subject))).toEqual(["run:run-1", "session:claude s-idle"]);
+    expect(page2.hasMore).toBeUndefined();
+    expect(page2.nextCursor).toBeUndefined();
+
+    const runsOnly = await niwa.call(watchList, { kind: "run" });
+    expect(runsOnly.subjects.map((one) => String(one.subject))).toEqual(["run:run-1"]);
+    expect(runsOnly.counts).toEqual({ working: 1 });
+
+    // Invalid/mismatched cursor and strict integer limit checks.
+    await expect(niwa.call(watchList, { cursor: page1.nextCursor, kind: "session" })).rejects.toThrow();
+    await expect(niwa.call(watchList, { cursor: "bad-cursor" })).rejects.toThrow();
+    await expect(niwa.call(watchList, { limit: 0 })).rejects.toThrow();
+    await expect(niwa.call(watchList, { limit: 101 })).rejects.toThrow();
+    await expect(niwa.call(watchList, { limit: 2.5 })).rejects.toThrow();
+  });
+});
+
+test("watch plugin declares its summary", () => {
+  expect(watch().summary).toBe("Session and run liveness and stall state");
+});

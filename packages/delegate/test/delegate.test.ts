@@ -8,7 +8,7 @@ import { action, grant, principalOf, record, stableJson } from "@niwa-labs/core"
 import type { Address, Caller, Question, StoredRecord } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import type { Plugin } from "@niwa-labs/plugin";
-import { RequestCreated, RequestId, requestAnswer, requestAsk, requestCancel, requestGet, requestResolve } from "@niwa-labs/requests/records";
+import { RequestCreated, RequestId, holdAnswerCheck, requestAnswer, requestAsk, requestCancel, requestGet, requestResolve } from "@niwa-labs/requests/records";
 import { baseStack, connect, connectAsOwner, createNiwa, eventually, requests, tempHome, testClock } from "@niwa-labs/testing";
 import type { NiwaApi, TestClock } from "@niwa-labs/testing";
 import { z } from "zod";
@@ -259,8 +259,21 @@ test("a revoked decision is no longer recalled, but a recall as of before the re
 
   await w.ask(input);
   await eventually(async () => (await w.to({ kind: "owner" })).length === 2);
-  const listed = await w.owner.call(delegateDecisionList, {});
+  const listedDefault = await w.owner.call(delegateDecisionList, {});
+  expect(listedDefault.items).toEqual([]);
+  const listed = await w.owner.call(delegateDecisionList, { includeRevoked: true });
   expect(listed.items).toEqual([expect.objectContaining({ id: decision, area: "style", kind: "owner", revoked: true })]);
+  const detail = await w.owner.call(delegateDecisionList, { id: decision as never });
+  expect(detail.items).toEqual([
+    expect.objectContaining({
+      id: decision,
+      area: "style",
+      kind: "owner",
+      revoked: true,
+      revokedReason: "changed my mind",
+      answer: { ids: ["spaces"] },
+    }),
+  ]);
 });
 
 test("requests waiting for the owner wait side by side", async () => {
@@ -542,7 +555,9 @@ test("a decision the request did not take is revoked, not left standing", async 
   await eventually(async () => (await w.records("delegate.revoked")).length === 1);
   expect((await w.records("delegate.revoked"))[0]?.data).toMatchObject({ decision: decided.decision });
   expect(await w.status(asked)).toBe("cancelled");
-  const listed = await w.owner.call(delegateDecisionList, {});
+  const listedDefault = await w.owner.call(delegateDecisionList, {});
+  expect(listedDefault.items).toEqual([]);
+  const listed = await w.owner.call(delegateDecisionList, { includeRevoked: true });
   expect(listed.items).toEqual([expect.objectContaining({ id: decided.decision, revoked: true })]);
 });
 
@@ -562,13 +577,13 @@ const OTHER: Address = { kind: "agent", id: "other" };
 function formAsker(): Plugin {
   return plugin("form-asker", (api) => {
     api.on(RequestCreated, { id: "start", filter: { "to.kind": "agent", "to.id": "starter" } }, async (_created, ctx) => {
-      await ctx.call(requestAsk, {
+      const asked = await ctx.call(requestAsk, {
         to: RIN,
         question: "size.pick" as never,
         input: { kind: "form", title: "How many?", schema: { type: "object", properties: { n: { type: "number" } }, required: ["n"] } } as Question,
         from: LEAD,
-        check: z.object({ n: z.number().min(0) }),
       });
+      holdAnswerCheck(asked.id, z.object({ n: z.number().min(0) }));
     });
   });
 }
@@ -631,6 +646,40 @@ test("a title on several lines is kept as a decision", async () => {
   await eventually(async () => (await w.status(asked)) === "answered");
   await eventually(async () => await hasDecision(w, "owner"));
   expect((await w.records("delegate.decided"))[0]?.data).toMatchObject({ description: "Tabs or spaces in Go, whatever the editor says about it lat…" });
+});
+
+test("delegate.decision.list paginates newest-first, hides revoked by default, and supports targeted id detail", async () => {
+  const w = await world();
+  const ids: string[] = [];
+  for (const label of ["First choice?", "Second choice?", "Third choice?"]) {
+    await w.ask(choice(label, "style"));
+    await eventually(async () => (await w.to({ kind: "owner" })).length === ids.length + 1);
+    const forward = (await w.to({ kind: "owner" })).at(-1)!;
+    await w.owner.call(requestAnswer, { id: forward.id as never, answer: { ids: ["tabs"] } });
+    await eventually(async () => (await w.records("delegate.decided")).length === ids.length + 1);
+    ids.push(((await w.records("delegate.decided")).at(-1)!.data as { id: string }).id);
+  }
+  const page1 = await w.owner.call(delegateDecisionList, { limit: 2 });
+  expect(page1.items.map((one) => String(one.id))).toEqual([ids[2]!, ids[1]!]);
+  expect(page1.items[0]?.revoked).toBeUndefined();
+  expect(page1.hasMore).toBe(true);
+  expect(page1.nextCursor).toBeDefined();
+
+  const page2 = await w.owner.call(delegateDecisionList, { limit: 2, cursor: page1.nextCursor });
+  expect(page2.items.map((one) => String(one.id))).toEqual([ids[0]!]);
+  expect(page2.hasMore).toBeUndefined();
+  expect(page2.nextCursor).toBeUndefined();
+
+  await expect(w.owner.call(delegateDecisionList, { limit: 0 as never })).rejects.toThrow();
+  await expect(w.owner.call(delegateDecisionList, { id: ids[0] as never, cursor: page1.nextCursor })).rejects.toThrow();
+
+  const desc = await w.host.describe();
+  expect(desc.plugins?.find((p) => p.name === "delegate")?.summary).toBe(
+    "Delegated request decisions, policy recall, and revocations",
+  );
+  expect(desc.actions.find((a) => a.name === "delegate._record")?.internal).toBe(true);
+  const catalog = (await w.owner.call("niwa.describe" as never, { prefix: "delegate." })) as { actions: Array<{ name: string }> };
+  expect(catalog.actions.map((a) => a.name)).not.toContain("delegate._record");
 });
 
 test("a host without the requests module does not start", async () => {
