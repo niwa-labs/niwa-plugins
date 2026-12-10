@@ -48,7 +48,7 @@ test("forge plugin advertises its summary and marks forge.push.config internal w
 
   const description = await host.niwa.describe();
   const pluginEntry = description.plugins?.find((p) => p.name === "forge");
-  expect(pluginEntry?.summary).toBe("GitLab PRs, checks, pipelines, jobs, and logs");
+  expect(pluginEntry?.summary).toBe("GitLab and GitHub PRs, checks, pipelines, jobs, and logs");
 
   // Wire describe exposes internal: true; default niwa.describe hides internal actions.
   expect(forgePushConfig.internal).toBe(true);

@@ -641,7 +641,11 @@ export function memory(options: MemoryOptions = {}): Plugin {
     const PAGE_GET_CURSOR_KEY = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
     const CONSOLIDATE_SECTIONS = ["merged", "lifted", "dropped", "retired"] as const;
     type ConsolidateSection = (typeof CONSOLIDATE_SECTIONS)[number];
-    const CONSOLIDATE_CURSOR_KEY = z.tuple([z.enum(CONSOLIDATE_SECTIONS), z.number().int().nonnegative()]);
+    const CONSOLIDATE_CURSOR_KEY = z.union([
+      z.tuple([z.enum(CONSOLIDATE_SECTIONS), z.number().int().nonnegative()]),
+      z.tuple([z.enum(CONSOLIDATE_SECTIONS), z.number().int().nonnegative(), z.number().int().nonnegative()]),
+    ]);
+    const CONTEXT_CURSOR_KEY = z.number().int().nonnegative();
 
     api.action(
       action(memoryGet, {
@@ -1516,7 +1520,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
     const formatConsolidationPage = (
       full: FullConsolidation,
       receiptId: string,
-      opts: { section?: ConsolidateSection; offset?: number; limit: number },
+      opts: { section?: ConsolidateSection; offset?: number; overviewStart?: number; limit: number },
     ): z.output<typeof memoryConsolidate.output> => {
       const counts = {
         merged: full.merged.length,
@@ -1529,7 +1533,20 @@ export function memory(options: MemoryOptions = {}): Plugin {
         const offset = opts.offset ?? 0;
         const list = full[opts.section];
         const end = offset + opts.limit;
-        const hasMore = end < list.length;
+        let nextKey:
+          | [ConsolidateSection, number]
+          | [ConsolidateSection, number, number]
+          | undefined;
+        if (end < list.length) {
+          nextKey = opts.overviewStart !== undefined ? [opts.section, end, opts.overviewStart] : [opts.section, end];
+        } else if (opts.overviewStart !== undefined) {
+          const nextSection = CONSOLIDATE_SECTIONS.slice(CONSOLIDATE_SECTIONS.indexOf(opts.section) + 1).find(
+            (sec) => full[sec].length > opts.overviewStart!,
+          );
+          if (nextSection !== undefined) {
+            nextKey = [nextSection, opts.overviewStart, opts.overviewStart];
+          }
+        }
         return {
           memory: full.memory,
           counts,
@@ -1537,13 +1554,13 @@ export function memory(options: MemoryOptions = {}): Plugin {
           lifted: opts.section === "lifted" ? full.lifted.slice(offset, end) : [],
           dropped: opts.section === "dropped" ? full.dropped.slice(offset, end) : [],
           retired: opts.section === "retired" ? full.retired.slice(offset, end) : [],
-          ...(hasMore
+          ...(nextKey !== undefined
             ? {
                 nextCursor: encodeCursor({
                   a: "memory.consolidate",
                   f: filterHash,
                   s: receiptId,
-                  k: [opts.section, end],
+                  k: nextKey,
                 }),
                 hasMore: true as const,
               }
@@ -1564,7 +1581,7 @@ export function memory(options: MemoryOptions = {}): Plugin {
                 a: "memory.consolidate",
                 f: filterHash,
                 s: receiptId,
-                k: [overflow, opts.limit],
+                k: [overflow, opts.limit, opts.limit],
               }),
               hasMore: true as const,
             }
@@ -1588,18 +1605,23 @@ export function memory(options: MemoryOptions = {}): Plugin {
               filterHash: hashCursorFilter({ memory }),
               keySchema: CONSOLIDATE_CURSOR_KEY,
             });
-            const [cursorSection, cursorOffset] = decoded.key;
-            if (input.section !== undefined && input.section !== cursorSection) {
-              throw new ValidationError(`consolidation cursor is for section "${cursorSection}", not "${input.section}"`);
-            }
+            const [cursorSection, cursorOffset, overviewStart] = decoded.key;
             const receiptId = typeof decoded.snapshot === "string" ? decoded.snapshot : "";
             const stored = receiptId.length === 0 ? undefined : readOp<FullConsolidation>(api.db.client, receiptId, "consolidate");
             if (stored === undefined || stored.memory !== memory) {
               throw new ValidationError("consolidation cursor references an unknown or expired receipt");
             }
+            if (input.section !== undefined && input.section !== cursorSection) {
+              return formatConsolidationPage(stored, receiptId, {
+                section: input.section,
+                offset: 0,
+                limit: pageLimit,
+              });
+            }
             return formatConsolidationPage(stored, receiptId, {
               section: cursorSection,
               offset: cursorOffset,
+              ...(input.section === undefined && overviewStart !== undefined ? { overviewStart } : {}),
               limit: pageLimit,
             });
           }
@@ -1761,30 +1783,59 @@ export function memory(options: MemoryOptions = {}): Plugin {
             const got = await ctx.step.outcome(agentGet, { agent: reader.id });
             project = directoryOf(got.status === "completed" ? got.value.definition.project?.cwd : undefined);
           }
-          const at = input.at ?? Number(journal().last());
-          const allNotes = input.at === undefined ? readNotes(api.db, input.memory) : readNotes(api.db, input.memory, at);
+          const filterHash = hashCursorFilter({
+            memory: input.memory,
+            query: input.query,
+            purpose: input.purpose,
+            for: stableJson(reader),
+            project: input.project ?? null,
+          });
+          let pinnedAt = input.at;
+          let withheldOffset = 0;
+          if (input.cursor !== undefined) {
+            const decoded = decodeCursor(input.cursor, {
+              action: "memory.context",
+              filterHash,
+              keySchema: CONTEXT_CURSOR_KEY,
+            });
+            if (typeof decoded.snapshot !== "number") {
+              throw new ValidationError("context cursor is missing pinned snapshot");
+            }
+            if (input.at !== undefined && input.at !== decoded.snapshot) {
+              throw new ValidationError("context cursor snapshot does not match requested at");
+            }
+            withheldOffset = decoded.key;
+            pinnedAt = decoded.snapshot;
+          }
+          const at = pinnedAt ?? Number(journal().last());
+          const allNotes = pinnedAt === undefined ? readNotes(api.db, input.memory) : readNotes(api.db, input.memory, pinnedAt);
           const who: Reader = home ? { kind: "home" } : { kind: "other", ...(project === undefined ? {} : { project }) };
           const holding = allNotes.filter((note) => holds(note) && holdsFor(note.project, input.project));
           const stands = holding.map((note) => ({
             note,
-            standing: standing(note, who, readShareState(api.db, input.memory, note.note, note.revision, reader, input.purpose, input.at)),
+            standing: standing(note, who, readShareState(api.db, input.memory, note.note, note.revision, reader, input.purpose, pinnedAt)),
           }));
           const pageLimit = input.limit ?? 5;
           const includeDetail = input.includeDetail === true;
           // What backs a note is searched only for its own readers: a match on it would tell of it.
           const readable = stands.filter((one) => one.standing === "told").map(({ note }) => ({ text: home ? `${note.text}\n${note.detail ?? ""}` : note.text, value: note }));
-          const items = rank(input.query, readable, pageLimit).map(({ value }) => conclusion(value, who, includeDetail));
+          const items =
+            input.cursor === undefined
+              ? rank(input.query, readable, pageLimit).map(({ value }) => conclusion(value, who, includeDetail))
+              : [];
           // The notes about the owner that match are ranked apart: they do not use up the room of what may be told.
           const aboutOwner = stands.filter((one) => one.standing === "private").map(({ note }) => ({ text: note.text, value: note }));
           const allPrivateMatched = rank(input.query, aboutOwner, Math.max(aboutOwner.length, 1)).map(({ value }) => value);
-          const matched = allPrivateMatched.slice(0, pageLimit);
+          const withheldEnd = withheldOffset + pageLimit;
+          const matched = allPrivateMatched.slice(withheldOffset, withheldEnd);
           const withheldCount = allPrivateMatched.length;
+          const hasMore = withheldEnd < withheldCount;
           const withheld: Withheld[] = [];
           const asks: NoteView[] = [];
-          // An answer read again at its position asks nobody: it says only whether the owner had been asked.
-          const asking = input.at === undefined;
+          // An answer read again at its position or via cursor asks nobody: it says only whether the owner had been asked.
+          const asking = input.at === undefined && input.cursor === undefined;
           for (const note of matched) {
-            const share = readShareState(api.db, input.memory, note.note, note.revision, reader, input.purpose, input.at);
+            const share = readShareState(api.db, input.memory, note.note, note.revision, reader, input.purpose, pinnedAt);
             const status = share === "refused" ? "refused" : share === "asked" || (share === undefined && asking) ? "asked" : "not-asked";
             withheld.push({ note: note.note, reason: "about-the-owner", status });
             if (share === undefined && asking) asks.push(note);
@@ -1823,6 +1874,17 @@ export function memory(options: MemoryOptions = {}): Plugin {
             items: items.filter((item) => readNote(api.db, input.memory, item.note)?.status !== "erased"),
             withheld,
             ...(withheldCount > 0 ? { withheldCount } : {}),
+            ...(hasMore
+              ? {
+                  nextCursor: encodeCursor({
+                    a: "memory.context",
+                    f: filterHash,
+                    s: at,
+                    k: withheldEnd,
+                  }),
+                  hasMore: true as const,
+                }
+              : {}),
           };
         },
       }),

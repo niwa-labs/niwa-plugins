@@ -138,7 +138,7 @@ export interface ForgeOptions {
 }
 
 /** Concise domain summary advertised by the forge plugin. */
-const FORGE_SUMMARY = "GitLab PRs, checks, pipelines, jobs, and logs";
+const FORGE_SUMMARY = "GitLab and GitHub PRs, checks, pipelines, jobs, and logs";
 
 /** The script of the push reaction, as it ships with the module. */
 const PUSH_REACTION_SCRIPT = fileURLToPath(new URL("./workflows/push-reaction.ts", import.meta.url));

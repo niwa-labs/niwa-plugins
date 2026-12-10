@@ -465,6 +465,7 @@ export const memoryContext = actionRef("memory.context", {
     includeDetail: z.boolean().optional().describe("Include backing detail when caller owns the memory"),
     limit: z.number().int().min(1).max(20).optional().describe("Max allowed conclusions returned (default 5, max 20)"),
     at: At.optional().describe("Read non-interactively at journal sequence without asking owner"),
+    cursor: Cursor.optional().describe("Pagination cursor for remaining withheld private notes at pinned journal sequence"),
   }),
   output: z.object({
     memory: z.object({ kind: z.literal("agent"), id: MemoryName }),
@@ -474,6 +475,8 @@ export const memoryContext = actionRef("memory.context", {
     items: z.array(ContextItem),
     withheld: z.array(Withheld),
     withheldCount: z.number().int().nonnegative().optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 

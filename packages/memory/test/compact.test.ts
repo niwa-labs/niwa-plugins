@@ -219,23 +219,169 @@ test("memory.consolidate paginates stored receipt without re-running consolidati
   expect(consolidatedRecords).toHaveLength(1);
 });
 
-test("memory.context reports full withheldCount even when private matches exceed limit", async () => {
+test("memory.consolidate overview cursor advances across multiple overflowing sections and supports section jumps without re-running", async () => {
+  const host = await memoryHost({ limits: { notes: 3, staleAfter: 1000 } });
+  // Create 3 duplicate pairs (via correct) so merged.length === 3.
+  for (let i = 0; i < 3; i += 1) {
+    await host.as(rin, "memory.note", { text: `Duplicate target ${String(i)} alpha` });
+    const dup = await host.as<{ note: string }>(rin, "memory.note", { text: `Temporary text ${String(i)} beta` });
+    await host.as(rin, "memory.correct", { note: dup.note, text: `Duplicate target ${String(i)} alpha` });
+  }
+  // Create 3 surplus unique notes so retired.length === 3 (6 surviving notes, limit 3).
+  for (let i = 0; i < 3; i += 1) {
+    await host.as(rin, "memory.note", { text: `Surplus note ${String(i)} gamma ${String(i * 31)}` });
+  }
+
+  type ConsolidatePage = {
+    memory: string;
+    counts: { merged: number; lifted: number; dropped: number; retired: number };
+    merged: Array<{ note: string; into: string }>;
+    lifted: string[];
+    dropped: string[];
+    retired: string[];
+    nextCursor?: string;
+    hasMore?: true;
+  };
+
+  const page1 = await host.as<ConsolidatePage>(rin, "memory.consolidate", { limit: 2 });
+  expect(page1.counts.merged).toBe(3);
+  expect(page1.counts.retired).toBe(3);
+  expect(page1.merged).toHaveLength(2);
+  expect(page1.retired).toHaveLength(2);
+  expect(page1.hasMore).toBe(true);
+  expect(page1.nextCursor).toBeDefined();
+
+  const allMerged = [...page1.merged];
+  const allRetired = [...page1.retired];
+  let cursor = page1.nextCursor;
+  let pages = 1;
+  while (cursor !== undefined) {
+    pages += 1;
+    const next = await host.as<ConsolidatePage>(rin, "memory.consolidate", { limit: 2, cursor });
+    allMerged.push(...next.merged);
+    allRetired.push(...next.retired);
+    cursor = next.nextCursor;
+  }
+  expect(pages).toBe(3);
+  expect(allMerged).toHaveLength(3);
+  expect(new Set(allMerged.map((m) => m.note)).size).toBe(3);
+  expect(allRetired).toHaveLength(3);
+  expect(new Set(allRetired).size).toBe(3);
+
+  // Jumping directly to a different section on the saved receipt via { section, cursor } works without re-running.
+  const jumped1 = await host.as<ConsolidatePage>(rin, "memory.consolidate", {
+    section: "retired",
+    limit: 2,
+    cursor: page1.nextCursor,
+  });
+  expect(jumped1.merged).toEqual([]);
+  expect(jumped1.retired).toHaveLength(2);
+  expect(jumped1.hasMore).toBe(true);
+  expect(jumped1.nextCursor).toBeDefined();
+  const jumped2 = await host.as<ConsolidatePage>(rin, "memory.consolidate", {
+    section: "retired",
+    limit: 2,
+    cursor: jumped1.nextCursor,
+  });
+  expect(jumped2.retired).toHaveLength(1);
+  expect(jumped2.hasMore).toBeUndefined();
+  expect(new Set([...jumped1.retired, ...jumped2.retired])).toEqual(new Set(allRetired));
+
+  // Only ONE consolidation record was written across all overview pages and direct section jumps.
+  const consolidatedRecords = (await host.records()).filter((r) => r.type === "memory.consolidated");
+  expect(consolidatedRecords).toHaveLength(1);
+});
+
+test("memory.context reports full withheldCount and paginates remaining withheld notes without extra ShareWanted records", async () => {
   const host = await memoryHost({}, {
     agents: [
       { name: "rin", harness: "h", prompt: "p" },
       { name: "bob", harness: "h", prompt: "p" },
     ],
   });
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 5; i += 1) {
     await host.as(rin, "memory.note", { text: `Owner schedule detail ${String(i)}.`, about: "owner" });
   }
-  const res = await host.as<{ items: unknown[]; withheld: unknown[]; withheldCount?: number }>(bob, "memory.context", {
+  type ContextPage = {
+    at: number;
+    items: unknown[];
+    withheld: Array<{ note: string; reason: string; status?: string }>;
+    withheldCount?: number;
+    nextCursor?: string;
+    hasMore?: true;
+  };
+  const page1 = await host.as<ContextPage>(bob, "memory.context", {
     memory: "rin",
     query: "schedule",
     purpose: "plan meeting",
     limit: 2,
   });
-  expect(res.items).toEqual([]);
-  expect(res.withheld).toHaveLength(2);
-  expect(res.withheldCount).toBe(4);
+  expect(page1.items).toEqual([]);
+  expect(page1.withheld).toHaveLength(2);
+  expect(page1.withheld.every((w) => w.status === "asked")).toBe(true);
+  expect(page1.withheldCount).toBe(5);
+  expect(page1.hasMore).toBe(true);
+  expect(page1.nextCursor).toBeDefined();
+
+  const shareWantedAfterPage1 = (await host.records()).filter((r) => r.type === "memory.share.wanted");
+  expect(shareWantedAfterPage1).toHaveLength(2);
+
+  // Add another matching owner note after page 1 to verify cursor stays pinned to page1.at.
+  await host.as(rin, "memory.note", { text: "Owner schedule detail late.", about: "owner" });
+
+  const page2 = await host.as<ContextPage>(bob, "memory.context", {
+    memory: "rin",
+    query: "schedule",
+    purpose: "plan meeting",
+    limit: 2,
+    cursor: page1.nextCursor,
+  });
+  expect(page2.at).toBe(page1.at);
+  expect(page2.items).toEqual([]);
+  expect(page2.withheld).toHaveLength(2);
+  expect(page2.withheld.every((w) => w.status === "not-asked")).toBe(true);
+  expect(page2.withheldCount).toBe(5);
+  expect(page2.hasMore).toBe(true);
+  expect(page2.nextCursor).toBeDefined();
+
+  const page3 = await host.as<ContextPage>(bob, "memory.context", {
+    memory: "rin",
+    query: "schedule",
+    purpose: "plan meeting",
+    limit: 2,
+    cursor: page2.nextCursor,
+  });
+  expect(page3.at).toBe(page1.at);
+  expect(page3.items).toEqual([]);
+  expect(page3.withheld).toHaveLength(1);
+  expect(page3.withheld.every((w) => w.status === "not-asked")).toBe(true);
+  expect(page3.withheldCount).toBe(5);
+  expect(page3.hasMore).toBeUndefined();
+  expect(page3.nextCursor).toBeUndefined();
+
+  const seenNotes = new Set([...page1.withheld, ...page2.withheld, ...page3.withheld].map((w) => w.note));
+  expect(seenNotes.size).toBe(5);
+
+  // Zero additional ShareWanted records emitted while paginating withheld notes.
+  const shareWantedAfterAll = (await host.records()).filter((r) => r.type === "memory.share.wanted");
+  expect(shareWantedAfterAll).toHaveLength(2);
+
+  // Mismatched query or mismatched at rejects cursor.
+  await expect(
+    host.as(bob, "memory.context", {
+      memory: "rin",
+      query: "other",
+      purpose: "plan meeting",
+      cursor: page1.nextCursor,
+    }),
+  ).rejects.toThrow();
+  await expect(
+    host.as(bob, "memory.context", {
+      memory: "rin",
+      query: "schedule",
+      purpose: "plan meeting",
+      at: page1.at + 1,
+      cursor: page1.nextCursor,
+    }),
+  ).rejects.toThrow();
 });
