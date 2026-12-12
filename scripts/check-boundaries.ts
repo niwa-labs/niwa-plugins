@@ -196,6 +196,11 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
 };
 
 const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
+  "@niwa-labs/apps": extraPlugin({
+    "@niwa-labs/kv": RECORDS,
+    "@niwa-labs/sessions": RECORDS,
+    "@niwa-labs/workflow": RECORDS,
+  }),
   "@niwa-labs/forge": extraPlugin({}, PLUGIN_FLOW),
   "@niwa-labs/watch": extraPlugin(),
   "@niwa-labs/triage": extraPlugin({
@@ -351,6 +356,12 @@ function isCockpitFile(pkgDir: string, path: string): boolean {
   return /^src\/cockpit(\.tsx?)?$/.test(inside) || inside.startsWith("src/cockpit/");
 }
 
+/** Standalone example bundles (such as reference Niwa Apps) live outside a package's host source tree. */
+function isExampleFile(pkgDir: string, path: string): boolean {
+  const inside = relative(pkgDir, path).split(sep).join("/");
+  return inside.startsWith("examples/");
+}
+
 /** What only a cockpit module may import: the cockpit's own libraries and React. */
 function isCockpitLibrary(specifier: string): boolean {
   return (
@@ -423,6 +434,7 @@ export function checkPackages(
 
     for (const file of pkg.files) {
       if (!/\.(ts|tsx|mts|cts)$/.test(file.path)) continue;
+      if (isExampleFile(pkg.dir, file.path)) continue;
       const cockpitFile = isCockpitFile(pkg.dir, file.path);
       for (const specifier of importsOf(file.source)) {
         if (specifier.startsWith(".")) {

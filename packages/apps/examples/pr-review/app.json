@@ -1,0 +1,5 @@
+{
+  "title": "PR Review",
+  "description": "List observed pull requests from forge, run sandboxed agent reviews, and save review notes.",
+  "entry": "index.html"
+}

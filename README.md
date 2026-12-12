@@ -15,6 +15,7 @@ actions and which records a workflow can read or wait for.
 | [`@niwa-labs/memory`](packages/memory/README.md) | Keeps notes with provenance, memory pages and consolidation for agents. |
 | [`@niwa-labs/commitments`](packages/commitments/README.md) | Tracks promises, deadlines and outcomes and uses the host's timers for reminders. |
 | [`@niwa-labs/delegate`](packages/delegate/README.md) | Delegates specified owner decisions, with escalation to the owner and the ability to recall the delegation. |
+| [`@niwa-labs/apps`](packages/apps/README.md) | Publishes and hosts versioned interactive web apps on Niwa with a shared `window.niwa` bridge, persistent state and file storage, sandboxed app workflows, and a Cockpit gallery and frame. |
 
 [Rin](https://github.com/niwa-labs/niwa-rin) composes memory, commitments and
 delegate. [pstack](https://github.com/niwa-labs/niwa-pstack) composes forge,

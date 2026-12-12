@@ -1,0 +1,778 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PR Review</title>
+  <link rel="stylesheet" href="/a/_/niwa.css">
+  <style>
+    :root {
+      --surface-subtle: color-mix(in oklch, var(--muted) 65%, var(--background));
+    }
+
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.9rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      background: color-mix(in oklch, var(--background) 92%, transparent);
+      backdrop-filter: blur(8px);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .sub {
+      color: var(--muted-foreground);
+      font-size: 0.8rem;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.7rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+    }
+
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+
+    .pill {
+      padding: 0.28rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted-foreground);
+    }
+
+    .pill.active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+
+    .layout {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(20rem, 0.85fr);
+      min-height: 0;
+    }
+
+    @media (max-width: 960px) {
+      .layout {
+        grid-template-columns: 1fr;
+      }
+      .detail-pane {
+        border-left: none !important;
+        border-top: 1px solid var(--border);
+      }
+    }
+
+    .list-pane {
+      padding: 1rem 1.25rem 1.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+      min-width: 0;
+    }
+
+    .detail-pane {
+      border-left: 1px solid var(--border);
+      background: var(--surface-subtle);
+      padding: 1rem 1.15rem 1.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+      min-width: 0;
+    }
+
+    .pr-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+
+    .pr-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 0.8rem 0.9rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.48rem;
+      cursor: pointer;
+      transition: border-color 120ms ease;
+    }
+
+    .pr-card:hover {
+      border-color: var(--ring);
+    }
+
+    .pr-card.selected {
+      border-color: var(--primary);
+      background: color-mix(in oklch, var(--accent) 65%, var(--card));
+    }
+
+    .pr-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .pr-title {
+      margin: 0;
+      font-size: 0.92rem;
+      font-weight: 600;
+      line-height: 1.38;
+      word-break: break-word;
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.74rem;
+      color: var(--muted-foreground);
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.08rem 0.45rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--muted);
+      color: var(--foreground);
+      font-size: 0.72rem;
+    }
+
+    .mono { font-family: var(--font-mono); }
+
+    .chip.green,
+    .chip.approve {
+      border-color: color-mix(in oklch, var(--state-done) 55%, var(--border));
+      color: var(--state-done);
+      background: color-mix(in oklch, var(--state-done) 12%, var(--card));
+    }
+
+    .chip.red,
+    .chip.changes {
+      border-color: color-mix(in oklch, var(--state-failed) 55%, var(--border));
+      color: var(--state-failed);
+      background: color-mix(in oklch, var(--state-failed) 12%, var(--card));
+    }
+
+    .chip.pending,
+    .chip.comment {
+      border-color: color-mix(in oklch, var(--state-waiting) 55%, var(--border));
+      color: var(--state-waiting);
+      background: color-mix(in oklch, var(--state-waiting) 12%, var(--card));
+    }
+
+    .chip.running {
+      border-color: color-mix(in oklch, var(--state-running) 55%, var(--border));
+      color: var(--state-running);
+      background: color-mix(in oklch, var(--state-running) 12%, var(--card));
+    }
+
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 0.9rem 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .panel h2,
+    .panel h3 {
+      margin: 0;
+      font-size: 0.92rem;
+      font-weight: 650;
+    }
+
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      opacity: 0.9;
+      background: var(--primary);
+      color: var(--primary-foreground);
+    }
+
+    .btn-sm {
+      font-size: 0.78rem;
+      padding: 0.28rem 0.6rem;
+    }
+
+    .highlights {
+      margin: 0;
+      padding-left: 1.15rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.28rem;
+      font-size: 0.84rem;
+    }
+
+    .manual-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.2fr 6.5rem;
+      gap: 0.45rem;
+    }
+
+    @media (max-width: 640px) {
+      .manual-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .notes-area {
+      width: 100%;
+      min-height: 5.5rem;
+      resize: vertical;
+      font-size: 0.84rem;
+    }
+
+    .empty-box {
+      padding: 1.1rem;
+      border: 1px dashed var(--border);
+      border-radius: var(--radius-md);
+      text-align: center;
+      color: var(--muted-foreground);
+      font-size: 0.84rem;
+    }
+
+    .empty-box strong {
+      display: block;
+      color: var(--foreground);
+      margin-bottom: 0.25rem;
+    }
+
+    .alert {
+      margin: 0.75rem 1.25rem 0;
+      padding: 0.65rem 0.85rem;
+      border-radius: var(--radius-md);
+      border: 1px solid color-mix(in oklch, var(--destructive) 45%, var(--border));
+      background: color-mix(in oklch, var(--destructive) 10%, var(--card));
+      font-size: 0.84rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>PR Review</h1>
+      <div class="sub" id="statusSub">Loading pull requests…</div>
+    </div>
+    <div class="toolbar">
+      <input id="focusInput" type="text" placeholder="Optional review focus (e.g. security, tests)…" style="min-width: 16rem; font-size: 0.84rem;">
+      <button id="refreshBtn" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <section class="filters">
+    <div class="pills" id="statePills"></div>
+    <span class="sub mono" id="wfChip"></span>
+  </section>
+
+  <div id="errorBanner" class="alert hidden" role="alert">
+    <span id="errorText"></span>
+    <button id="dismissErrorBtn" class="btn-sm" type="button">Dismiss</button>
+  </div>
+
+  <div class="layout">
+    <main class="list-pane">
+      <div class="pr-list" id="prList"></div>
+
+      <details class="panel" id="manualPanel">
+        <summary style="cursor: pointer; font-size: 0.85rem; font-weight: 600;">Review a PR by coordinates</summary>
+        <div class="manual-grid" style="margin-top: 0.5rem;">
+          <input id="manualHost" type="text" placeholder="gitlab.example.com">
+          <input id="manualPath" type="text" placeholder="group/project">
+          <input id="manualNumber" type="number" min="1" step="1" placeholder="#42">
+        </div>
+        <div class="row-between">
+          <span class="sub">Runs <code class="mono">workflows/review.ts</code> directly via <code class="mono">niwa.start("review", ...)</code>.</span>
+          <button id="manualRunBtn" class="btn-primary btn-sm" type="button">Run review</button>
+        </div>
+      </details>
+    </main>
+
+    <aside class="detail-pane" id="detailPane"></aside>
+  </div>
+
+  <script type="module">
+    const STATE_FILTERS = [
+      { id: "open", label: "Open" },
+      { id: "merged", label: "Merged" },
+      { id: "closed", label: "Closed" },
+      { id: "all", label: "All" },
+    ];
+
+    const state = {
+      forgeAvailable: true,
+      forgeMessage: "",
+      filter: "open",
+      prs: [],
+      selectedKey: null,
+      // Persisted in niwa.state under "reviews": Record<prKey, { repo, number, title, verdict, summary, highlights, checks, runId, reviewedAt, note }>
+      reviews: {},
+      // Active in-progress runs: Map<prKey, { runId, startedAt }>
+      activeRuns: new Map(),
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const statusSub = $("statusSub");
+    const wfChip = $("wfChip");
+    const statePills = $("statePills");
+    const prList = $("prList");
+    const detailPane = $("detailPane");
+    const focusInput = $("focusInput");
+    const refreshBtn = $("refreshBtn");
+    const errorBanner = $("errorBanner");
+    const errorText = $("errorText");
+    const dismissErrorBtn = $("dismissErrorBtn");
+    const manualHost = $("manualHost");
+    const manualPath = $("manualPath");
+    const manualNumber = $("manualNumber");
+    const manualRunBtn = $("manualRunBtn");
+
+    function esc(value) {
+      return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+    }
+
+    function prKey(repo, number) {
+      return `${repo.host}/${repo.path}#${number}`;
+    }
+
+    function showError(msg) {
+      errorText.textContent = msg;
+      errorBanner.classList.remove("hidden");
+    }
+
+    function clearError() {
+      errorBanner.classList.add("hidden");
+      errorText.textContent = "";
+    }
+
+    function isPluginMissingError(err) {
+      const msg = String(err?.message ?? err ?? "").toLowerCase();
+      return err?.status === 404 || err?.status === 403 || msg.includes("unknown action") || msg.includes("not found");
+    }
+
+    async function persistReviews() {
+      try {
+        await niwa.state.set("reviews", state.reviews);
+      } catch (err) {
+        showError(`Could not save review state: ${err.message || err}`);
+      }
+    }
+
+    function renderFilters() {
+      statePills.innerHTML = STATE_FILTERS.map((f) => {
+        const active = f.id === state.filter ? " active" : "";
+        return `<button type="button" class="pill${active}" data-filter="${f.id}">${esc(f.label)}</button>`;
+      }).join("");
+      const wfId = niwa.app?.workflows?.review;
+      wfChip.textContent = wfId ? `workflow: ${wfId}` : "workflow: review";
+    }
+
+    function renderPrList() {
+      renderFilters();
+      if (!state.forgeAvailable) {
+        statusSub.textContent = "Forge plugin unavailable";
+        prList.innerHTML = `
+          <div class="empty-box">
+            <strong>Forge plugin is not installed or no repositories are watched</strong>
+            ${esc(state.forgeMessage || "Enable @niwa-labs/forge and watch a repository with forge.repo.watch to list PRs automatically.")}
+          </div>
+        `;
+        return;
+      }
+
+      statusSub.textContent = `${state.prs.length} ${state.filter === "all" ? "" : state.filter + " "}PR${state.prs.length === 1 ? "" : "s"} observed`;
+
+      if (state.prs.length === 0) {
+        prList.innerHTML = `
+          <div class="empty-box">
+            <strong>No ${state.filter === "all" ? "" : esc(state.filter) + " "}pull requests observed</strong>
+            Watch a repository with <code class="mono">forge.repo.watch</code> or use the manual coordinates form below.
+          </div>
+        `;
+        return;
+      }
+
+      prList.innerHTML = state.prs.map((item) => {
+        const repo = item.pr.repo;
+        const key = prKey(repo, item.pr.number);
+        const saved = state.reviews[key];
+        const activeRun = state.activeRuns.get(key);
+        const selected = key === state.selectedKey ? " selected" : "";
+
+        return `
+          <article class="pr-card${selected}" data-select="${esc(key)}">
+            <div class="pr-head">
+              <h3 class="pr-title"><span class="mono">#${item.pr.number}</span> ${esc(item.title)}</h3>
+              <button
+                type="button"
+                class="btn-primary btn-sm"
+                data-review="${esc(key)}"
+                ${activeRun ? "disabled" : ""}
+              >${activeRun ? "Reviewing…" : saved?.verdict ? "Re-review" : "Review"}</button>
+            </div>
+            <div class="meta-row">
+              <span class="chip mono">${esc(repo.host)}/${esc(repo.path)}</span>
+              <span class="chip mono">${esc(item.branch)} → ${esc(item.base)}</span>
+              <span class="chip ${esc(item.checks)}">CI: ${esc(item.checks)}</span>
+              ${item.draft ? `<span class="chip">draft</span>` : ""}
+              ${item.author ? `<span class="chip">@${esc(item.author)}</span>` : ""}
+              ${activeRun ? `<span class="chip running">running</span>` : ""}
+              ${saved?.verdict ? `<span class="chip ${esc(saved.verdict)}">${esc(saved.verdict)}</span>` : ""}
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    function renderDetail() {
+      const key = state.selectedKey;
+      const savedList = Object.entries(state.reviews).sort(([, a], [, b]) => (b.reviewedAt ?? 0) - (a.reviewedAt ?? 0));
+
+      if (!key) {
+        detailPane.innerHTML = `
+          <div class="panel">
+            <h2>Review Verdict &amp; Notes</h2>
+            <div class="empty-box">Select a pull request or run a review to view its structured verdict and save notes.</div>
+          </div>
+          ${renderHistoryBlock(savedList)}
+        `;
+        return;
+      }
+
+      const pr = state.prs.find((item) => prKey(item.pr.repo, item.pr.number) === key);
+      const saved = state.reviews[key];
+      const activeRun = state.activeRuns.get(key);
+      const title = pr?.title ?? saved?.title ?? key;
+      const runId = activeRun?.runId ?? saved?.runId;
+
+      detailPane.innerHTML = `
+        <section class="panel">
+          <div class="row-between">
+            <h2>${esc(title)}</h2>
+            ${runId ? `<button type="button" class="btn-sm" data-open-run="${esc(runId)}">Open Run (${esc(runId)})</button>` : ""}
+          </div>
+          <div class="meta-row">
+            <span class="chip mono">${esc(key)}</span>
+            ${saved?.checks ? `<span class="chip ${esc(saved.checks)}">CI: ${esc(saved.checks)}</span>` : ""}
+            ${activeRun ? `<span class="chip running">Review running…</span>` : ""}
+            ${saved?.verdict ? `<span class="chip ${esc(saved.verdict)}">Verdict: ${esc(saved.verdict)}</span>` : ""}
+          </div>
+
+          ${saved?.summary ? `
+            <p style="margin: 0.2rem 0 0; font-size: 0.88rem; line-height: 1.5; white-space: pre-wrap;">${esc(saved.summary)}</p>
+          ` : activeRun ? `
+            <div class="empty-box">Sandboxed workflow <code class="mono">${esc(activeRun.runId)}</code> is inspecting this PR…</div>
+          ` : `
+            <div class="empty-box">No review run yet for this pull request.</div>
+          `}
+
+          ${Array.isArray(saved?.highlights) && saved.highlights.length > 0 ? `
+            <div>
+              <div class="sub" style="margin-bottom: 0.3rem; font-weight: 600;">Highlights</div>
+              <ul class="highlights">${saved.highlights.map((h) => `<li>${esc(h)}</li>`).join("")}</ul>
+            </div>
+          ` : ""}
+
+          ${saved?.reviewedAt ? `<div class="sub">Reviewed ${new Date(saved.reviewedAt).toLocaleString()}</div>` : ""}
+        </section>
+
+        <section class="panel">
+          <div class="row-between">
+            <h3>Saved Review Notes</h3>
+            <span class="sub">Persisted in niwa.state</span>
+          </div>
+          <textarea id="noteEditor" class="notes-area" placeholder="Add follow-up notes or review checklist items for this PR…">${esc(saved?.note ?? "")}</textarea>
+          <div class="row-between">
+            <span class="sub" id="noteSavedHint"></span>
+            <button type="button" class="btn-sm" id="saveNoteBtn">Save note</button>
+          </div>
+        </section>
+
+        ${renderHistoryBlock(savedList)}
+      `;
+    }
+
+    function renderHistoryBlock(savedList) {
+      if (savedList.length === 0) return "";
+      return `
+        <section class="panel">
+          <div class="row-between">
+            <h3>Past Reviews</h3>
+            <span class="sub">${savedList.length}</span>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 0.4rem;">
+            ${savedList.slice(0, 12).map(([key, rec]) => `
+              <div class="row-between" style="padding: 0.4rem 0.5rem; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer;" data-select="${esc(key)}">
+                <div style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8rem;">
+                  <span class="mono">${esc(key)}</span>
+                  ${rec.title ? ` · ${esc(rec.title)}` : ""}
+                </div>
+                <div style="display: inline-flex; gap: 0.3rem; align-items: center;">
+                  ${rec.verdict ? `<span class="chip ${esc(rec.verdict)}">${esc(rec.verdict)}</span>` : ""}
+                  ${rec.runId ? `<button type="button" class="btn-sm" data-open-run="${esc(rec.runId)}">Run</button>` : ""}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </section>
+      `;
+    }
+
+    async function waitForReviewRun(runId) {
+      let currentRun = runId;
+      for (;;) {
+        const status = await niwa.call("workflow.wait", {
+          run: currentRun,
+          timeoutMs: 20000,
+          includeResult: true,
+        });
+        if (status.state === "running") continue;
+        if (status.state === "paused") {
+          throw new Error(status.reason ? `Review workflow paused: ${status.reason}` : "Review workflow paused");
+        }
+        const outcome = status.outcome;
+        if (outcome?.status === "done") return { runId: currentRun, result: outcome.result };
+        if (outcome?.status === "superseded" && outcome.by) {
+          currentRun = outcome.by;
+          continue;
+        }
+        if (outcome?.status === "cancelled") throw new Error("Review workflow was cancelled");
+        throw new Error(outcome?.error?.message || "Review workflow failed");
+      }
+    }
+
+    async function startReview(repo, number, fallbackTitle) {
+      clearError();
+      const targetRepo = { host: repo.host, path: repo.path };
+      const key = prKey(targetRepo, number);
+      state.selectedKey = key;
+
+      const focus = focusInput.value.trim();
+      const args = { repo: targetRepo, number, ...(focus ? { focus } : {}) };
+
+      try {
+        const started = await niwa.start("review", args);
+        state.activeRuns.set(key, { runId: started.run, startedAt: Date.now() });
+        renderPrList();
+        renderDetail();
+
+        const { runId, result } = await waitForReviewRun(started.run);
+        const prev = state.reviews[key] ?? {};
+        state.reviews = {
+          ...state.reviews,
+          [key]: {
+            ...prev,
+            repo: targetRepo,
+            number,
+            title: result?.title ?? fallbackTitle ?? prev.title ?? `#${number}`,
+            checks: result?.checks ?? prev.checks,
+            verdict: result?.verdict ?? "comment",
+            summary: result?.summary ?? "",
+            highlights: Array.isArray(result?.highlights) ? result.highlights : [],
+            reviewedAt: result?.reviewedAt ?? Date.now(),
+            runId,
+          },
+        };
+        await persistReviews();
+      } catch (err) {
+        showError(`Review failed for ${key}: ${err.message || err}`);
+      } finally {
+        state.activeRuns.delete(key);
+        renderPrList();
+        renderDetail();
+      }
+    }
+
+    async function loadPrs() {
+      clearError();
+      const viewer = await niwa.viewer().catch(() => null);
+      if (viewer && !viewer.can("forge.pr.list")) {
+        state.forgeAvailable = false;
+        state.forgeMessage = "Action forge.pr.list is not registered on this host.";
+        state.prs = [];
+        renderPrList();
+        renderDetail();
+        return;
+      }
+
+      const input = state.filter === "all" ? { allStates: true, limit: 50 } : { state: state.filter, limit: 50 };
+      try {
+        const res = await niwa.call("forge.pr.list", input);
+        state.forgeAvailable = true;
+        state.prs = Array.isArray(res?.items) ? res.items : [];
+        if (!state.selectedKey && state.prs.length > 0) {
+          const first = state.prs[0];
+          state.selectedKey = prKey(first.pr.repo, first.pr.number);
+        }
+      } catch (err) {
+        if (isPluginMissingError(err)) {
+          state.forgeAvailable = false;
+          state.forgeMessage = err.message || "";
+          state.prs = [];
+        } else {
+          showError(`Could not list PRs: ${err.message || err}`);
+        }
+      }
+      renderPrList();
+      renderDetail();
+    }
+
+    statePills.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-filter]");
+      if (!btn) return;
+      state.filter = btn.dataset.filter;
+      void loadPrs();
+    });
+
+    prList.addEventListener("click", (event) => {
+      const reviewBtn = event.target.closest("[data-review]");
+      if (reviewBtn) {
+        event.stopPropagation();
+        const key = reviewBtn.dataset.review;
+        const pr = state.prs.find((item) => prKey(item.pr.repo, item.pr.number) === key);
+        if (pr) void startReview(pr.pr.repo, pr.pr.number, pr.title);
+        return;
+      }
+      const card = event.target.closest("[data-select]");
+      if (card) {
+        state.selectedKey = card.dataset.select;
+        renderPrList();
+        renderDetail();
+      }
+    });
+
+    detailPane.addEventListener("click", async (event) => {
+      const runBtn = event.target.closest("[data-open-run]");
+      if (runBtn) {
+        event.stopPropagation();
+        niwa.ui.openRun(runBtn.dataset.openRun);
+        return;
+      }
+      const selectRow = event.target.closest("[data-select]");
+      if (selectRow) {
+        state.selectedKey = selectRow.dataset.select;
+        renderPrList();
+        renderDetail();
+        return;
+      }
+      if (event.target.id === "saveNoteBtn" && state.selectedKey) {
+        const editor = document.getElementById("noteEditor");
+        const hint = document.getElementById("noteSavedHint");
+        const key = state.selectedKey;
+        const pr = state.prs.find((item) => prKey(item.pr.repo, item.pr.number) === key);
+        const prev = state.reviews[key] ?? {};
+        state.reviews = {
+          ...state.reviews,
+          [key]: {
+            ...prev,
+            ...(pr ? { repo: { host: pr.pr.repo.host, path: pr.pr.repo.path }, number: pr.pr.number, title: pr.title } : {}),
+            note: editor ? editor.value : "",
+          },
+        };
+        await persistReviews();
+        if (hint) hint.textContent = "Saved";
+      }
+    });
+
+    manualRunBtn.addEventListener("click", () => {
+      const host = manualHost.value.trim();
+      const path = manualPath.value.trim();
+      const num = Number(manualNumber.value);
+      if (!host || !path || !Number.isInteger(num) || num <= 0) {
+        showError("Provide a valid host, group/project path, and positive PR number.");
+        return;
+      }
+      void startReview({ host, path }, num);
+    });
+
+    refreshBtn.addEventListener("click", () => void loadPrs());
+    dismissErrorBtn.addEventListener("click", clearError);
+
+    niwa.records.on({ types: ["forge.pr.*", "forge.checks"] }, () => {
+      void loadPrs();
+    });
+
+    niwa.state.on(({ key, value }) => {
+      if (key === "reviews" && value && typeof value === "object") {
+        state.reviews = value;
+        renderPrList();
+        renderDetail();
+      }
+    });
+
+    const saved = await niwa.state.get("reviews").catch(() => undefined);
+    if (saved && typeof saved === "object") {
+      state.reviews = saved;
+    }
+
+    await loadPrs();
+  </script>
+</body>
+</html>

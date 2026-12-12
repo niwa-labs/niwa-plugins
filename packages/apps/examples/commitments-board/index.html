@@ -1,0 +1,1018 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Commitments &amp; Notes</title>
+  <link rel="stylesheet" href="/a/_/niwa.css">
+  <style>
+    :root {
+      --surface-subtle: color-mix(in oklch, var(--muted) 65%, var(--background));
+      --surface-elevated: var(--card);
+    }
+
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.9rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      background: color-mix(in oklch, var(--background) 92%, transparent);
+      backdrop-filter: blur(8px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      min-width: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      color: var(--muted-foreground);
+      font-size: 0.82rem;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.75rem;
+      font-weight: 550;
+      color: var(--muted-foreground);
+      padding: 0.2rem 0.55rem;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--card);
+    }
+
+    .live-dot {
+      width: 0.45rem;
+      height: 0.45rem;
+      border-radius: 999px;
+      background: var(--state-done);
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.75rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+    }
+
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.3rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted-foreground);
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .pill:hover:not(:disabled) {
+      color: var(--foreground);
+      background: var(--accent);
+    }
+
+    .pill.active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+
+    .pill .count {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      opacity: 0.82;
+    }
+
+    .search-input {
+      min-width: 14rem;
+      font-size: 0.85rem;
+    }
+
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 21.5rem;
+      min-height: 0;
+    }
+
+    @media (max-width: 1024px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+      .sidebar {
+        border-left: none !important;
+        border-top: 1px solid var(--border);
+      }
+    }
+
+    .board-pane {
+      padding: 1.1rem 1.25rem 1.5rem;
+      overflow-x: auto;
+    }
+
+    .columns {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(15.5rem, 1fr));
+      gap: 0.9rem;
+      align-items: start;
+    }
+
+    .column {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 0.7rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+      min-height: 12rem;
+    }
+
+    .column-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding: 0.15rem 0.25rem 0.35rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .column-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      margin: 0;
+      font-size: 0.82rem;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted-foreground);
+    }
+
+    .col-dot {
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+
+    .col-dot.proposed { background: var(--state-idle); }
+    .col-dot.open { background: var(--state-running); }
+    .col-dot.due { background: var(--state-waiting); }
+    .col-dot.kept { background: var(--state-done); }
+    .col-dot.ended { background: var(--state-failed); }
+
+    .col-count {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--muted-foreground);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.05rem 0.45rem;
+    }
+
+    .card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      transition: border-color 120ms ease;
+    }
+
+    .card:hover {
+      border-color: var(--ring);
+    }
+
+    .card-desc {
+      margin: 0;
+      font-size: 0.9rem;
+      font-weight: 550;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+
+    .card-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.74rem;
+      color: var(--muted-foreground);
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.1rem 0.45rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--muted);
+      color: var(--foreground);
+      font-size: 0.72rem;
+      line-height: 1.35;
+    }
+
+    .chip.mono {
+      font-family: var(--font-mono);
+    }
+
+    .chip.status-due {
+      border-color: color-mix(in oklch, var(--state-waiting) 55%, var(--border));
+      color: var(--state-waiting);
+      background: color-mix(in oklch, var(--state-waiting) 12%, var(--card));
+    }
+
+    .chip.status-missed,
+    .chip.overdue {
+      border-color: color-mix(in oklch, var(--state-failed) 55%, var(--border));
+      color: var(--state-failed);
+      background: color-mix(in oklch, var(--state-failed) 12%, var(--card));
+    }
+
+    .chip.status-kept,
+    .chip.status-kept-late {
+      border-color: color-mix(in oklch, var(--state-done) 55%, var(--border));
+      color: var(--state-done);
+      background: color-mix(in oklch, var(--state-done) 12%, var(--card));
+    }
+
+    .card-detail {
+      padding: 0.55rem 0.65rem;
+      border-radius: var(--radius-sm);
+      background: var(--muted);
+      font-size: 0.8rem;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .card-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+      padding-top: 0.25rem;
+    }
+
+    .btn-sm {
+      font-size: 0.76rem;
+      padding: 0.25rem 0.55rem;
+      border-radius: var(--radius-sm);
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      opacity: 0.9;
+      background: var(--primary);
+      color: var(--primary-foreground);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted-foreground);
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--muted);
+      color: var(--foreground);
+    }
+
+    .btn-danger-subtle {
+      background: transparent;
+      color: var(--destructive);
+      border-color: color-mix(in oklch, var(--destructive) 35%, var(--border));
+    }
+
+    .btn-danger-subtle:hover:not(:disabled) {
+      background: color-mix(in oklch, var(--destructive) 12%, var(--card));
+      color: var(--destructive);
+    }
+
+    .sidebar {
+      border-left: 1px solid var(--border);
+      background: var(--surface-subtle);
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      min-width: 0;
+    }
+
+    .sidebar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .sidebar-head h2 {
+      margin: 0;
+      font-size: 0.9rem;
+      font-weight: 650;
+    }
+
+    .sidebar-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .sidebar-row {
+      display: flex;
+      gap: 0.4rem;
+      align-items: center;
+    }
+
+    .sidebar-row select,
+    .sidebar-row input {
+      flex: 1;
+      min-width: 0;
+      font-size: 0.82rem;
+      padding: 0.35rem 0.55rem;
+    }
+
+    .notes-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      overflow-y: auto;
+    }
+
+    .note-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 0.65rem 0.7rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+
+    .note-text {
+      margin: 0;
+      font-size: 0.83rem;
+      line-height: 1.45;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .empty-box {
+      padding: 1.15rem 1rem;
+      border: 1px dashed var(--border);
+      border-radius: var(--radius-md);
+      text-align: center;
+      color: var(--muted-foreground);
+      font-size: 0.84rem;
+      background: color-mix(in oklch, var(--card) 55%, transparent);
+    }
+
+    .empty-box strong {
+      display: block;
+      color: var(--foreground);
+      margin-bottom: 0.25rem;
+    }
+
+    .banner {
+      margin: 0.75rem 1.25rem 0;
+      padding: 0.65rem 0.85rem;
+      border-radius: var(--radius-md);
+      border: 1px solid color-mix(in oklch, var(--destructive) 45%, var(--border));
+      background: color-mix(in oklch, var(--destructive) 10%, var(--card));
+      color: var(--foreground);
+      font-size: 0.84rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div>
+        <h1>Commitments &amp; Notes</h1>
+        <div class="brand-sub" id="summaryText">Loading commitments…</div>
+      </div>
+      <span class="live-pill" id="liveBadge"><span class="live-dot"></span>Live</span>
+    </div>
+    <div class="toolbar">
+      <input id="boardSearch" class="search-input" type="search" placeholder="Filter commitments or agent…">
+      <button id="refreshBtn" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <section class="filter-row" aria-label="Status filters">
+    <div class="pills" id="statusPills"></div>
+    <span class="brand-sub" id="lastSyncText"></span>
+  </section>
+
+  <div id="errorBanner" class="banner hidden" role="alert">
+    <span id="errorText"></span>
+    <button id="dismissErrorBtn" class="btn-sm" type="button">Dismiss</button>
+  </div>
+
+  <div class="workspace">
+    <main class="board-pane" id="boardPane">
+      <div class="columns" id="boardColumns"></div>
+    </main>
+
+    <aside class="sidebar" aria-label="Recent memory notes">
+      <div class="sidebar-head">
+        <h2>Memory Notes</h2>
+        <span class="col-count" id="notesCount">0</span>
+      </div>
+      <div class="sidebar-controls">
+        <div class="sidebar-row" id="memorySelectRow">
+          <select id="memorySelect" aria-label="Agent memory"></select>
+        </div>
+        <div class="sidebar-row">
+          <input id="notesSearch" type="search" placeholder="Search memory notes…">
+        </div>
+      </div>
+      <div class="notes-list" id="notesList"></div>
+    </aside>
+  </div>
+
+  <script type="module">
+    const FILTERS = [
+      { id: "active", label: "Active" },
+      { id: "all", label: "All" },
+      { id: "proposed", label: "Proposed" },
+      { id: "open", label: "Open" },
+      { id: "due", label: "Due" },
+      { id: "missed", label: "Missed" },
+      { id: "kept", label: "Kept" },
+      { id: "ended", label: "Cancelled / Declined" },
+    ];
+
+    const ACTIVE_STATUSES = new Set(["proposed", "open", "due"]);
+    const KEPT_STATUSES = new Set(["kept", "kept-late"]);
+    const DONEABLE_STATUSES = new Set(["open", "due", "missed"]);
+    const CANCELLABLE_STATUSES = new Set(["proposed", "open", "due"]);
+
+    const state = {
+      commitmentsAvailable: true,
+      memoryAvailable: true,
+      commitmentsUnavailableMsg: "",
+      memoryUnavailableMsg: "",
+      items: [],
+      details: new Map(),
+      expanded: new Set(),
+      busyIds: new Set(),
+      filter: "active",
+      boardQuery: "",
+      memories: [],
+      selectedMemory: "",
+      notesQuery: "",
+      notes: [],
+      notesMode: "list",
+      lastSyncedAt: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const summaryText = $("summaryText");
+    const lastSyncText = $("lastSyncText");
+    const statusPills = $("statusPills");
+    const boardColumns = $("boardColumns");
+    const boardSearch = $("boardSearch");
+    const refreshBtn = $("refreshBtn");
+    const errorBanner = $("errorBanner");
+    const errorText = $("errorText");
+    const dismissErrorBtn = $("dismissErrorBtn");
+    const memorySelect = $("memorySelect");
+    const memorySelectRow = $("memorySelectRow");
+    const notesSearch = $("notesSearch");
+    const notesList = $("notesList");
+    const notesCount = $("notesCount");
+
+    function esc(value) {
+      return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+    }
+
+    function showError(message) {
+      errorText.textContent = message;
+      errorBanner.classList.remove("hidden");
+    }
+
+    function clearError() {
+      errorBanner.classList.add("hidden");
+      errorText.textContent = "";
+    }
+
+    function isPluginMissingError(error) {
+      if (!error) return false;
+      const msg = String(error.message ?? error).toLowerCase();
+      return error.status === 404 || error.status === 403 || msg.includes("unknown action") || msg.includes("not found");
+    }
+
+    function formatAddress(addr) {
+      if (!addr || typeof addr !== "object") return "unknown";
+      switch (addr.kind) {
+        case "owner": return "owner";
+        case "agent": return `agent:${addr.id}`;
+        case "session": return `${addr.harness}:${addr.id}`;
+        case "task": return `task:${addr.id}`;
+        case "client": return `client:${addr.id}`;
+        case "strategy": return `strategy:${addr.id}`;
+        default: return String(addr.kind ?? "unknown");
+      }
+    }
+
+    function formatDue(dueMs, status) {
+      if (typeof dueMs !== "number") return null;
+      const diffMs = dueMs - Date.now();
+      const absMin = Math.round(Math.abs(diffMs) / 60000);
+      let rel;
+      if (absMin < 1) rel = "now";
+      else if (absMin < 60) rel = `${absMin}m`;
+      else if (absMin < 1440) rel = `${Math.round(absMin / 60)}h`;
+      else rel = `${Math.round(absMin / 1440)}d`;
+      const isOverdue = diffMs < 0 && !KEPT_STATUSES.has(status) && status !== "cancelled" && status !== "declined";
+      const dateStr = new Date(dueMs).toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      return {
+        label: isOverdue ? `Overdue ${rel} · ${dateStr}` : diffMs < 0 ? dateStr : `Due in ${rel} · ${dateStr}`,
+        overdue: isOverdue,
+      };
+    }
+
+    function filterItems(items) {
+      const q = state.boardQuery.trim().toLowerCase();
+      return items.filter((item) => {
+        if (state.filter === "active" && !ACTIVE_STATUSES.has(item.status) && item.status !== "missed") return false;
+        if (state.filter === "proposed" && item.status !== "proposed") return false;
+        if (state.filter === "open" && item.status !== "open") return false;
+        if (state.filter === "due" && item.status !== "due") return false;
+        if (state.filter === "missed" && item.status !== "missed") return false;
+        if (state.filter === "kept" && !KEPT_STATUSES.has(item.status)) return false;
+        if (state.filter === "ended" && item.status !== "cancelled" && item.status !== "declined") return false;
+        if (q) {
+          const hay = `${item.description} ${item.id} ${item.to} ${formatAddress(item.by)} ${item.status}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function countForFilter(filterId) {
+      const items = state.items;
+      if (filterId === "all") return items.length;
+      if (filterId === "active") return items.filter((c) => ACTIVE_STATUSES.has(c.status) || c.status === "missed").length;
+      if (filterId === "kept") return items.filter((c) => KEPT_STATUSES.has(c.status)).length;
+      if (filterId === "ended") return items.filter((c) => c.status === "cancelled" || c.status === "declined").length;
+      return items.filter((c) => c.status === filterId).length;
+    }
+
+    function renderPills() {
+      statusPills.innerHTML = FILTERS.map((f) => {
+        const active = state.filter === f.id ? " active" : "";
+        const count = countForFilter(f.id);
+        return `<button type="button" class="pill${active}" data-filter="${f.id}">${esc(f.label)} <span class="count">${count}</span></button>`;
+      }).join("");
+    }
+
+    function renderCard(item) {
+      const busy = state.busyIds.has(item.id);
+      const due = formatDue(item.due, item.status);
+      const detail = state.details.get(item.id);
+      const isExpanded = state.expanded.has(item.id);
+      const canDone = DONEABLE_STATUSES.has(item.status);
+      const canCancel = CANCELLABLE_STATUSES.has(item.status) && item.canCancel !== false;
+
+      let detailBlock = "";
+      if (isExpanded) {
+        if (!detail) {
+          detailBlock = `<div class="card-detail">Loading full commitment text…</div>`;
+        } else {
+          const noteLine = detail.note ? `\n\nNote: ${detail.note}` : "";
+          detailBlock = `<div class="card-detail">${esc(detail.text)}${esc(noteLine)}</div>`;
+        }
+      }
+
+      return `
+        <article class="card" data-id="${esc(item.id)}">
+          <p class="card-desc">${esc(item.description)}</p>
+          <div class="card-meta">
+            <span class="chip mono">${esc(item.id)}</span>
+            <span class="chip status-${esc(item.status)}">${esc(item.status)}</span>
+            <span class="chip">${esc(item.party)} → ${esc(item.to)}</span>
+            <span class="chip">by ${esc(formatAddress(item.by))}</span>
+            ${due ? `<span class="chip ${due.overdue ? "overdue" : ""}">${esc(due.label)}</span>` : ""}
+          </div>
+          ${detailBlock}
+          <div class="card-actions">
+            ${canDone ? `<button type="button" class="btn-sm btn-primary" data-action="done" data-id="${esc(item.id)}" ${busy ? "disabled" : ""}>${busy ? "Saving…" : "Mark done"}</button>` : ""}
+            <button type="button" class="btn-sm btn-ghost" data-action="toggle-detail" data-id="${esc(item.id)}">${isExpanded ? "Hide details" : "Details"}</button>
+            ${canCancel ? `<button type="button" class="btn-sm btn-danger-subtle" data-action="cancel" data-id="${esc(item.id)}" ${busy ? "disabled" : ""}>Cancel</button>` : ""}
+          </div>
+        </article>
+      `;
+    }
+
+    function renderBoard() {
+      renderPills();
+
+      if (!state.commitmentsAvailable) {
+        summaryText.textContent = "Commitments plugin not available";
+        boardColumns.innerHTML = `
+          <div class="empty-box" style="grid-column: 1 / -1;">
+            <strong>Commitments plugin is not installed on this host</strong>
+            ${esc(state.commitmentsUnavailableMsg || "Install or enable @niwa-labs/commitments to track promises and deadlines here.")}
+          </div>
+        `;
+        return;
+      }
+
+      const activeCount = state.items.filter((c) => ACTIVE_STATUSES.has(c.status)).length;
+      const dueCount = state.items.filter((c) => c.status === "due" || c.status === "missed").length;
+      summaryText.textContent = `${activeCount} active · ${dueCount} due/missed · ${state.items.length} total`;
+      if (state.lastSyncedAt) {
+        lastSyncText.textContent = `Updated ${new Date(state.lastSyncedAt).toLocaleTimeString()}`;
+      }
+
+      const filtered = filterItems(state.items);
+      const columnDefs = [
+        { key: "proposed", title: "Proposed", dot: "proposed", match: (c) => c.status === "proposed" },
+        { key: "open", title: "Open", dot: "open", match: (c) => c.status === "open" },
+        { key: "due", title: "Due & Missed", dot: "due", match: (c) => c.status === "due" || c.status === "missed" },
+        { key: "kept", title: "Kept", dot: "kept", match: (c) => KEPT_STATUSES.has(c.status) },
+      ];
+      if (state.filter === "all" || state.filter === "ended") {
+        columnDefs.push({
+          key: "ended",
+          title: "Cancelled / Declined",
+          dot: "ended",
+          match: (c) => c.status === "cancelled" || c.status === "declined",
+        });
+      }
+
+      const visibleColumns = columnDefs.filter((col) => {
+        if (state.filter === "active") return col.key !== "kept";
+        if (state.filter === "all") return true;
+        if (state.filter === "proposed") return col.key === "proposed";
+        if (state.filter === "open") return col.key === "open";
+        if (state.filter === "due" || state.filter === "missed") return col.key === "due";
+        if (state.filter === "kept") return col.key === "kept";
+        if (state.filter === "ended") return col.key === "ended";
+        return true;
+      });
+
+      boardColumns.innerHTML = visibleColumns.map((col) => {
+        const cards = filtered.filter(col.match);
+        return `
+          <section class="column">
+            <div class="column-header">
+              <h3 class="column-title"><span class="col-dot ${col.dot}"></span>${esc(col.title)}</h3>
+              <span class="col-count">${cards.length}</span>
+            </div>
+            ${cards.length === 0
+              ? `<div class="empty-box">No commitments</div>`
+              : cards.map(renderCard).join("")}
+          </section>
+        `;
+      }).join("");
+    }
+
+    function renderMemoryPicker() {
+      if (!state.memoryAvailable || state.memories.length === 0) {
+        memorySelectRow.classList.add("hidden");
+        return;
+      }
+      memorySelectRow.classList.remove("hidden");
+      memorySelect.innerHTML = state.memories
+        .map((name) => `<option value="${esc(name)}"${name === state.selectedMemory ? " selected" : ""}>Memory: ${esc(name)}</option>`)
+        .join("");
+    }
+
+    function renderNotes() {
+      renderMemoryPicker();
+      notesCount.textContent = String(state.notes.length);
+
+      if (!state.memoryAvailable) {
+        notesList.innerHTML = `
+          <div class="empty-box">
+            <strong>Memory plugin is not installed</strong>
+            ${esc(state.memoryUnavailableMsg || "Enable @niwa-labs/memory to browse and search agent notes alongside commitments.")}
+          </div>
+        `;
+        return;
+      }
+
+      if (!state.selectedMemory) {
+        notesList.innerHTML = `
+          <div class="empty-box">
+            <strong>No agent memory selected</strong>
+            No configured agent memory was discovered on this host yet.
+          </div>
+        `;
+        return;
+      }
+
+      if (state.notes.length === 0) {
+        notesList.innerHTML = `
+          <div class="empty-box">
+            ${state.notesQuery.trim() ? "No matching notes found." : `No live notes in ${esc(state.selectedMemory)}'s memory yet.`}
+          </div>
+        `;
+        return;
+      }
+
+      notesList.innerHTML = state.notes.map((entry) => {
+        if (state.notesMode === "search") {
+          return `
+            <article class="note-card">
+              <p class="note-text">${entry.title ? `<strong>${esc(entry.title)}</strong>\n` : ""}${esc(entry.text)}</p>
+              <div class="card-meta">
+                <span class="chip">${esc(entry.kind)}</span>
+                ${entry.about ? `<span class="chip">${esc(entry.about)}</span>` : ""}
+                ${entry.project ? `<span class="chip mono">${esc(entry.project)}</span>` : ""}
+              </div>
+            </article>
+          `;
+        }
+        return `
+          <article class="note-card">
+            <p class="note-text">${esc(entry.text)}</p>
+            <div class="card-meta">
+              <span class="chip">${esc(entry.about)}</span>
+              ${entry.top ? `<span class="chip status-kept">top</span>` : ""}
+              ${entry.confirmed ? `<span class="chip">confirmed</span>` : ""}
+              ${entry.project ? `<span class="chip mono">${esc(entry.project)}</span>` : ""}
+              ${entry.revision > 1 ? `<span class="chip">rev ${entry.revision}</span>` : ""}
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    async function loadCommitments() {
+      try {
+        const res = await niwa.call("commitment.list", { activeOnly: false, limit: 100 });
+        state.commitmentsAvailable = true;
+        state.items = Array.isArray(res?.items) ? res.items : [];
+        state.lastSyncedAt = Date.now();
+      } catch (err) {
+        if (isPluginMissingError(err)) {
+          state.commitmentsAvailable = false;
+          state.commitmentsUnavailableMsg = err.message || "";
+          state.items = [];
+        } else {
+          showError(`Could not load commitments: ${err.message || err}`);
+        }
+      }
+      renderBoard();
+    }
+
+    async function discoverMemories(viewer) {
+      const discovered = new Set();
+      if (!viewer || viewer.can("agent.list")) {
+        try {
+          const res = await niwa.call("agent.list", { limit: 50 });
+          for (const item of res?.items ?? []) {
+            if (typeof item?.name === "string" && item.name) discovered.add(item.name);
+          }
+        } catch {
+          // Optional plugin; fall back to commitment recipients below.
+        }
+      }
+      for (const item of state.items) {
+        if (typeof item.to === "string" && item.to) discovered.add(item.to);
+      }
+      const saved = await niwa.state.get("selectedMemory").catch(() => undefined);
+      if (typeof saved === "string" && saved.trim()) discovered.add(saved.trim());
+      state.memories = [...discovered];
+      if (!state.selectedMemory || !discovered.has(state.selectedMemory)) {
+        state.selectedMemory = (typeof saved === "string" && discovered.has(saved) ? saved : state.memories[0]) || "";
+      }
+    }
+
+    async function loadNotes() {
+      if (!state.memoryAvailable) {
+        renderNotes();
+        return;
+      }
+      if (!state.selectedMemory) {
+        state.notes = [];
+        renderNotes();
+        return;
+      }
+      const q = state.notesQuery.trim();
+      try {
+        if (q.length > 0) {
+          const res = await niwa.call("memory.search", { memory: state.selectedMemory, query: q, limit: 20 });
+          state.notesMode = "search";
+          state.notes = Array.isArray(res?.hits) ? res.hits : [];
+        } else {
+          const res = await niwa.call("memory.list", { memory: state.selectedMemory, limit: 20 });
+          state.notesMode = "list";
+          state.notes = Array.isArray(res?.notes) ? res.notes : [];
+        }
+      } catch (err) {
+        if (isPluginMissingError(err)) {
+          state.memoryAvailable = false;
+          state.memoryUnavailableMsg = err.message || "";
+          state.notes = [];
+        } else {
+          showError(`Could not load memory notes: ${err.message || err}`);
+        }
+      }
+      renderNotes();
+    }
+
+    async function refreshAll() {
+      clearError();
+      const viewer = await niwa.viewer().catch(() => null);
+      if (viewer && !viewer.can("commitment.list")) {
+        state.commitmentsAvailable = false;
+        state.commitmentsUnavailableMsg = "Action commitment.list is not registered on this host.";
+        renderBoard();
+      } else {
+        await loadCommitments();
+      }
+
+      if (viewer && !viewer.can("memory.list")) {
+        state.memoryAvailable = false;
+        state.memoryUnavailableMsg = "Action memory.list is not registered on this host.";
+        renderNotes();
+      } else {
+        await discoverMemories(viewer);
+        await loadNotes();
+      }
+    }
+
+    statusPills.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-filter]");
+      if (!btn) return;
+      state.filter = btn.dataset.filter;
+      void niwa.state.set("filter", state.filter).catch(() => {});
+      renderBoard();
+    });
+
+    boardSearch.addEventListener("input", () => {
+      state.boardQuery = boardSearch.value;
+      renderBoard();
+    });
+
+    memorySelect.addEventListener("change", () => {
+      state.selectedMemory = memorySelect.value;
+      void niwa.state.set("selectedMemory", state.selectedMemory).catch(() => {});
+      void loadNotes();
+    });
+
+    let notesSearchTimer = null;
+    notesSearch.addEventListener("input", () => {
+      state.notesQuery = notesSearch.value;
+      clearTimeout(notesSearchTimer);
+      notesSearchTimer = setTimeout(() => void loadNotes(), 220);
+    });
+
+    refreshBtn.addEventListener("click", () => void refreshAll());
+    dismissErrorBtn.addEventListener("click", clearError);
+
+    boardColumns.addEventListener("click", async (event) => {
+      const btn = event.target.closest("[data-action]");
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const id = btn.dataset.id;
+      if (!id) return;
+
+      if (action === "toggle-detail") {
+        if (state.expanded.has(id)) {
+          state.expanded.delete(id);
+          renderBoard();
+          return;
+        }
+        state.expanded.add(id);
+        renderBoard();
+        if (!state.details.has(id)) {
+          try {
+            const full = await niwa.call("commitment.get", { id, detail: "full" });
+            state.details.set(id, full);
+          } catch (err) {
+            showError(`Could not inspect ${id}: ${err.message || err}`);
+          }
+          renderBoard();
+        }
+        return;
+      }
+
+      if (action === "done" || action === "cancel") {
+        state.busyIds.add(id);
+        renderBoard();
+        try {
+          clearError();
+          if (action === "done") {
+            await niwa.call("commitment.done", { id });
+          } else {
+            await niwa.call("commitment.cancel", { id });
+          }
+          state.details.delete(id);
+          await loadCommitments();
+        } catch (err) {
+          showError(`Could not update ${id}: ${err.message || err}`);
+        } finally {
+          state.busyIds.delete(id);
+          renderBoard();
+        }
+      }
+    });
+
+    let liveTimer = null;
+    function scheduleLiveRefresh(record) {
+      clearTimeout(liveTimer);
+      liveTimer = setTimeout(() => {
+        if (record.type.startsWith("commitment.")) {
+          void loadCommitments();
+        } else if (record.type.startsWith("memory.")) {
+          void loadNotes();
+        }
+      }, 120);
+    }
+
+    niwa.records.on({ types: ["commitment.*", "memory.*"] }, scheduleLiveRefresh);
+
+    niwa.state.on(({ key, value }) => {
+      if (key === "filter" && typeof value === "string" && FILTERS.some((f) => f.id === value)) {
+        state.filter = value;
+        renderBoard();
+      } else if (key === "selectedMemory" && typeof value === "string" && value !== state.selectedMemory) {
+        state.selectedMemory = value;
+        void loadNotes();
+      }
+    });
+
+    const savedFilter = await niwa.state.get("filter").catch(() => undefined);
+    if (typeof savedFilter === "string" && FILTERS.some((f) => f.id === savedFilter)) {
+      state.filter = savedFilter;
+    }
+
+    await refreshAll();
+  </script>
+</body>
+</html>

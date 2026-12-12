@@ -11,6 +11,34 @@
         "typescript": "~5.9.3",
       },
     },
+    "packages/apps": {
+      "name": "@niwa-labs/apps",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/cockpit-sdk": "*",
+        "@niwa-labs/core": "*",
+        "@niwa-labs/kv": "*",
+        "@niwa-labs/plugin": "*",
+        "@niwa-labs/sessions": "*",
+        "@niwa-labs/ui-kit": "*",
+        "@niwa-labs/workflow": "*",
+        "drizzle-orm": "^0.45.4",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "*",
+        "@tanstack/react-query": "^5.108.2",
+        "@types/react": "^19.3.0",
+        "@types/react-dom": "^19.3.0",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+      },
+      "peerDependencies": {
+        "@tanstack/react-query": "^5.108.2",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+      },
+    },
     "packages/commitments": {
       "name": "@niwa-labs/commitments",
       "version": "0.3.0",
@@ -241,6 +269,8 @@
   "packages": {
     "@niwa-labs/agent": ["@niwa-labs/agent@link:../niwa/packages/agent", {}],
 
+    "@niwa-labs/apps": ["@niwa-labs/apps@workspace:packages/apps"],
+
     "@niwa-labs/cockpit-sdk": ["@niwa-labs/cockpit-sdk@link:../niwa/packages/cockpit-sdk", {}],
 
     "@niwa-labs/commitments": ["@niwa-labs/commitments@workspace:packages/commitments"],
@@ -252,6 +282,8 @@
     "@niwa-labs/evidence": ["@niwa-labs/evidence@workspace:packages/evidence"],
 
     "@niwa-labs/forge": ["@niwa-labs/forge@workspace:packages/forge"],
+
+    "@niwa-labs/kv": ["@niwa-labs/kv@link:../niwa/packages/kv", {}],
 
     "@niwa-labs/memory": ["@niwa-labs/memory@workspace:packages/memory"],
 

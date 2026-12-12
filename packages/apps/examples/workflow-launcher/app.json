@@ -1,0 +1,6 @@
+{
+  "title": "Workflow Launcher",
+  "description": "Browse registered workflows, pin favorites, launch runs from typed schemas, and inspect live execution.",
+  "entry": "index.html",
+  "pinned": true
+}
