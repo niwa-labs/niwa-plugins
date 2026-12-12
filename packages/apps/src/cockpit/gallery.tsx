@@ -221,6 +221,29 @@ function AppRemoveConfirm({
   );
 }
 
+// A stable geometric mark keeps apps without a supplied icon distinguishable.
+const marks = [
+  "m2 8 10-5 10 5-10 5z M2 12l10 5 10-5 M2 16l10 5 10-5",
+  "M4 20V9l8-5 8 5v11l-8-5z M12 4v11",
+  "M4 12h16 M12 4v16 M6 6l12 12M6 18 18 6",
+  "M3 9V4h5 M16 4h5v5 M3 15v5h5 M16 20h5v-5 M8 12h8 M12 8v8",
+  "M3 12 12 3l9 9-9 9z M8 12l4-4 4 4-4 4z",
+];
+
+function AppMark({ app }: { app: AppSummary }) {
+  const hash = Array.from(app.id).reduce((n, ch) => Math.imul(n ^ ch.charCodeAt(0), 16777619), 2166136261);
+  const index = (hash >>> 0) % marks.length;
+  return (
+    <span aria-hidden="true" className="desk-app-mark">
+      {app.icon || (
+        <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round">
+          <path d={marks[index]} />
+        </svg>
+      )}
+    </span>
+  );
+}
+
 function AppCard({ app }: { app: AppSummary }) {
   const viewer = useViewer();
   const [showVersions, setShowVersions] = useState(false);
@@ -236,13 +259,9 @@ function AppCard({ app }: { app: AppSummary }) {
       className="flex min-w-0 flex-col gap-3 rounded-lg border bg-card p-4 text-card-foreground"
     >
       <header className="flex min-w-0 items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-0.5">
+        <AppMark app={app} />
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex min-w-0 items-center gap-2">
-            {app.icon ? (
-              <span aria-hidden="true" className="shrink-0 text-base">
-                {app.icon}
-              </span>
-            ) : null}
             <PageLink
               to={href}
               className="min-w-0 wrap-anywhere text-base font-semibold text-foreground hover:underline"
@@ -261,7 +280,7 @@ function AppCard({ app }: { app: AppSummary }) {
         <p className="text-sm text-muted-foreground break-words">{app.description}</p>
       ) : null}
 
-      <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <div style={{ marginTop: "auto" }} className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
         {activeVersion ? (
           <Badge variant="outline" className="font-mono" title={activeVersion}>
             {shortVersion(activeVersion)}
