@@ -11,7 +11,7 @@ export default definePlugin({
       path: "/forge",
       title: "Запросы на слияние",
       commandHeading: true,
-      nav: { order: 60 },
+      nav: { group: "project", order: 60 },
       commands: [{ action: "forge.repo.watch", label: "Подключить репозиторий" }],
       component: ForgePage,
     });

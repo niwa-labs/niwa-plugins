@@ -14,7 +14,7 @@ function CommitmentCard({ commitment }: { commitment: CommitmentItem }) {
   const cancel = useAction(commitmentCancel);
   const viewer = useViewer();
   return (
-    <li data-slot="commitment-card" data-status={commitment.status} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", gap: "0.3rem 0.75rem", paddingBlock: "0.6rem" }}>
+    <li data-slot="commitment-card" data-status={commitment.status} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", gap: "0.3rem 0.75rem", paddingBlock: "0.9rem" }}>
       <StateRing state={RING[commitment.status]} label={STATUS_LABEL[commitment.status]} />
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
@@ -100,7 +100,7 @@ export function CommitmentsPage() {
         <>
           <section className="flex min-w-0 flex-col gap-2">
             <h3 className="text-sm font-semibold">Открытые обязательства</h3>
-            {open.length ? list(open) : <p className="text-sm text-muted-foreground">Открытых обязательств нет.</p>}
+            {open.length ? list(open) : <p className="desk-empty">Открытых обязательств нет.</p>}
             {activeNextCursor !== undefined ? (
               <div>
                 <Button variant="outline" size="sm" disabled={loadingActive} onClick={() => void loadMoreActive()}>

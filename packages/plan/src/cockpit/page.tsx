@@ -45,7 +45,7 @@ function planPath(of: string, rev?: number): string {
 function PlanRow({ plan, selected }: { plan: PlanSummary; selected: boolean }) {
   return (
     <li data-slot="plan-row" data-selected={selected} className="min-w-0">
-      <PageLink to={planPath(plan.of)} className={selected ? "block bg-muted/60 px-3 py-2 hover:underline" : "block px-3 py-2 hover:bg-muted/40 hover:underline"}>
+      <PageLink to={planPath(plan.of)} aria-current={selected ? "page" : undefined} className={selected ? "block bg-accent px-3 py-3" : "block px-3 py-3 hover:bg-muted"}>
         <span className="block break-words text-sm font-medium">{plan.goal || plan.of}</span>
         <span className="desk-tools text-xs text-muted-foreground">
           <span>Пунктов {plan.items}</span>
@@ -91,7 +91,7 @@ function PlanDetail({ of, asked }: { of: string; asked: string | undefined }) {
   const progress = progressOf(planItems);
   const changes = plan.rev > 1 && earlier.data !== undefined ? changesBetween(earlierItems, planItems) : planItems.map((item): ItemChange => ({ kind: "same", item }));
   return (
-    <article data-slot="plan-page" className="flex min-w-0 flex-col gap-3">
+    <article data-slot="plan-page" className="desk-pane">
       <header className="flex min-w-0 flex-col gap-1">
         <h3 className="break-words text-base font-semibold">{plan.goal || "План"}</h3>
         <div className="text-xs"><CopyValue value={plan.of} /></div>
@@ -159,7 +159,7 @@ export function PlansPage({ search }: PageProps<"/plans">) {
       ) : plans.isError ? (
         <p role="alert" className="text-sm text-destructive">Не удалось загрузить планы. {plans.error.message}</p>
       ) : ordered.length === 0 ? (
-        <p className="text-sm text-muted-foreground">Планов пока нет. Составьте план, чтобы отслеживать его выполнение.</p>
+        <p className="desk-empty">Планов пока нет. Составьте план, чтобы отслеживать его выполнение.</p>
       ) : (
         <div className="flex min-w-0 flex-wrap gap-4">
           <nav aria-label="Список планов" className="flex min-w-0 flex-col gap-2" style={{ flex: "1 1 12rem" }}>

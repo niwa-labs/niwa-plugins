@@ -115,7 +115,7 @@ function ReportsDrawer({
                     className="ml-auto text-muted-foreground tabular-nums"
                     dateTime={new Date(report.createdAt).toISOString()}
                   >
-                    {formatAgo(report.createdAt)}
+                    {formatAgo(report.createdAt, undefined, "ru")}
                   </time>
                 </div>
                 <p className="whitespace-pre-wrap break-words text-foreground">{report.message}</p>

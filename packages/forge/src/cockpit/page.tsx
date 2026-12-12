@@ -59,7 +59,7 @@ function ArmedCard({ pending, title }: { pending: PendingMerge; title: string | 
   const cancel = useAction(forgePrMergeCancel);
   const input = cancelInput(pending);
   return (
-    <li data-slot="armed-merge" data-mode={pending.mode} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.6rem" }}>
+    <li data-slot="armed-merge" data-mode={pending.mode} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.9rem" }}>
       <StateRing state="waiting" label="Слияние отложено" />
       <div className="flex min-w-0 flex-col gap-1">
         <span className="break-words text-sm font-medium">
@@ -174,6 +174,7 @@ export function ForgePage() {
           {PR_FILTERS.map((kind) => (
             <Button
               key={kind}
+              aria-pressed={filter === kind}
               variant={filter === kind ? "default" : "outline"}
               size="sm"
               onClick={() => setFilter(kind)}
@@ -187,7 +188,7 @@ export function ForgePage() {
         ) : prs.isError ? (
           <Failed what="запросы на слияние" error={prs.error} />
         ) : prItems.length === 0 ? (
-          <p className="text-sm text-muted-foreground">В подключённых репозиториях ещё нет наблюдаемых запросов.</p>
+          <p className="desk-empty">В подключённых репозиториях ещё нет наблюдаемых запросов.</p>
         ) : (
           <>
             {byRepo(prItems).map((group) => (

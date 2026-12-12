@@ -11,7 +11,7 @@ export default definePlugin({
       path: "/plans",
       title: "Планы",
       commandHeading: true,
-      nav: { order: 55 },
+      nav: { group: "project", order: 55 },
       commands: [{ action: "plan.set", label: "Составить план" }],
       component: PlansPage,
     });

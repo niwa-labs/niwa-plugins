@@ -26,7 +26,7 @@ function SubjectLink({ subject }: { subject: string }) {
 
 function SubjectRow({ reading, now }: { reading: Reading; now: number }) {
   return (
-    <li data-slot="subject-row" data-state={reading.state} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.6rem" }}>
+    <li data-slot="subject-row" data-state={reading.state} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.9rem" }}>
       <StateRing state={RING[reading.state]} label={STATE_LABEL[reading.state]} />
       <div className="flex min-w-0 flex-col gap-1">
         <SubjectLink subject={reading.subject} />
@@ -44,7 +44,7 @@ function SubjectRow({ reading, now }: { reading: Reading; now: number }) {
 function IncidentRow({ incident, now }: { incident: Incident; now: number }) {
   const recovered = incident.recoveredAt !== undefined;
   return (
-    <li data-slot="incident-row" data-recovered={recovered} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.6rem" }}>
+    <li data-slot="incident-row" data-recovered={recovered} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.9rem" }}>
       <StateRing state={recovered ? "done" : "failed"} label={recovered ? "Восстановилось" : "Застряло"} />
       <div className="flex min-w-0 flex-col gap-1">
         <SubjectLink subject={incident.subject} />
@@ -104,7 +104,7 @@ export function WatchPage() {
       ) : subjects.isError ? (
         <p role="alert" className="text-sm text-destructive">Не удалось загрузить наблюдения. {subjects.error.message}</p>
       ) : rows.length === 0 ? (
-        <p className="text-sm text-muted-foreground">Хост ещё не наблюдает ни одной сессии или запуска.</p>
+        <p className="desk-empty">Хост ещё не наблюдает ни одной сессии или запуска.</p>
       ) : (
         <>
           <section className="flex min-w-0 flex-col gap-2">

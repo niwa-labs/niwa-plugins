@@ -32,7 +32,7 @@ function Standing({ attestation }: { attestation: Attestation }) {
 function AttestationRow({ attestation }: { attestation: Attestation }) {
   const failed = attestation.claim.kind === "verdict" && attestation.claim.outcome === "fail";
   return (
-    <li data-slot="attestation-row" data-kind={attestation.claim.kind} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.6rem" }}>
+    <li data-slot="attestation-row" data-kind={attestation.claim.kind} className="min-w-0" style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "start", columnGap: "0.75rem", paddingBlock: "0.9rem" }}>
       <StateRing state={failed ? "failed" : "done"} label={failed ? "Проверка не пройдена" : "Свидетельство записано"} />
       <div className="flex min-w-0 flex-col gap-1">
         <p className="break-words text-sm font-medium">{claimText(attestation.claim)}</p>
@@ -62,7 +62,7 @@ function CoverageCheck() {
   const parsed = requirementFromForm(form);
   const set = (change: Partial<RequirementForm>): void => setForm({ ...form, ...change });
   return (
-    <section data-slot="coverage-check" className="flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-3 text-card-foreground">
+    <section data-slot="coverage-check" className="desk-pane">
       <h3 className="text-sm font-semibold">Проверить свидетельства для требования</h3>
       <label className="flex flex-col gap-1 text-xs text-muted-foreground">
         Тип требования
@@ -125,7 +125,7 @@ export function EvidencePage() {
       ) : attestations.isError ? (
         <p role="alert" className="text-sm text-destructive">Не удалось загрузить свидетельства. {attestations.error.message}</p>
       ) : combined.length === 0 ? (
-        <p className="text-sm text-muted-foreground">Свидетельств пока нет. Здесь появятся подтверждения проверок и результаты сборок.</p>
+        <p className="desk-empty">Свидетельств пока нет. Здесь появятся подтверждения проверок и результаты сборок.</p>
       ) : (
         <>
           {bySubject(combined).map((group) => (

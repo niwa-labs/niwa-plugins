@@ -310,11 +310,11 @@ function MemoryView({ memory, page }: { memory: string; page: string | undefined
   );
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <section className="flex min-w-0 flex-col gap-2">
+      <section className="desk-pane">
         <h3 className="text-sm font-semibold text-muted-foreground">Вопросы о доступе к памяти</h3>
         <ShareQuestions memory={memory} />
       </section>
-      <section className="flex min-w-0 flex-col gap-2">
+      <section className="desk-pane">
         <h3 className="text-sm font-semibold text-muted-foreground">Приоритетные заметки</h3>
         {topNotes.isPending ? (
           <p className="text-sm text-muted-foreground">Загружаем заметки…</p>
@@ -324,7 +324,7 @@ function MemoryView({ memory, page }: { memory: string; page: string | undefined
           <TopLayer memory={memory} notes={topNotes.data.notes} />
         )}
       </section>
-      <section className="flex min-w-0 flex-col gap-2">
+      <section className="desk-pane">
         <h3 className="text-sm font-semibold text-muted-foreground">Все заметки</h3>
         {notes.isPending ? (
           <p className="text-sm text-muted-foreground">Загружаем заметки…</p>
@@ -360,7 +360,7 @@ function MemoryView({ memory, page }: { memory: string; page: string | undefined
           </>
         )}
       </section>
-      <section className="flex min-w-0 flex-col gap-2">
+      <section className="desk-pane">
         <h3 className="text-sm font-semibold text-muted-foreground">Страницы</h3>
         <Pages memory={memory} open={page} />
       </section>
@@ -379,12 +379,12 @@ export function MemoryPage({ search }: PageProps<"/memory">) {
       ) : agents.isError ? (
         <Failed what="список агентов" message={agents.error.message} />
       ) : memory === undefined ? (
-        <p className="text-sm text-muted-foreground">Добавьте агента, чтобы открыть его память.</p>
+        <p className="desk-empty">Добавьте агента, чтобы открыть его память.</p>
       ) : (
         <>
-          <nav aria-label="Агенты" data-slot="memories" className="flex flex-wrap items-center gap-1 text-sm">
+          <nav aria-label="Агенты" data-slot="memories" className="nw-tabs">
             {names.map((name) => (
-              <PageLink key={name} to={memoryPath(name)} className={name === memory ? "rounded bg-muted px-2 py-0.5 font-semibold" : "rounded px-2 py-0.5 hover:bg-muted"}>
+              <PageLink key={name} to={memoryPath(name)} aria-current={name === memory ? "page" : undefined}>
                 {name}
               </PageLink>
             ))}

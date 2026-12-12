@@ -14,6 +14,7 @@ import {
   type CockpitNavigator,
   type HostClient,
   type HomeTileProps,
+  type NavShortcut,
   type RecordFeed,
   type StoredRecord,
 } from "@niwa-labs/cockpit-sdk";
@@ -116,6 +117,16 @@ export function AppAutoOpenListener() {
 
   useEffect(() => attachAppAutoOpen({ host, records, navigator }), [host, records, navigator]);
 
+  return null;
+}
+
+/** Only public links cross into the shell. The gallery owns paging and the full list. */
+export function PinnedShortcuts({ onChange }: { onChange: (links: readonly NavShortcut[]) => void }) {
+  const { data } = useCall(appList, { pinnedOnly: true, limit: 6 }, HOME_TILE_REFRESH);
+  useEffect(() => {
+    onChange((data?.apps ?? []).map(app => ({ path: appCockpitHref(app.id), label: app.title })));
+    return () => onChange([]);
+  }, [data, onChange]);
   return null;
 }
 

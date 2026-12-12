@@ -11,7 +11,7 @@ export default definePlugin({
       path: "/watch",
       title: "Наблюдение",
       commandHeading: true,
-      nav: { order: 50 },
+      nav: { group: "system", order: 50 },
       commands: [{ action: "watch.get", label: "Проверить объект" }],
       component: WatchPage,
     });

@@ -18,7 +18,7 @@ import {
   AppPublishedRecordView,
   AppReportedRecordView,
 } from "./records-view.tsx";
-import { AppAutoOpenListener, PinnedAppsTile } from "./shell-hooks.tsx";
+import { AppAutoOpenListener, PinnedAppsTile, PinnedShortcuts } from "./shell-hooks.tsx";
 
 function AppsNavIcon({ className }: { className?: string }) {
   return (
@@ -47,7 +47,10 @@ export default definePlugin({
       path: "/apps",
       title: "Приложения",
       commandHeading: true,
-      nav: { label: "Приложения", order: 42, icon: AppsNavIcon },
+      nav: {
+        group: "workspace", label: "Приложения", order: 42, icon: AppsNavIcon,
+        shortcuts: ctx.viewer.can("app.list") ? PinnedShortcuts : undefined,
+      },
       commands: [{ action: "app.publish", label: "Опубликовать приложение" }],
       component: GalleryPage,
     });

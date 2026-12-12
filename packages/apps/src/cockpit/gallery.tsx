@@ -113,7 +113,7 @@ function AppVersionsPanel({ appId }: { appId: AppId }) {
                       className="text-muted-foreground tabular-nums"
                       dateTime={new Date(ver.createdAt).toISOString()}
                     >
-                      {formatAgo(ver.createdAt)}
+                      {formatAgo(ver.createdAt, undefined, "ru")}
                     </time>
                   </div>
                   {ver.note ? <p className="text-muted-foreground break-words">{ver.note}</p> : null}
@@ -245,7 +245,7 @@ function AppCard({ app }: { app: AppSummary }) {
             ) : null}
             <PageLink
               to={href}
-              className="min-w-0 truncate text-base font-semibold text-foreground hover:underline"
+              className="min-w-0 wrap-anywhere text-base font-semibold text-foreground hover:underline"
             >
               {app.title}
             </PageLink>
@@ -254,7 +254,7 @@ function AppCard({ app }: { app: AppSummary }) {
             <span className="font-mono text-xs text-muted-foreground">{app.id}</span>
           ) : null}
         </div>
-        {app.pinned ? <Badge variant="secondary">Закреплено</Badge> : null}
+        {app.pinned ? <Badge>Закреплено</Badge> : null}
       </header>
 
       {app.description ? (
@@ -283,11 +283,11 @@ function AppCard({ app }: { app: AppSummary }) {
           dateTime={new Date(app.updatedAt).toISOString()}
           title={new Date(app.updatedAt).toLocaleString("ru")}
         >
-          {formatAgo(app.updatedAt)}
+          {formatAgo(app.updatedAt, undefined, "ru")}
         </time>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 pt-1">
+      <div className="desk-app-actions">
         <PageLink
           to={href}
           className="desk-primary inline-flex items-center rounded-md px-2.5 py-1 text-xs"
@@ -299,8 +299,10 @@ function AppCard({ app }: { app: AppSummary }) {
           target="_blank"
           rel="noopener noreferrer"
           className="inline-flex items-center rounded-md border px-2.5 py-1 text-xs text-foreground"
+          title="Открыть в новой вкладке"
+          aria-label="Открыть в новой вкладке"
         >
-          Новая вкладка ↗
+          ↗
         </a>
         <Button
           type="button"
@@ -319,14 +321,19 @@ function AppCard({ app }: { app: AppSummary }) {
             type="button"
             variant="ghost"
             size="xs"
-            className="ml-auto text-destructive"
+            className="ml-auto text-muted-foreground hover:text-destructive"
+            aria-label={"Удалить приложение «" + app.title + "»"}
+            title="Удалить приложение"
             aria-expanded={confirmRemove}
             onClick={() => {
               setConfirmRemove((open) => !open);
               setShowVersions(false);
             }}
           >
-            Удалить
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15m-9 4v7m4-7v7" />
+            </svg>
           </Button>
         ) : null}
       </div>
@@ -386,7 +393,7 @@ export function GalleryPage() {
     return (
       <section
         data-slot="apps-empty"
-        className="flex flex-col gap-2 rounded-lg border bg-card p-6 text-card-foreground"
+        className="desk-empty"
       >
         <h2 className="text-base font-semibold">Приложений пока нет</h2>
         <p className="text-sm text-muted-foreground">
@@ -423,11 +430,11 @@ export function GalleryPage() {
         </div>
 
         {combined.length > 1 ? (
-          <div className="nw-search" style={{ margin: 0, marginLeft: "auto" }}>
+          <div className="nw-search">
             <input
               type="search"
               aria-label="Поиск приложений"
-              placeholder="Поиск по названию, ID или автору…"
+              placeholder="Название, ID или автор"
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
             />

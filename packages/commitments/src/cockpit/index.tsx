@@ -11,7 +11,7 @@ export default definePlugin({
       path: "/commitments",
       title: "Обязательства",
       commandHeading: true,
-      nav: { order: 45 },
+      nav: { group: "coordination", order: 45 },
       commands: [{ action: "commitment.make", label: "Добавить обязательство" }],
       component: CommitmentsPage,
     });

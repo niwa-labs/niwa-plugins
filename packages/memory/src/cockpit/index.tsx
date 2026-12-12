@@ -11,7 +11,7 @@ export default definePlugin({
       path: "/memory",
       title: "Память",
       commandHeading: true,
-      nav: { order: 65 },
+      nav: { group: "project", order: 65 },
       commands: [
         { action: "memory.note", label: "Добавить заметку" },
         { action: "memory.page.write", label: "Создать страницу или изменить её данные" },

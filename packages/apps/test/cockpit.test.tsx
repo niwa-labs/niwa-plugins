@@ -264,6 +264,8 @@ test("registers routes, nav icon, publish command, entity kind, record views, sh
   expect(galleryRoute).toBeDefined();
   expect(galleryRoute?.commandHeading).toBe(true);
   expect(galleryRoute?.nav?.label).toBe("Приложения");
+  expect(galleryRoute?.nav?.group).toBe("workspace");
+  expect(galleryRoute?.nav?.shortcuts).toBeDefined();
   expect(galleryRoute?.nav?.icon).toBeDefined();
   const Icon = galleryRoute!.nav!.icon!;
   expect(renderToStaticMarkup(<Icon className="size-4" />)).toContain("<svg");
@@ -299,6 +301,7 @@ test("registers routes, nav icon, publish command, entity kind, record views, sh
 
 test("omits home.tile contribution when viewer lacks app.list capability", async () => {
   const registry = await setupRegistry([]);
+  expect(registry.nav.find(item => item.path === "/apps")?.shortcuts).toBeUndefined();
   expect(registry.slot("home.tile").find((c) => c.plugin === "apps")).toBeUndefined();
   expect(registry.slot("shell.status").find((c) => c.key === "apps-auto-open")).toBeDefined();
   expect(registry.slot("record.view").find((c) => c.key === "app.published")).toBeDefined();

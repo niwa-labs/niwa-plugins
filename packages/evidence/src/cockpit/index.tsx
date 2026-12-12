@@ -11,7 +11,7 @@ export default definePlugin({
       path: "/evidence",
       title: "Свидетельства",
       commandHeading: true,
-      nav: { order: 70 },
+      nav: { group: "project", order: 70 },
       commands: [{ action: "evidence.attest", label: "Добавить свидетельство" }],
       component: EvidencePage,
     });
