@@ -1,9 +1,9 @@
 # plugins
 
-Optional niwa plugins: `forge`, `watch`, `triage`, `evidence`, `plan`, `memory`,
-`commitments`, `delegate` and `apps`. Each is versioned on its own and builds only on
-the public contracts of niwa, so this repository also proves that a plugin
-outside the platform can be built from those contracts alone.
+Optional niwa plugins: `forge`, `watch`, `triage`, `retry`, `evidence`, `plan`,
+`memory`, `commitments`, `delegate` and `apps`. Each is versioned on its own and
+builds only on the public contracts of niwa, so this repository also proves that
+a plugin outside the platform can be built from those contracts alone.
 
 ## Layout
 
