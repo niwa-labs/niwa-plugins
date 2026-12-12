@@ -6,6 +6,9 @@ actions, journal records and, where applicable, Cockpit module. The package
 guides describe who can call each action and which records a workflow can read
 or wait for.
 
+Version 0.4.0 is the current release. The [changelog](CHANGELOG.md) lists every
+version from the first.
+
 | Package | What it adds |
 | --- | --- |
 | [`@niwa-labs/apps`](packages/apps/README.md) | Publishes and hosts versioned interactive web apps on Niwa with an injected `window.niwa` bridge, persistent state and file storage, sandboxed app workflows and a Cockpit gallery and frame. |
