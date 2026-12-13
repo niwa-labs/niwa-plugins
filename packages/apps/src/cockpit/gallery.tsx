@@ -10,7 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { EntityLink, PageLink, useAction, useCall, useHost, useViewer } from "@niwa-labs/cockpit-sdk";
-import { Badge, Button, Spinner, formatAgo } from "@niwa-labs/ui-kit";
+import { Badge, Button, Input, Spinner, formatAgo } from "@niwa-labs/ui-kit";
 
 import {
   appActivate,
@@ -450,7 +450,7 @@ export function GalleryPage() {
 
         {combined.length > 1 ? (
           <div className="nw-search">
-            <input
+            <Input
               type="search"
               aria-label="Поиск приложений"
               placeholder="Название, ID или автор"
