@@ -20,8 +20,10 @@ import {
 import type {
   Actor,
   Board,
+  CapsuleHandoff,
   Change,
   ChangeKind,
+  DistillPath,
   Fact,
   Health,
   Line,
@@ -34,10 +36,12 @@ import type {
   Run,
   Signal,
   Source,
+  SourceKind,
   Ws,
   WsDetail,
   WsState,
 } from "./contracts.ts";
+import { isMachineNoise, sanitizeDisplayLine } from "./distill.ts";
 import type { ExtractedPointDraft } from "./distill.ts";
 import { makeId, publishEvent } from "./journal.ts";
 import type { ContinuityTx } from "./journal.ts";
@@ -195,20 +199,75 @@ export function rebuildWorkstreamProjection(
   const understanding: Line[] = [];
   let openLoops = 0;
   const capsuleIds = new Set<string>();
+  const linkedEvidenceIds = new Set<string>();
 
   for (const pt of points) {
     if (pt.capsuleId) capsuleIds.add(pt.capsuleId);
     if (pt.kind === "loop" && pt.status === "open") openLoops += 1;
     const refs = getPointEvidenceRefs(tx, pt.id);
     if (refs.length === 0) continue;
-    if (delta === null) {
-      delta = { text: pt.body.slice(0, 1000), refs };
+    for (const r of refs) linkedEvidenceIds.add(r);
+    if (delta === null && pt.actor !== "tool" && !isMachineNoise(pt.body)) {
+      const cleanDelta = sanitizeDisplayLine(pt.body, 160);
+      if (cleanDelta.length > 0) {
+        delta = { text: cleanDelta, refs };
+      }
     }
     if (
       understanding.length < 8 &&
+      pt.actor !== "tool" &&
+      !isMachineNoise(pt.body) &&
       (pt.kind === "decision" || pt.kind === "evidence" || pt.kind === "discovery" || pt.kind === "correction" || pt.kind === "intent")
     ) {
-      understanding.push({ text: pt.body.slice(0, 1000), refs });
+      const cleanLine = sanitizeDisplayLine(pt.body, 240);
+      if (cleanLine.length > 0) {
+        understanding.push({ text: cleanLine, refs });
+      }
+    }
+  }
+
+  // Prefer the latest linked capsule's clean `handoff.state` when that capsule belongs exclusively to this stream
+  // (e.g. a crisp 1-sentence LLM observer or warm-handoff delta).
+  const latestCapId = points[0]?.capsuleId ?? null;
+  if (latestCapId !== null && linkedEvidenceIds.size > 0) {
+    const capRow = tx
+      .select({ handoffJson: continuityCapsulesTable.handoffJson })
+      .from(continuityCapsulesTable)
+      .where(eq(continuityCapsulesTable.id, latestCapId))
+      .get();
+    if (capRow !== undefined) {
+      const capPts = tx
+        .select({ id: continuityPointsTable.id })
+        .from(continuityPointsTable)
+        .where(eq(continuityPointsTable.capsuleId, latestCapId))
+        .all()
+        .map((r) => r.id);
+      const capStreams =
+        capPts.length === 0
+          ? []
+          : tx
+              .select({ streamId: continuityWorkstreamLinksTable.streamId })
+              .from(continuityWorkstreamLinksTable)
+              .where(
+                and(
+                  eq(continuityWorkstreamLinksTable.kind, "point"),
+                  inArray(continuityWorkstreamLinksTable.ref, capPts),
+                  inArray(continuityWorkstreamLinksTable.disposition, ["auto", "manual"]),
+                ),
+              )
+              .all();
+      const distinctCapStreams = new Set(capStreams.map((s) => s.streamId));
+      if (distinctCapStreams.size === 1 && distinctCapStreams.has(streamId)) {
+        const parsedHandoff = JSON.parse(capRow.handoffJson) as { handoff?: CapsuleHandoff };
+        const stateLine = parsedHandoff.handoff?.state;
+        if (stateLine && !isMachineNoise(stateLine.text)) {
+          const cleanState = sanitizeDisplayLine(stateLine.text, 160);
+          const validRefs = stateLine.refs.filter((r) => linkedEvidenceIds.has(r));
+          if (cleanState.length > 0 && validRefs.length > 0) {
+            delta = { text: cleanState, refs: validRefs };
+          }
+        }
+      }
     }
   }
 
@@ -374,6 +433,9 @@ export function projectCapsuleIntoWorkstreams(
     readonly pointIds: readonly string[];
     readonly pointDrafts: readonly ExtractedPointDraft[];
     readonly now: number;
+    readonly streamTitle?: string;
+    readonly streamGoal?: string;
+    readonly capsulePath?: DistillPath;
   },
 ): { readonly touchedStreamIds: string[]; readonly pointToStream: Map<string, string> } {
   const touched = new Set<string>();
@@ -385,6 +447,42 @@ export function projectCapsuleIntoWorkstreams(
     .from(continuitySourcesTable)
     .where(eq(continuitySourcesTable.id, params.sourceId))
     .get();
+  const capsulePath: DistillPath | undefined =
+    params.capsulePath ??
+    (tx
+      .select({ path: continuityCapsulesTable.path })
+      .from(continuityCapsulesTable)
+      .where(eq(continuityCapsulesTable.id, params.capsuleId))
+      .get()?.path as DistillPath | undefined);
+
+  // Subagent, ephemeral, and receipt-only AI (`workflow`/`agent`) capsules NEVER create standalone
+  // top-level Workstreams; they may only attach to matching existing human workstreams.
+  const sourceKind = sourceRow?.kind as SourceKind | undefined;
+  const isHumanTouched = (sourceRow?.humanTouched ?? 0) !== 0;
+  const allowNewWorkstream =
+    sourceKind !== "subagent" &&
+    sourceKind !== "ephemeral" &&
+    !((sourceKind === "workflow" || sourceKind === "agent") && !isHumanTouched && capsulePath === "receipt");
+
+  // Detect whether this capsule explicitly splits into multiple distinct goals (e.g. multi-topic chat).
+  const distinctGoalHints = params.pointDrafts
+    .map((d) => (d.goalHint ? sanitizeDisplayLine(d.goalHint, 240) : ""))
+    .filter((g) => g.length > 0);
+  let hasMultipleDistinctGoals = false;
+  if (distinctGoalHints.length >= 2) {
+    const firstTokens = significantTokens(distinctGoalHints[0]!);
+    for (let g = 1; g < distinctGoalHints.length; g++) {
+      if (tokenOverlapScore(firstTokens, significantTokens(distinctGoalHints[g]!)) < 0.35) {
+        hasMultipleDistinctGoals = true;
+        break;
+      }
+    }
+  }
+
+  const explicitStreamTitle =
+    params.streamTitle && !hasMultipleDistinctGoals ? sanitizeDisplayLine(params.streamTitle, 76) : "";
+  const explicitStreamGoal =
+    params.streamGoal && !hasMultipleDistinctGoals ? sanitizeDisplayLine(params.streamGoal, 1000) : "";
 
   // Load candidate active/waiting/provisional/done streams in the SAME scope (max 50 recent).
   const activeStreams = tx
@@ -403,6 +501,7 @@ export function projectCapsuleIntoWorkstreams(
   // Track streams created during this capsule so closely-related points in the same episode join cleanly,
   // while distinct goals in the same chat still split cleanly!
   const pool = [...activeStreams];
+  let capsulePrimaryStreamId: string | null = null;
 
   for (let i = 0; i < params.pointIds.length; i++) {
     const pointId = params.pointIds[i]!;
@@ -487,7 +586,9 @@ export function projectCapsuleIntoWorkstreams(
     }
 
     // Check existing session / parent link as a weak candidate signal (NEVER sufficient alone when goals conflict!).
-    const ptTokens = significantTokens(`${draft.goalHint ?? ""} ${draft.text} ${subjectAnchor ?? ""}`);
+    const ptTokens = significantTokens(
+      `${draft.goalHint ?? ""} ${explicitStreamTitle} ${draft.text} ${subjectAnchor ?? ""}`,
+    );
     for (const ws of pool) {
       if (excludedStreams.has(ws.id)) continue;
       if (ws.state === "archived") continue;
@@ -498,6 +599,17 @@ export function projectCapsuleIntoWorkstreams(
       } else if (subjectAnchor && wsTokens.has(subjectAnchor.toLowerCase())) {
         addScore(ws.id, 6, `subject:${subjectAnchor}`);
       }
+    }
+
+    // If this unified capsule (with explicit `streamTitle`) already established a primary stream,
+    // keep subsequent points of the same episode attached to it instead of splintering into duplicates.
+    if (
+      explicitStreamTitle.length > 0 &&
+      capsulePrimaryStreamId !== null &&
+      exactStreamScores.size === 0 &&
+      !excludedStreams.has(capsulePrimaryStreamId)
+    ) {
+      addScore(capsulePrimaryStreamId, 6, "same_capsule_stream");
     }
 
     // If this is a continuation point (e.g., generic "готово" / action without its own distinct goal) in a session
@@ -550,55 +662,65 @@ export function projectCapsuleIntoWorkstreams(
       matchBasis = ranked[0]![1].basis;
     }
 
-    // Create a new provisional workstream ONLY for a distinct standalone goal/condition/decision/evidence (not ambiguous fragments).
-    if (matchedStreamId === null && !isAmbiguous) {
+    // Create a new provisional workstream ONLY for human/non-noise standalone goals (never for
+    // subagent, ephemeral, receipt-only AI capsules, raw tool records, or machine noise).
+    if (matchedStreamId === null && !isAmbiguous && allowNewWorkstream) {
+      const candidateText = draft.goalHint ?? draft.text;
       const hasStandaloneGoal =
-        draft.goalHint !== undefined ||
-        draft.kind === "intent" ||
-        draft.kind === "condition" ||
-        draft.kind === "decision" ||
-        draft.kind === "evidence" ||
-        entityAnchors.length > 0;
+        draft.actor !== "tool" &&
+        !isMachineNoise(candidateText) &&
+        (draft.goalHint !== undefined ||
+          draft.kind === "intent" ||
+          draft.kind === "condition" ||
+          draft.kind === "decision" ||
+          draft.kind === "evidence" ||
+          explicitStreamTitle.length > 0 ||
+          entityAnchors.length > 0);
 
       if (hasStandaloneGoal) {
-        const wsId = makeId("ws");
-        const rawGoal = (draft.goalHint ?? draft.text).trim();
-        const title = rawGoal.split(/[\n.!?]/)[0]!.trim().slice(0, 120) || "Workstream";
-        const goal = rawGoal.slice(0, 1000);
-        const initialSummary: StoredWorkstreamSummary = {
-          delta: refs.length > 0 ? { text: draft.text.slice(0, 1000), refs } : null,
-          understanding: [],
-          openLoops: draft.kind === "loop" ? 1 : 0,
-          sessionCount: 1,
-          disputed: false,
-        };
-        const pub = publishEvent(tx, {
-          type: "continuity.workstream.changed",
-          scope: params.scope,
-          entityId: wsId,
-          rev: 1,
-          at: params.now,
-          data: { change: "created" },
-        });
-        const createdRow = {
-          id: wsId,
-          scope: params.scope,
-          title,
-          goal,
-          state: "provisional",
-          summaryJson: JSON.stringify(initialSummary),
-          rev: 1,
-          changedAt: params.now,
-          seq: pub.seq,
-        };
-        tx.insert(continuityWorkstreamsTable).values(createdRow).run();
-        pool.unshift(createdRow);
-        matchedStreamId = wsId;
-        matchBasis = ["new_goal"];
+        const cleanTitle = explicitStreamTitle || sanitizeDisplayLine(candidateText, 76);
+        const cleanGoal = explicitStreamGoal || sanitizeDisplayLine(candidateText, 1000);
+        if (cleanTitle.length > 0 && cleanGoal.length > 0) {
+          const wsId = makeId("ws");
+          const cleanInitialDelta = sanitizeDisplayLine(draft.text, 160);
+          const initialSummary: StoredWorkstreamSummary = {
+            delta: refs.length > 0 && cleanInitialDelta.length > 0 ? { text: cleanInitialDelta, refs } : null,
+            understanding: [],
+            openLoops: draft.kind === "loop" ? 1 : 0,
+            sessionCount: 1,
+            disputed: false,
+          };
+          const pub = publishEvent(tx, {
+            type: "continuity.workstream.changed",
+            scope: params.scope,
+            entityId: wsId,
+            rev: 1,
+            at: params.now,
+            data: { change: "created" },
+          });
+          const createdRow = {
+            id: wsId,
+            scope: params.scope,
+            title: cleanTitle,
+            goal: cleanGoal,
+            state: "provisional",
+            summaryJson: JSON.stringify(initialSummary),
+            rev: 1,
+            changedAt: params.now,
+            seq: pub.seq,
+          };
+          tx.insert(continuityWorkstreamsTable).values(createdRow).run();
+          pool.unshift(createdRow);
+          matchedStreamId = wsId;
+          matchBasis = ["new_goal"];
+        }
       }
     }
 
     if (matchedStreamId !== null) {
+      if (capsulePrimaryStreamId === null && explicitStreamTitle.length > 0) {
+        capsulePrimaryStreamId = matchedStreamId;
+      }
       const targetWs = pool.find((w) => w.id === matchedStreamId)!;
       const pointRow = tx
         .select({ seq: continuityPointsTable.seq })
@@ -643,15 +765,18 @@ export function projectCapsuleIntoWorkstreams(
             : draft.kind === "condition"
               ? "condition"
               : "evidence";
-      recordChange(tx, {
-        scope: params.scope,
-        seq,
-        streamId: matchedStreamId,
-        at: draft.at,
-        text: draft.text.slice(0, 240),
-        refs,
-        kind: changeKind,
-      });
+      const cleanChangeText = sanitizeDisplayLine(draft.text, 160);
+      if (cleanChangeText.length > 0) {
+        recordChange(tx, {
+          scope: params.scope,
+          seq,
+          streamId: matchedStreamId,
+          at: draft.at,
+          text: cleanChangeText,
+          refs,
+          kind: changeKind,
+        });
+      }
 
       touched.add(matchedStreamId);
       pointToStream.set(pointId, matchedStreamId);

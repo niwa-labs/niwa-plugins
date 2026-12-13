@@ -206,6 +206,7 @@ export type Override = z.output<typeof Override>;
 
 export const Config = O({
   enabled: B,
+  warmHuman: B.default(false),
   warmAi: B,
   global: Profile,
   overrides: z.array(Override).max(64),

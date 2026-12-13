@@ -7,7 +7,7 @@
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
 import { historyList, historyRead } from "@niwa-labs/history/records";
-import { sessionList, sessionMessageTarget, sessionRead } from "@niwa-labs/sessions/records";
+import { sessionList, sessionMessageTarget, sessionRead, sessionResume, sessionTurnWait } from "@niwa-labs/sessions/records";
 
 import { classifySource } from "./classifier.ts";
 import type { SourceClassificationInput } from "./classifier.ts";
@@ -29,6 +29,30 @@ import {
 } from "./schema.ts";
 
 export const RECONCILE_OVERLAP_MS = 10 * 60 * 1000;
+export const HANDOFF_PROMPT_MARKER = "[CONTINUITY_HANDOFF]";
+export const HANDOFF_ECHO_GRACE_MS = 5_000;
+
+const RAW_SESSION_ID_LABEL_RE = /^[a-z0-9_-]+:[0-9a-f-]{16,}$/i;
+const WRAPPER_TAG_NAMES = [
+  "CONTEXT_SUMMARY",
+  "ADDITIONAL_METADATA",
+  "SYSTEM_MESSAGE",
+  "task-notification",
+  "system-reminder",
+  "command-message",
+  "local-command-stdout",
+] as const;
+const PAIRED_WRAPPER_RE = new RegExp(
+  `<(${WRAPPER_TAG_NAMES.join("|")})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1>`,
+  "gi",
+);
+const UNCLOSED_WRAPPER_RE = new RegExp(
+  `<(${WRAPPER_TAG_NAMES.join("|")})(?:\\s[^>]*)?>[\\s\\S]*$`,
+  "gi",
+);
+const USER_REQUEST_PAIRED_RE = /<USER_REQUEST(?:\s[^>]*)?>([\s\S]*?)<\/USER_REQUEST>/gi;
+const USER_REQUEST_UNCLOSED_RE = /<USER_REQUEST(?:\s[^>]*)?>([\s\S]*)$/i;
+const INTERRUPTED_BOILERPLATE_RE = /^\[Request interrupted by user[^\]]*\]$/i;
 
 export interface TranscriptEntry {
   readonly stableId: string;
@@ -119,6 +143,36 @@ export interface IsolatedHandoffResponse {
   };
 }
 
+export interface WarmHandoffRequest {
+  readonly installation: string;
+  readonly nativeId: string;
+  readonly incarnation: string;
+  readonly openSession: string | null;
+  readonly lo: number;
+  readonly hi: number;
+  readonly operation: string;
+  readonly deadline: number;
+  readonly prompt: string;
+}
+
+export interface WarmHandoffResponse {
+  readonly text: string;
+  readonly entries?: readonly TranscriptEntry[];
+  readonly completedAt?: number;
+  readonly postHandoffHead?: number;
+  readonly usage: {
+    readonly inputTokens: number;
+    readonly outputTokens: number;
+    readonly cachedReadTokens?: number;
+    readonly cachedWriteTokens?: number;
+  };
+}
+
+export interface HostSourcePortOptions {
+  /** Shared in-memory set of session IDs and native refs started by Continuity's own observer. */
+  readonly selfSessions?: Set<string>;
+}
+
 export interface SourcePort {
   listMetadata(opts: {
     readonly since?: number;
@@ -145,6 +199,7 @@ export interface SourcePort {
     readonly recordId: string;
   }): Promise<ReadRecordBytesResult>;
   isolatedHandoff?(req: IsolatedHandoffRequest): Promise<IsolatedHandoffResponse>;
+  warmHandoff?(req: WarmHandoffRequest): Promise<WarmHandoffResponse>;
 }
 
 export type ScopeResolution =
@@ -153,7 +208,84 @@ export type ScopeResolution =
 
 export type ScopeResolver = (meta: ObservedSessionMetadata) => ScopeResolution;
 
-/** Default scope resolver maps canonical cwd or scopeHint to a scope, enforcing exclude/private/incognito flags. */
+/** Record Continuity's own observer session IDs and native refs so reconciliation skips them. */
+export function registerSelfSession(
+  selfSessions: Set<string> | undefined,
+  info: { readonly session?: string | null; readonly ref?: string | null },
+): void {
+  if (selfSessions === undefined) return;
+  if (info.session && info.session.trim().length > 0) {
+    selfSessions.add(info.session.trim());
+  }
+  if (info.ref && info.ref.trim().length > 0) {
+    const trimmed = info.ref.trim();
+    selfSessions.add(trimmed);
+    const spaceIdx = trimmed.indexOf(" ");
+    if (spaceIdx > 0) {
+      const inst = trimmed.slice(0, spaceIdx);
+      const nat = trimmed.slice(spaceIdx + 1);
+      selfSessions.add(`${inst}:${nat}`);
+    }
+  }
+}
+
+function isSelfSession(
+  selfSessions: ReadonlySet<string> | undefined,
+  info: { readonly managedId?: string | null; readonly installation: string; readonly nativeId: string; readonly ref?: string | null },
+): boolean {
+  if (selfSessions === undefined || selfSessions.size === 0) return false;
+  if (info.managedId && selfSessions.has(info.managedId)) return true;
+  if (info.ref && selfSessions.has(info.ref)) return true;
+  if (selfSessions.has(`${info.installation}:${info.nativeId}`)) return true;
+  if (selfSessions.has(`${info.installation} ${info.nativeId}`)) return true;
+  return false;
+}
+
+function isAgyHarness(harness: string): boolean {
+  return harness === "agy" || harness.startsWith("agy-") || harness.startsWith("agy:");
+}
+
+function isInternalAgySubagent(harness: string, origin: SourceOrigin, title: string | undefined, label: string): boolean {
+  if (origin !== "external" || !isAgyHarness(harness)) return false;
+  const trimmedTitle = title?.trim() ?? "";
+  return trimmedTitle.length === 0 || RAW_SESSION_ID_LABEL_RE.test(trimmedTitle) || RAW_SESSION_ID_LABEL_RE.test(label.trim());
+}
+
+/**
+ * Normalize a filesystem working directory path into a privacy-safe project slug.
+ * Never exposes full home directory paths like `/Users/...` or `/home/...` in `scope`.
+ */
+export function normalizeScopeFromCwd(cwd: string | null | undefined, defaultScope = "default"): string {
+  if (typeof cwd !== "string") return defaultScope;
+  const normalized = cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (normalized.length === 0 || normalized === "/" || normalized === "." || normalized === ".." || /^[A-Za-z]:$/.test(normalized)) {
+    return defaultScope;
+  }
+  const lower = normalized.toLowerCase();
+  if (
+    /^(\/private)?\/tmp(\/|$)/.test(lower) ||
+    /^\/var\/tmp(\/|$)/.test(lower) ||
+    /^\/var\/folders(\/|$)/.test(lower) ||
+    /^\/dev(\/|$)/.test(lower) ||
+    /^\/(users|home)\/[^/]+$/.test(lower) ||
+    lower === "/root"
+  ) {
+    return defaultScope;
+  }
+  const parts = normalized.split("/").filter((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+  const last = parts.at(-1);
+  if (!last) return defaultScope;
+  const slug = last
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 120);
+  if (slug.length === 0 || slug === "." || slug === ".." || slug.toLowerCase() === "tmp") {
+    return defaultScope;
+  }
+  return slug;
+}
+
+/** Default scope resolver maps canonical cwd (normalized to project slug) or scopeHint to a scope, enforcing exclude/private/incognito flags. */
 export function defaultScopeResolver(defaultScope = "default"): ScopeResolver {
   return (meta) => {
     if (meta.excluded) return { allowed: false, reason: "excluded_by_policy" };
@@ -162,8 +294,8 @@ export function defaultScopeResolver(defaultScope = "default"): ScopeResolver {
     if (meta.scopeHint) {
       return { allowed: true, scope: meta.scopeHint, accessRev: meta.accessRev ?? "v1", modelAllowed: true };
     }
-    if (meta.cwd) {
-      return { allowed: true, scope: meta.cwd, accessRev: meta.accessRev ?? "v1", modelAllowed: true };
+    if (typeof meta.cwd === "string") {
+      return { allowed: true, scope: normalizeScopeFromCwd(meta.cwd, defaultScope), accessRev: meta.accessRev ?? "v1", modelAllowed: true };
     }
     if (meta.classification?.origin === "external") {
       return { allowed: false, reason: "unknown_external_scope" };
@@ -181,27 +313,166 @@ function mapHistoryRole(kind: string): Actor {
   return "unknown";
 }
 
-function extractRecordText(rec: Record<string, unknown>): string {
-  for (const key of ["text", "output", "summary", "input", "message"]) {
-    const val = rec[key];
-    if (typeof val === "string" && val.length > 0) return val;
+/** Strip harness/system XML wrappers and extract inner `<USER_REQUEST>` content cleanly. */
+export function cleanTranscriptText(rawText: string): string {
+  if (typeof rawText !== "string" || rawText.length === 0) return "";
+  let text = rawText;
+
+  // Prefer explicit inner `<USER_REQUEST>...</USER_REQUEST>` content when present.
+  const userMatches: string[] = [];
+  USER_REQUEST_PAIRED_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = USER_REQUEST_PAIRED_RE.exec(text)) !== null) {
+    const inner = m[1]!.trim();
+    if (inner.length > 0) userMatches.push(inner);
   }
-  return JSON.stringify(rec);
+  if (userMatches.length > 0) {
+    text = userMatches.join("\n\n");
+  } else {
+    const unclosed = USER_REQUEST_UNCLOSED_RE.exec(text);
+    if (unclosed?.[1]) {
+      text = unclosed[1];
+    }
+  }
+
+  // Strip known harness/system wrapper blocks (paired and truncated unclosed).
+  text = text.replace(PAIRED_WRAPPER_RE, " ");
+  text = text.replace(UNCLOSED_WRAPPER_RE, " ");
+  text = text.replace(/\n{3,}/g, "\n\n").trim();
+
+  if (text.length === 0) return "";
+  if (INTERRUPTED_BOILERPLATE_RE.test(text)) return "";
+  return text;
+}
+
+function scrubHomePathPrefix(text: string): string {
+  return text.replace(/\/(?:Users|home)\/[^/\s]+\//g, "~/");
+}
+
+function shortToolTarget(rawTarget: string): string {
+  const cleaned = rawTarget.replace(/\s+/g, " ").trim();
+  if (cleaned.length === 0) return "";
+  if (/^\s*[\[{<]/.test(cleaned)) return "";
+  // Extract basename for filesystem paths (ignoring URLs and multi-word prose summaries).
+  if (!/^https?:\/\//i.test(cleaned) && !cleaned.includes(" ") && (cleaned.includes("/") || cleaned.includes("\\"))) {
+    const segs = cleaned.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean);
+    const base = segs.at(-1);
+    if (base) return base.slice(0, 80);
+  }
+  return scrubHomePathPrefix(cleaned).slice(0, 80);
+}
+
+function formatToolCallLine(rec: Record<string, unknown>): string {
+  const name = typeof rec.name === "string" && rec.name.trim().length > 0 ? rec.name.trim() : "tool";
+  const input = rec.input !== null && typeof rec.input === "object" && !Array.isArray(rec.input)
+    ? (rec.input as Record<string, unknown>)
+    : undefined;
+
+  let target = "";
+  if (input && typeof input.toolSummary === "string" && input.toolSummary.trim().length > 0) {
+    target = scrubHomePathPrefix(input.toolSummary.replace(/\s+/g, " ").trim());
+  } else if (typeof rec.target === "string" && rec.target.trim().length > 0) {
+    target = shortToolTarget(rec.target);
+  } else if (Array.isArray(rec.paths) && typeof rec.paths[0] === "string") {
+    target = shortToolTarget(rec.paths[0]);
+  } else if (input) {
+    for (const key of ["Path", "path", "file_path", "filePath", "target", "query", "pattern", "url", "CommandLine", "command"]) {
+      const val = input[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        target = shortToolTarget(val);
+        if (target.length > 0) break;
+      }
+    }
+  } else if (typeof rec.detail === "string" && rec.detail.trim().length > 0) {
+    target = shortToolTarget(rec.detail);
+  }
+
+  const line = target.length > 0 ? `tool: ${name} ${target}` : `tool: ${name}`;
+  return line.replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+function extractToolResultLine(rec: Record<string, unknown>): string {
+  const pickShortLine = (raw: unknown): string => {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return "";
+    if (/^\s*[\[{]/.test(trimmed) || /^\s*<[a-zA-Z_-]+[\s>]/.test(trimmed)) return "";
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !/^\s*[\[{]/.test(l) && !/^\s*<[a-zA-Z_-]+[\s>]/.test(l) && !/^\d+:\s/.test(l));
+    if (lines.length === 0) return "";
+    return scrubHomePathPrefix(lines[0]!.replace(/\s+/g, " ")).slice(0, 180);
+  };
+
+  if (typeof rec.error === "string" && rec.error.trim().length > 0) {
+    return pickShortLine(rec.error) || scrubHomePathPrefix(rec.error.replace(/\s+/g, " ").trim()).slice(0, 180);
+  }
+  if (rec.ok === false) {
+    const detail = pickShortLine(rec.detail) || pickShortLine(rec.output);
+    if (detail.length > 0) return detail;
+    const name = typeof rec.name === "string" && rec.name.trim().length > 0 ? rec.name.trim() : "tool";
+    return `${name} failed`.slice(0, 180);
+  }
+  if (typeof rec.output === "string") {
+    const trimmed = rec.output.trim();
+    if (
+      trimmed.length > 0 &&
+      trimmed.length <= 400 &&
+      !/^\s*[\[{]/.test(trimmed) &&
+      !/^\s*<[a-zA-Z_-]+[\s>]/.test(trimmed) &&
+      !trimmed.startsWith("Showing lines ")
+    ) {
+      const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const matchLine = lines.find((l) =>
+        /(?:^|\b)(?:ARTIFACT\[|FACT\[|ERROR:|FAIL(?:ED)?|exit\s+code\s+[1-9]|\d+\s+pass\b|\d+\s+fail\b|passed\b)/i.test(l) &&
+        !/^\s*[\[{<]/.test(l),
+      );
+      if (matchLine) return scrubHomePathPrefix(matchLine.replace(/\s+/g, " ")).slice(0, 180);
+    }
+  }
+  return "";
+}
+
+/**
+ * Cleanly extract readable text from a raw history/session record.
+ * NEVER falls back to `JSON.stringify(rec)`.
+ */
+export function extractRecordText(rec: Record<string, unknown>): string {
+  const kind = typeof rec.kind === "string" ? rec.kind : "unknown";
+  if (kind === "user" || kind === "assistant") {
+    const raw = typeof rec.text === "string" ? rec.text : typeof rec.summary === "string" ? rec.summary : "";
+    return cleanTranscriptText(raw);
+  }
+  if (kind === "compaction") {
+    const raw = typeof rec.summary === "string" ? rec.summary : typeof rec.text === "string" ? rec.text : "";
+    return cleanTranscriptText(raw);
+  }
+  if (kind === "tool-call") {
+    return formatToolCallLine(rec);
+  }
+  if (kind === "tool-result") {
+    return extractToolResultLine(rec);
+  }
+  // Skip thinking, permission, nested, checklist, unknown, and any other metadata record.
+  return "";
 }
 
 /**
  * Default public-port adapter reading sessions & history strictly through Niwa's public
  * `session.list/read` and `history.list/read` actions.
  */
-export function createHostSourcePort(api: PluginApi): SourcePort {
+export function createHostSourcePort(api: PluginApi, options: HostSourcePortOptions = {}): SourcePort {
   const cachedRecordBytes = new Map<string, Uint8Array>();
+  const lastTailLocatorBySession = new Map<string, string>();
+  const selfSessions = options.selfSessions;
 
   return {
     async listMetadata(opts) {
       const byKey = new Map<string, ObservedSessionMetadata>();
       const unreadable: Array<{ harness: string; reason: string }> = [];
 
-      // 1. Read managed sessions via public `session.list` when available.
+      // 1. Read managed (and visible) sessions via public `session.list` when available.
       try {
         const res = await api.call(sessionList, {
           ...(opts.since === undefined ? {} : { since: opts.since }),
@@ -224,6 +495,10 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
           );
           const attachedAgent = belongings?.find((b) => b.to.kind === "agent")?.to;
           const isManaged = managedId !== null;
+          const origin: SourceOrigin = isManaged ? "managed" : "external";
+          const label = (s.title ?? managedId ?? `${installation}:${nativeId}`).slice(0, 240);
+          const isSelf = isSelfSession(selfSessions, { managedId, installation, nativeId, ref: s.ref });
+          const agySubagent = !isSelf && isInternalAgySubagent(installation, origin, s.title, label);
           let messageTarget: string | null = null;
           let canMessage = false;
           let messageRev = 1;
@@ -244,7 +519,7 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
             managedId,
             harness: installation,
             provider: null,
-            label: (s.title ?? managedId ?? `${installation}:${nativeId}`).slice(0, 240),
+            label,
             cwd: s.cwd ?? null,
             openSession: managedId ?? s.ref,
             messageTarget,
@@ -259,9 +534,12 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
             head: 1,
             prefixHash: null,
             classification: {
-              origin: isManaged ? "managed" : "external",
+              origin,
               runRef: hasRun ? s.run : null,
               parentRef: null,
+              delegated: agySubagent ? true : undefined,
+              isolatedContext: s.context === "isolated" ? true : undefined,
+              isContinuityInternal: isSelf ? true : undefined,
               attachedToAgent: attachedAgent && attachedAgent.kind === "agent" ? `agent:${attachedAgent.id}` : null,
               actorAuditTrusted: false,
             },
@@ -285,15 +563,40 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
             const key = `${installation}:${nativeId}`;
             const existing = byKey.get(key);
             const updatedAt = h.updatedAt ?? h.startedAt ?? Date.now();
+            const isSelf = isSelfSession(selfSessions, {
+              managedId: existing?.managedId ?? null,
+              installation,
+              nativeId,
+              ref: `${installation} ${nativeId}`,
+            });
             if (existing !== undefined) {
+              const existingLabelIsRaw = !existing.label || existing.label === key || RAW_SESSION_ID_LABEL_RE.test(existing.label);
+              const nextLabel = (
+                existingLabelIsRaw && h.title && h.title.trim().length > 0
+                  ? h.title.trim()
+                  : (existing.label || h.title || key)
+              ).slice(0, 240);
+              const origin = existing.classification?.origin ?? "external";
+              const agySubagent =
+                !isSelf &&
+                (origin === "external"
+                  ? isInternalAgySubagent(installation, origin, h.title ?? (existingLabelIsRaw ? undefined : existing.label), nextLabel)
+                  : existing.classification?.delegated === true);
               // Merge disk metadata into managed metadata on exact (installation, nativeId).
               byKey.set(key, {
                 ...existing,
-                label: (existing.label || h.title || key).slice(0, 240),
+                label: nextLabel,
                 cwd: existing.cwd ?? h.cwd ?? null,
                 lastMeaningfulAt: Math.max(existing.lastMeaningfulAt, updatedAt),
+                classification: {
+                  ...existing.classification,
+                  ...(isSelf ? { isContinuityInternal: true } : {}),
+                  ...(origin === "external" ? { delegated: agySubagent ? true : undefined } : {}),
+                },
               });
             } else {
+              const label = (h.title && h.title.trim().length > 0 ? h.title.trim() : `${installation}:${nativeId}`).slice(0, 240);
+              const agySubagent = !isSelf && isInternalAgySubagent(installation, "external", h.title, label);
               byKey.set(key, {
                 installation,
                 nativeId,
@@ -301,7 +604,7 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
                 managedId: null,
                 harness: installation,
                 provider: null,
-                label: (h.title ?? `${installation}:${nativeId}`).slice(0, 240),
+                label,
                 cwd: h.cwd ?? null,
                 openSession: `${installation} ${nativeId}`,
                 messageTarget: null,
@@ -317,6 +620,8 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
                 prefixHash: null,
                 classification: {
                   origin: "external",
+                  delegated: agySubagent ? true : undefined,
+                  isContinuityInternal: isSelf ? true : undefined,
                   actorAuditTrusted: false,
                 },
               });
@@ -333,23 +638,26 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
 
     async readRange(opts) {
       let records: Array<Record<string, unknown>> | undefined;
+      let hasEarlier = false;
       try {
         const res = await api.call(historyRead, {
           session: { harness: opts.installation, native: opts.nativeId },
           mode: "full",
           locators: "all",
-          limit: 250,
+          window: { limit: 150 },
         });
         records = (res.records ?? []) as Array<Record<string, unknown>>;
+        hasEarlier = res.page?.hasEarlier === true;
       } catch {
         try {
           const res = await api.call(sessionRead, {
             session: { harness: opts.installation, native: opts.nativeId },
             mode: "full",
             locators: "all",
-            limit: 250,
+            window: { limit: 150 },
           });
           records = (res.records ?? []) as Array<Record<string, unknown>>;
+          hasEarlier = res.page?.hasEarlier === true;
         } catch (err) {
           return {
             incarnation: opts.incarnation ?? "inc-1",
@@ -363,37 +671,147 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
         }
       }
 
-      const entries: TranscriptEntry[] = [];
       const incarnation = opts.incarnation ?? "inc-1";
-      const allNormalized: TranscriptEntry[] = records.map((raw, index) => {
-        const stableId = typeof raw.locator === "string" && raw.locator.length > 0 ? raw.locator : `ord-${index}`;
+      const sessionKey = `${opts.installation}:${opts.nativeId}:${incarnation}`;
+      const prevTailLocator = lastTailLocatorBySession.get(sessionKey);
+
+      // For sliding tail windows on long transcripts, slice after the last covered locator on incremental reads.
+      let sliceStart = 0;
+      if (hasEarlier && opts.after > 0 && prevTailLocator !== undefined) {
+        const foundIdx = records.findIndex((raw) => raw.locator === prevTailLocator);
+        if (foundIdx >= 0) sliceStart = foundIdx + 1;
+      }
+      const lastRawLocator = [...records].reverse().find((r) => typeof r.locator === "string" && r.locator.length > 0)?.locator;
+      if (typeof lastRawLocator === "string" && lastRawLocator.length > 0) {
+        lastTailLocatorBySession.set(sessionKey, lastRawLocator);
+      }
+
+      const allNormalized: TranscriptEntry[] = [];
+      let skipNextAssistantReply = false;
+      let hasCleanConversation = false;
+      const ordOffset = hasEarlier && opts.after > 0 ? opts.after : 0;
+
+      for (let idx = sliceStart; idx < records.length; idx++) {
+        const raw = records[idx]!;
+        const kind = String(raw.kind ?? "unknown");
+        // Skip Continuity's own warm-handoff prompt + immediate assistant response so it never pollutes capsules.
+        if (kind === "user" && typeof raw.text === "string" && raw.text.includes(HANDOFF_PROMPT_MARKER)) {
+          skipNextAssistantReply = true;
+          continue;
+        }
+        if (skipNextAssistantReply && (kind === "assistant" || kind === "thinking")) {
+          if (kind === "assistant") skipNextAssistantReply = false;
+          continue;
+        }
+        if (kind === "user") skipNextAssistantReply = false;
+
         const text = extractRecordText(raw);
+        if (text.length === 0) continue;
+
+        const role = mapHistoryRole(kind);
+        if (role === "owner" || role === "assistant") {
+          hasCleanConversation = true;
+        }
+        const stableId = typeof raw.locator === "string" && raw.locator.length > 0 ? raw.locator : `ord-${idx}`;
+        const ord = hasEarlier && opts.after > 0 ? ordOffset + (idx - sliceStart) : idx;
         const bytes = Buffer.from(text, "utf8");
         cachedRecordBytes.set(`${opts.installation}:${opts.nativeId}:${incarnation}:${stableId}`, bytes);
-        return {
+
+        allNormalized.push({
           stableId,
-          ord: index,
-          role: mapHistoryRole(String(raw.kind ?? "unknown")),
+          ord,
+          role,
           at: typeof raw.at === "number" ? raw.at : Date.now(),
           text,
           complete: raw.incomplete !== true,
-        };
-      });
-
-      const through = opts.through === undefined ? allNormalized.length : Math.min(opts.through, allNormalized.length);
-      for (const e of allNormalized) {
-        if (e.ord >= opts.after && e.ord < through) entries.push(e);
+        });
       }
 
-      const prefixSeed = allNormalized
-        .slice(0, Math.min(3, allNormalized.length))
-        .map((e) => `${e.stableId}:${sha256Hex(e.text)}`)
-        .join("|");
+      // If full tail had no clean user/assistant entries (e.g. long streak of tool calls), also read `mode: "brief"`.
+      if (!hasCleanConversation) {
+        let brief: {
+          asked?: ReadonlyArray<{ text: string; source?: { locator: string }; locator?: string }>;
+          answered?: ReadonlyArray<{ text: string; source?: { locator: string }; locator?: string }>;
+        } | undefined;
+        try {
+          const briefRes = await api.call(historyRead, {
+            session: { harness: opts.installation, native: opts.nativeId },
+            mode: "brief",
+            sources: true,
+            budget: 4000,
+          });
+          if (briefRes.digest?.view.mode === "brief") brief = briefRes.digest.view.brief;
+        } catch {
+          try {
+            const briefRes = await api.call(sessionRead, {
+              session: { harness: opts.installation, native: opts.nativeId },
+              mode: "brief",
+              sources: true,
+              budget: 4000,
+            });
+            if (briefRes.digest?.view.mode === "brief") brief = briefRes.digest.view.brief;
+          } catch {
+            // Brief fallback is best-effort.
+          }
+        }
+
+        if (brief !== undefined) {
+          let nextOrd = Math.max(
+            opts.after,
+            records.length,
+            allNormalized.length > 0 ? allNormalized.at(-1)!.ord + 1 : 0,
+          );
+          const nowAt = Date.now();
+          const appendBriefItems = (
+            items: ReadonlyArray<{ text: string; source?: { locator: string }; locator?: string }> | undefined,
+            role: Actor,
+            prefix: string,
+          ) => {
+            if (!items) return;
+            for (let i = 0; i < items.length; i++) {
+              const item = items[i]!;
+              if (item.text.includes(HANDOFF_PROMPT_MARKER)) continue;
+              const cleaned = cleanTranscriptText(item.text);
+              if (cleaned.length === 0) continue;
+              const stableId = item.source?.locator ?? item.locator ?? `${prefix}-${i}`;
+              const bytes = Buffer.from(cleaned, "utf8");
+              cachedRecordBytes.set(`${opts.installation}:${opts.nativeId}:${incarnation}:${stableId}`, bytes);
+              allNormalized.push({
+                stableId,
+                ord: nextOrd++,
+                role,
+                at: nowAt,
+                text: cleaned,
+                complete: true,
+              });
+            }
+          };
+          appendBriefItems(brief.asked, "owner", "brief-asked");
+          appendBriefItems(brief.answered, "assistant", "brief-answered");
+        }
+      }
+
+      const maxOrdPlusOne = allNormalized.length > 0 ? allNormalized.at(-1)!.ord + 1 : opts.after;
+      // Avoid clipping a tail read to a placeholder `head = 1` (or `covered + 1`) from metadata listing.
+      const effectiveThrough =
+        opts.through !== undefined && opts.through > opts.after + 1
+          ? Math.min(opts.through, maxOrdPlusOne)
+          : maxOrdPlusOne;
+      const entries = allNormalized.filter((e) => e.ord >= opts.after && e.ord < effectiveThrough);
+
+      // Only compute prefixHash when reading from the true beginning of the transcript (`!hasEarlier`),
+      // so sliding tail windows on long sessions never cause spurious `prefix_changed` supersedes.
+      const prefixSeed = !hasEarlier
+        ? allNormalized
+            .slice(0, Math.min(3, allNormalized.length))
+            .map((e) => `${e.stableId}:${sha256Hex(e.text)}`)
+            .join("|")
+        : "";
       const prefixHash = prefixSeed.length > 0 ? sha256Hex(prefixSeed) : null;
 
       return {
         incarnation,
-        through,
+        through: Math.max(opts.after, effectiveThrough),
         prefixHash,
         entries,
         accessRev: "v1",
@@ -415,6 +833,46 @@ export function createHostSourcePort(api: PluginApi): SourcePort {
       if (refreshed.status !== "available") return { status: "missing" };
       const after = cachedRecordBytes.get(key);
       return after !== undefined ? { status: "available", bytes: after } : { status: "missing" };
+    },
+
+    async warmHandoff(req) {
+      if (api.actionMeta("session.resume") === undefined || api.actionMeta("session.turn-wait") === undefined) {
+        throw new Error("session_resume_unavailable");
+      }
+      const targetSession = req.openSession ?? { harness: req.installation, native: req.nativeId };
+      const resumed = await api.call(sessionResume, {
+        session: targetSession,
+        prompt: req.prompt,
+      });
+      if (!resumed.resumed) {
+        throw new Error("warm_handoff_resume_declined");
+      }
+      const timeoutMs = Math.max(5_000, Math.min(60_000, req.deadline - Date.now()));
+      const settled =
+        resumed.result ??
+        (resumed.handle !== undefined
+          ? await api.call(sessionTurnWait, {
+              session: resumed.handle.session,
+              operation: resumed.handle.operation,
+              ...(resumed.handle.turn === undefined ? {} : { turn: resumed.handle.turn }),
+              timeoutMs,
+            })
+          : undefined);
+      if (settled === undefined || settled.status !== "completed") {
+        throw new Error(`warm_handoff_turn_${settled?.status ?? "no_handle"}`);
+      }
+      const text = typeof settled.value === "string" ? settled.value : JSON.stringify(settled.value);
+      const completedAt = Date.now();
+      return {
+        text,
+        completedAt,
+        usage: {
+          inputTokens: settled.usage?.input ?? Math.max(1, Math.ceil(req.prompt.length / 4)),
+          outputTokens: settled.usage?.output ?? Math.max(1, Math.ceil(text.length / 4)),
+          ...(settled.usage?.cachedRead === undefined ? {} : { cachedReadTokens: settled.usage.cachedRead }),
+          ...(settled.usage?.cachedWrite === undefined ? {} : { cachedWriteTokens: settled.usage.cachedWrite }),
+        },
+      };
     },
   };
 }
@@ -750,6 +1208,9 @@ export function upsertSourceMetadata(
         canMessage: meta.canMessage ? 1 : 0,
         lifetime: cls.lifetime,
         terminal: meta.terminal ? 1 : 0,
+        running: meta.running ? 1 : 0,
+        lastHandoffAt: null,
+        handoffHead: null,
         updatedAt: opts.now,
       })
       .run();
@@ -780,18 +1241,34 @@ export function upsertSourceMetadata(
   }
 
   // Update existing source incarnation.
-  const head = Math.max(existing.head, meta.head);
-  const meaningfulAdvanced = meta.lastMeaningfulAt > existing.lastMeaningful || head > existing.head;
-  const becameTerminal = meta.terminal === true;
   const existingDetail = tx
     .select()
     .from(continuitySourceDetailsTable)
     .where(eq(continuitySourceDetailsTable.sourceId, existing.id))
     .get();
+
+  const lastHandoffAt = existingDetail?.lastHandoffAt ?? null;
+  const handoffHead = existingDetail?.handoffHead ?? null;
+  const isHandoffEcho =
+    lastHandoffAt !== null &&
+    (handoffHead === null || meta.head <= handoffHead) &&
+    meta.lastMeaningfulAt <= lastHandoffAt + HANDOFF_ECHO_GRACE_MS;
+
+  const baseHead = Math.max(existing.head, meta.head);
+  const meaningfulAdvanced = !isHandoffEcho && (meta.lastMeaningfulAt > existing.lastMeaningful || meta.head > existing.head);
+  // If live metadata (placeholder `head: 1`) reports newer meaningful activity beyond covered, bump head by 1.
+  const head = meaningfulAdvanced && baseHead <= existing.covered ? existing.covered + 1 : baseHead;
+  const covered = isHandoffEcho
+    ? Math.min(head, Math.max(existing.covered, handoffHead !== null ? Math.min(head, handoffHead) : head))
+    : existing.covered;
+  const becameTerminal = meta.terminal === true;
   const terminalTransition = becameTerminal && (existingDetail?.terminal ?? 0) === 0;
-  const generationBumped = meaningfulAdvanced || (terminalTransition && head > existing.covered);
+  const generationBumped = meaningfulAdvanced || (!isHandoffEcho && terminalTransition && head > covered);
   const nextGeneration = generationBumped ? existing.generation + 1 : existing.generation;
   const becameProtected = existing.protected === 0 && cls.protected;
+  const nextLastHandoffAt = meaningfulAdvanced ? null : lastHandoffAt;
+  const nextHandoffHead = meaningfulAdvanced ? null : handoffHead;
+  const nextRunning = meta.running !== undefined ? (meta.running ? 1 : 0) : (existingDetail?.running ?? 0);
 
   tx.update(continuitySourcesTable)
     .set({
@@ -812,6 +1289,7 @@ export function upsertSourceMetadata(
       clockQuality: meta.clockQuality ?? existing.clockQuality,
       generation: nextGeneration,
       head,
+      covered,
       prefixHash: meta.prefixHash ?? existing.prefixHash,
       accessRev,
     })
@@ -828,6 +1306,9 @@ export function upsertSourceMetadata(
       canMessage: meta.canMessage !== undefined ? (meta.canMessage ? 1 : 0) : (existingDetail?.canMessage ?? 0),
       lifetime: cls.lifetime ?? existingDetail?.lifetime ?? null,
       terminal: becameTerminal ? 1 : (existingDetail?.terminal ?? 0),
+      running: nextRunning,
+      lastHandoffAt: nextLastHandoffAt,
+      handoffHead: nextHandoffHead,
       updatedAt: opts.now,
     })
     .onConflictDoUpdate({
@@ -840,6 +1321,9 @@ export function upsertSourceMetadata(
         canMessage: meta.canMessage !== undefined ? (meta.canMessage ? 1 : 0) : (existingDetail?.canMessage ?? 0),
         lifetime: cls.lifetime ?? existingDetail?.lifetime ?? null,
         terminal: becameTerminal ? 1 : (existingDetail?.terminal ?? 0),
+        running: nextRunning,
+        lastHandoffAt: nextLastHandoffAt,
+        handoffHead: nextHandoffHead,
         updatedAt: opts.now,
       },
     })
@@ -1047,8 +1531,8 @@ export async function reconcileSources(params: {
       );
       const insertDet = tx.sqlite.query(
         `INSERT OR IGNORE INTO continuity_source_details
-          (source_id, label, cwd, open_session, message_target, can_message, lifetime, terminal, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (source_id, label, cwd, open_session, message_target, can_message, lifetime, terminal, running, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const insertAlias = tx.sqlite.query(
         "INSERT OR REPLACE INTO continuity_source_aliases (scope, alias, source_id) VALUES (?, ?, ?)",
@@ -1107,6 +1591,7 @@ export async function reconcileSources(params: {
             meta.canMessage ? 1 : 0,
             cls.lifetime,
             meta.terminal ? 1 : 0,
+            meta.running ? 1 : 0,
             params.now,
           );
           insertAlias.run(scope, `${meta.installation}:${meta.nativeId}`, sourceId);

@@ -25,6 +25,7 @@ import {
 import type {
   Condition,
   Config,
+  DistillPath,
   Job,
   JobState,
   Page,
@@ -45,6 +46,7 @@ import {
   DEFAULT_HOST_CONFIG,
   HOST_SCOPE,
   configureDistill,
+  createNiwaObserverExtractor,
   defaultDeterministicExtractor,
   getCapsuleFull,
   getEffectiveConfig,
@@ -182,7 +184,7 @@ export interface ContinuityOptions {
   readonly allowedScopes?: readonly string[] | ((caller: Caller) => readonly string[]);
   /** Initial explicit scope -> (memoryId, project) bindings for sleep consolidation. */
   readonly memoryBindings?: readonly MemoryBindingConfig[];
-  /** Optional base `@host` config overrides (still defaults to `enabled: false, warmAi: false`). */
+  /** Optional base `@host` config overrides (still defaults to `enabled: false, warmHuman: false, warmAi: false`). */
   readonly defaultConfig?: Partial<Config>;
   /** Scope/ACL resolver for observed sessions. */
   readonly scopeResolver?: ScopeResolver;
@@ -190,8 +192,16 @@ export interface ContinuityOptions {
   readonly sourcePort?: SourcePort;
   /** Optional custom memory port (defaults to public Niwa `memory.*` actions). */
   readonly memoryPort?: DreamMemoryPort;
-  /** Optional custom distillation extractor (defaults to deterministic grounded extractor). */
+  /** Optional custom distillation extractor (defaults to Niwa observer when `observerHarness` is set, else deterministic extractor). */
   readonly extractor?: DistillExtractor;
+  /** Optional Niwa harness id enabling the ephemeral LLM observer extractor (e.g. `ncode-flash`). */
+  readonly observerHarness?: string;
+  /** Optional model override for the Niwa observer extractor. */
+  readonly observerModel?: string;
+  /** Optional working directory for ephemeral observer sessions. */
+  readonly observerCwd?: string;
+  /** Optional turn timeout in ms for ephemeral observer sessions. */
+  readonly observerTimeoutMs?: number;
   /** Optional custom clean-context dream verifier (defaults to deterministic verifier). */
   readonly verifier?: DreamVerifier;
   /** Require an explicit model verifier in Deep (if true and no custom verifier, stages nothing). */
@@ -243,9 +253,20 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
       api.db.migrate(CONTINUITY_MIGRATIONS);
       api.declare(...CONTINUITY_TYPES);
 
-      const sourcePort = options.sourcePort ?? createHostSourcePort(api);
+      const selfSessions = new Set<string>();
+      const sourcePort = options.sourcePort ?? createHostSourcePort(api, { selfSessions });
       const memoryPort = options.memoryPort ?? createHostMemoryPort(api);
-      const extractor = options.extractor ?? defaultDeterministicExtractor;
+      const extractor =
+        options.extractor ??
+        (options.observerHarness
+          ? createNiwaObserverExtractor(api, {
+              harness: options.observerHarness,
+              model: options.observerModel,
+              cwd: options.observerCwd,
+              timeoutMs: options.observerTimeoutMs,
+              selfSessions,
+            })
+          : defaultDeterministicExtractor);
 
       let clock: () => number = Date.now;
       let startupAt = 0;
@@ -438,6 +459,12 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
         pointIds: readonly string[],
         pointDrafts: readonly ExtractedPointDraft[],
         now: number,
+        meta?: {
+          readonly streamTitle?: string;
+          readonly streamGoal?: string;
+          readonly headline?: string;
+          readonly path?: DistillPath;
+        },
       ) => {
         const cap = tx
           .select({ sourceId: continuityCapsulesTable.sourceId })
@@ -453,6 +480,9 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
           pointIds,
           pointDrafts,
           now,
+          streamTitle: meta?.streamTitle,
+          streamGoal: meta?.streamGoal,
+          capsulePath: meta?.path,
         });
 
         // Auto-register any extracted condition points as triggers (owner unambiguous -> armed, else candidate).
@@ -571,7 +601,9 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
         }
       };
 
-      const runTick = async () => {
+      let activeTick: Promise<{ processedJobs: number; capsuleIds: string[]; warmAttempted: number; warmSucceeded: number }> | null = null;
+
+      const runTickInner = async () => {
         const now = clock();
         const res = await processDueDistillJobs({
           db: api.db,
@@ -608,6 +640,19 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
           warmAttempted: res.warmAttempted,
           warmSucceeded: res.warmSucceeded,
         };
+      };
+
+      const runTick = async () => {
+        if (activeTick !== null) {
+          await activeTick;
+        }
+        const promise = runTickInner();
+        activeTick = promise;
+        try {
+          return await promise;
+        } finally {
+          if (activeTick === promise) activeTick = null;
+        }
       };
 
       const controller: ContinuityController = {
@@ -807,7 +852,7 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
         const unsubCommit = api.onCommit(handleCommittedRecords);
         scheduleNextWakeup();
 
-        // Schedule periodic bounded reconciliation when enabled (> 0).
+        // Schedule fast initial bounded scan on boot (without 22k LLM fanout), then periodic reconciliation.
         const armReconcile = () => {
           if (stopped || reconcileIntervalMs <= 0 || serviceCtx === null) return;
           cancelReconcile = serviceCtx.schedule(clock() + reconcileIntervalMs, async () => {
@@ -821,7 +866,18 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
             armReconcile();
           });
         };
-        armReconcile();
+        if (reconcileIntervalMs > 0 && serviceCtx !== null) {
+          cancelReconcile = serviceCtx.schedule(clock() + Math.min(2_500, reconcileIntervalMs), async () => {
+            cancelReconcile = null;
+            if (stopped || !api.db.open) return;
+            try {
+              await controller.reconcile({ isInitialScan: true });
+            } catch {
+              // Non-fatal; periodic reconcile will retry.
+            }
+            armReconcile();
+          });
+        }
 
         options.onReady?.(controller);
 

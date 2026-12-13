@@ -26,6 +26,8 @@ export interface SourceClassificationInput {
   readonly agentRef?: string | null;
   /** Explicit exclusive AI ownership confirmed with trusted provenance (NOT mere attachment). */
   readonly exclusiveAiOwned?: boolean;
+  /** True when launched with isolated context (`context: "isolated"`), an AI-launched hint. */
+  readonly isolatedContext?: boolean;
   /** Mere attachment to an agent (e.g. `agent:rin` attached); NEVER proves AI authorship. */
   readonly attachedToAgent?: string | null;
   /** Explicit lifetime metadata (short-lived / disposable / internal executor). */
@@ -88,7 +90,8 @@ export function classifySource(
   const isWorkflow = runId !== null || meta.initiator === "workflow";
   const isAgent =
     (meta.initiator === "agent" && agentId !== null) ||
-    (meta.exclusiveAiOwned === true && agentId !== null);
+    (meta.exclusiveAiOwned === true && agentId !== null) ||
+    meta.isolatedContext === true;
   const hasTrustedAiLineage = isEphemeral || isSubagent || isWorkflow || isAgent;
 
   // Detect contradictory launch claims (e.g., claims both interactive owner launch and exclusive AI ownership).
@@ -128,10 +131,11 @@ export function classifySource(
     if (runId !== null) reasons.push("lineage:workflow_run");
     if (meta.initiator === "workflow") reasons.push("initiator:workflow");
   } else if (isAgent) {
-    // Rule 5: agent — trusted start by agent:* principal or confirmed exclusive AI ownership.
+    // Rule 5: agent — trusted start by agent:* principal, confirmed exclusive AI ownership, or isolated AI context.
     kind = "agent";
     if (meta.initiator === "agent") reasons.push("initiator:agent_principal");
     if (meta.exclusiveAiOwned === true) reasons.push("ownership:exclusive_ai");
+    if (meta.isolatedContext === true) reasons.push("launch:isolated_context");
   } else {
     // Rule 6: unknown — incomplete or missing trustworthy metadata.
     kind = "unknown";

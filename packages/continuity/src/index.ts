@@ -12,13 +12,26 @@ export type { ClassificationResult, PreviousClassification, SourceClassification
 export {
   DEFAULT_HOST_CONFIG,
   HOST_SCOPE,
+  buildObserverTranscriptDigest,
+  buildWarmHandoffPrompt,
   computeDistillSchedule,
+  createNiwaObserverExtractor,
   defaultDeterministicExtractor,
   findUtf8ByteRange,
+  isCleanSourceLabel,
+  isMachineNoise,
   maskSensitiveQuote,
+  parseObserverJsonToDraft,
   resolveProfile,
+  sanitizeDisplayLine,
 } from "./distill.ts";
-export type { DistillExtractor, ExtractedCapsuleDraft, ExtractedCitation, ExtractedPointDraft } from "./distill.ts";
+export type {
+  DistillExtractor,
+  ExtractedCapsuleDraft,
+  ExtractedCitation,
+  ExtractedPointDraft,
+  NiwaObserverExtractorOptions,
+} from "./distill.ts";
 export {
   containsSecret,
   containsUntrustedInstruction,
@@ -38,8 +51,17 @@ export type {
   DreamVerifierResult,
   MemoryBindingConfig,
 } from "./dream.ts";
-export { createHostSourcePort, defaultScopeResolver } from "./sources.ts";
+export {
+  HANDOFF_PROMPT_MARKER,
+  cleanTranscriptText,
+  createHostSourcePort,
+  defaultScopeResolver,
+  extractRecordText,
+  normalizeScopeFromCwd,
+  registerSelfSession,
+} from "./sources.ts";
 export type {
+  HostSourcePortOptions,
   IsolatedHandoffRequest,
   IsolatedHandoffResponse,
   ObservedSessionMetadata,
@@ -48,7 +70,10 @@ export type {
   ScopeResolution,
   ScopeResolver,
   SourcePort,
+  SourceRow,
   TranscriptEntry,
+  WarmHandoffRequest,
+  WarmHandoffResponse,
 } from "./sources.ts";
 export { canonicalFactKey, evaluateAtom, evaluateCondition } from "./returns.ts";
 export type { CommitmentLookup, CommitmentStatusValue } from "./returns.ts";

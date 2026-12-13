@@ -431,3 +431,171 @@ test("3-valued conditional triggers (all/any, pre-existing truth, retraction cle
     .items.find((s) => s.detector === "unverified")!;
   expect(unvSig).toBeDefined();
 });
+
+test("workstream sanitization strips JSON/XML/paths/tool-noise and suppresses standalone AI/subagent workstreams while linking matching anchors", async () => {
+  const t0 = Date.UTC(2026, 11, 12, 10, 0, 0);
+  const host = await createContinuityHost({
+    startMs: t0,
+    continuity: {
+      defaultScope: "demo",
+      defaultConfig: { enabled: true },
+    },
+  });
+
+  // 1. Dirty human transcript containing raw tool-call JSON, <task-notification>, <SYSTEM_MESSAGE>,
+  // <CONTEXT_SUMMARY>, <USER_REQUEST>, markdown formatting, and local home paths!
+  host.port.putSession(
+    {
+      installation: "claude",
+      nativeId: "dirty-human-1",
+      harness: "claude-code",
+      label: "Очистка пайплайна Continuity",
+      cwd: "/Users/alice/projects/demo",
+      lastMeaningfulAt: t0,
+      head: 6,
+      terminal: true,
+      classification: { origin: "external" },
+    },
+    [
+      {
+        stableId: "d-0",
+        ord: 0,
+        role: "tool",
+        at: t0,
+        text: '{"kind":"tool-call","at":1700000000000,"name":"run_command","input":{"CommandLine":"bun test"}}',
+        complete: true,
+      },
+      {
+        stableId: "d-1",
+        ord: 1,
+        role: "owner",
+        at: t0 + 100,
+        text: "<task-notification><task-id>bg-1</task-id></task-notification>",
+        complete: true,
+      },
+      {
+        stableId: "d-2",
+        ord: 2,
+        role: "owner",
+        at: t0 + 200,
+        text: "<SYSTEM_MESSAGE>internal note</SYSTEM_MESSAGE>\n<CONTEXT_SUMMARY>old</CONTEXT_SUMMARY>\n<USER_REQUEST>\n## **Убрать JSON и XML** из /Users/alice/projects/demo/src/sources.ts для task-clean-7\n</USER_REQUEST>",
+        complete: true,
+      },
+      {
+        stableId: "d-3",
+        ord: 3,
+        role: "tool",
+        at: t0 + 300,
+        text: "tool: edit_file sources.ts",
+        complete: true,
+      },
+      {
+        stableId: "d-4",
+        ord: 4,
+        role: "assistant",
+        at: t0 + 400,
+        text: "**Готово:** очистили извлечение текста и убрали домашние пути из `scope` для task-clean-7.",
+        complete: true,
+      },
+      {
+        stableId: "d-5",
+        ord: 5,
+        role: "owner",
+        at: t0 + 500,
+        text: "[Request interrupted by user]",
+        complete: true,
+      },
+    ],
+  );
+  host.controller.ingestSource(host.port.sessions.get("claude:dirty-human-1:inc-1")!.metadata);
+
+  // 2. Standalone AI/Niwa subagent, ephemeral, and receipt-only agent/workflow sessions -> MUST NOT create top-level workstreams!
+  host.port.putSession(
+    {
+      installation: "agy",
+      nativeId: "550e8400-e29b-41d4-a716-446655440099",
+      harness: "agy",
+      cwd: "/Users/alice/projects/demo",
+      lastMeaningfulAt: t0 + 1000,
+      head: 1,
+      terminal: true,
+      classification: { origin: "external", delegated: true },
+    },
+    [{ stableId: "sub-1", ord: 0, role: "assistant", at: t0 + 1000, text: "GOAL: Internal subagent search task-sub-noise", complete: true }],
+  );
+  host.controller.ingestSource(host.port.sessions.get("agy:550e8400-e29b-41d4-a716-446655440099:inc-1")!.metadata);
+
+  host.port.putSession(
+    {
+      installation: "ncode",
+      nativeId: "iso-agent-99",
+      harness: "ncode",
+      cwd: "/Users/alice/projects/demo",
+      lastMeaningfulAt: t0 + 1100,
+      head: 1,
+      terminal: true,
+      classification: { origin: "managed", isolatedContext: true },
+    },
+    [{ stableId: "ag-1", ord: 0, role: "assistant", at: t0 + 1100, text: "GOAL: Standalone isolated agent task-iso-noise", complete: true }],
+  );
+  host.controller.ingestSource(host.port.sessions.get("ncode:iso-agent-99:inc-1")!.metadata);
+
+  host.port.putSession(
+    {
+      installation: "claude",
+      nativeId: "eph-1",
+      harness: "claude-code",
+      cwd: "/Users/alice/projects/demo",
+      lastMeaningfulAt: t0 + 1200,
+      head: 1,
+      terminal: true,
+      classification: { origin: "managed", lifetime: "ephemeral" },
+    },
+    [{ stableId: "ep-1", ord: 0, role: "assistant", at: t0 + 1200, text: "GOAL: Disposable helper check", complete: true }],
+  );
+  host.controller.ingestSource(host.port.sessions.get("claude:eph-1:inc-1")!.metadata);
+
+  await host.controller.tick();
+
+  // Verify ONLY the 1 clean human workstream exists on the board under normalized scope `demo`!
+  const board = await host.ownerCall<Board>("continuity.overview", { scope: "demo", limit: 10 });
+  expect(board.streams.items).toHaveLength(1);
+  const ws = board.streams.items[0]!;
+  expect(ws.scope).toBe("demo");
+  expect(ws.title).toBe("Очистка пайплайна Continuity");
+  expect(ws.title.length).toBeLessThanOrEqual(76);
+  expect(ws.title).not.toContain("{");
+  expect(ws.title).not.toContain("<");
+  expect(ws.title).not.toContain("/Users/");
+  expect(ws.delta).not.toBeNull();
+  expect(ws.delta!.text.length).toBeLessThanOrEqual(160);
+  expect(ws.delta!.text).not.toContain("{");
+  expect(ws.delta!.text).not.toContain("<");
+  expect(ws.delta!.text).not.toContain("**");
+  expect(ws.delta!.text).not.toContain("/Users/");
+  expect(ws.delta!.text).not.toContain("tool:");
+
+  // 3. AI workflow session sharing explicit anchor `task-clean-7` attaches to the existing human workstream (without creating a new one!).
+  const t1 = t0 + 5000;
+  host.setClock(t1);
+  host.port.putSession(
+    {
+      installation: "claude",
+      nativeId: "wf-linked-1",
+      harness: "claude-code",
+      cwd: "/Users/alice/projects/demo",
+      lastMeaningfulAt: t1,
+      head: 1,
+      terminal: true,
+      classification: { origin: "managed", runRef: "run-clean-7", actorAuditTrusted: true },
+    },
+    [{ stableId: "wl-1", ord: 0, role: "assistant", at: t1, text: "Decided: verified all unit suites pass for task-clean-7", complete: true }],
+  );
+  host.controller.ingestSource(host.port.sessions.get("claude:wf-linked-1:inc-1")!.metadata);
+  await host.controller.tick();
+
+  const boardAfterLink = await host.ownerCall<Board>("continuity.overview", { scope: "demo", limit: 10 });
+  expect(boardAfterLink.streams.items).toHaveLength(1);
+  expect(boardAfterLink.streams.items[0]!.id).toBe(ws.id);
+  expect(boardAfterLink.streams.items[0]!.sessionCount).toBe(2);
+});

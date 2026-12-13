@@ -398,4 +398,13 @@ INSERT INTO continuity_points_fts(continuity_points_fts, rank) VALUES('secure-de
 `);
     },
   },
+  {
+    version: 2,
+    name: "add_source_running_and_handoff_watermarks",
+    sql: `
+ALTER TABLE continuity_source_details ADD COLUMN running INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE continuity_source_details ADD COLUMN last_handoff_at INTEGER;
+ALTER TABLE continuity_source_details ADD COLUMN handoff_head INTEGER;
+`,
+  },
 ];

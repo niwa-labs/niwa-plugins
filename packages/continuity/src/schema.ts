@@ -80,6 +80,9 @@ export const continuitySourceDetailsTable = sqliteTable("continuity_source_detai
   canMessage: integer("can_message").notNull().default(0),
   lifetime: text("lifetime"),
   terminal: integer("terminal").notNull().default(0),
+  running: integer("running").notNull().default(0),
+  lastHandoffAt: integer("last_handoff_at"),
+  handoffHead: integer("handoff_head"),
   updatedAt: integer("updated_at").notNull(),
 });
 

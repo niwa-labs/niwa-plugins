@@ -9,16 +9,20 @@
  */
 
 import { and, asc, desc, eq, inArray, lte } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import { z } from "zod";
+import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
+import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/sessions/records";
 
 import {
+  Actor,
   Config,
+  PointKind,
+  PointStatus,
   canonicalSha256,
   fault,
   sha256Hex,
 } from "./contracts.ts";
 import type {
-  Actor,
   Capsule,
   CapsuleHandoff,
   CapsuleQuality,
@@ -34,8 +38,6 @@ import type {
   JobState,
   Line,
   Point,
-  PointKind,
-  PointStatus,
   Profile,
   SourceKind,
 } from "./contracts.ts";
@@ -53,8 +55,13 @@ import {
   continuitySourcesTable,
   continuityWorkstreamLinksTable,
 } from "./schema.ts";
-import { toSourceView } from "./sources.ts";
-import type { SourcePort, SourceRow, TranscriptEntry } from "./sources.ts";
+import {
+  HANDOFF_PROMPT_MARKER,
+  cleanTranscriptText,
+  registerSelfSession,
+  toSourceView,
+} from "./sources.ts";
+import type { SourceDetailRow, SourcePort, SourceRow, TranscriptEntry } from "./sources.ts";
 
 export const HOST_SCOPE = "@host";
 export const LEASE_DURATION_MS = 60_000;
@@ -65,6 +72,7 @@ export const BACKOFF_DELAYS_MS = [5_000, 30_000, 120_000] as const;
 
 export const DEFAULT_HOST_CONFIG: Config = {
   enabled: false,
+  warmHuman: false,
   warmAi: false,
   global: { ttlMs: null, afterMs: 240_000, leadMs: 0 },
   overrides: [],
@@ -116,6 +124,10 @@ export interface ExtractedCapsuleDraft {
   readonly extractorVersion: string;
   readonly quality: CapsuleQuality;
   readonly headline: string;
+  /** Optional clean 3-7 word human workstream title provided by LLM observer or clean session label. */
+  readonly streamTitle?: string;
+  /** Optional concise human workstream goal provided by LLM observer or warm handoff. */
+  readonly streamGoal?: string;
   readonly handoff: {
     readonly goal: { text: string; citationIndex: number } | null;
     readonly state: { text: string; citationIndex: number } | null;
@@ -138,6 +150,7 @@ export interface DistillExtractor {
   extract(ctx: {
     readonly scope: string;
     readonly source: SourceRow;
+    readonly sourceLabel?: string;
     readonly path: DistillPath;
     readonly entries: readonly TranscriptEntry[];
     readonly previousHandoff: CapsuleHandoff | null;
@@ -756,17 +769,142 @@ function parseFactValue(raw: string): boolean | number | string {
   return trimmed.slice(0, 1000);
 }
 
+const RAW_ID_ONLY_RE = /^[a-z0-9_-]+:[0-9a-f-]{16,}$/i;
+const RAW_HARNESS_LABEL_RE = /^[a-z0-9_-]+:[a-z0-9_.-]+$/i;
+const MANAGED_SESSION_ID_RE = /^s-[a-z0-9]{4,}$/i;
+
+/**
+ * Returns `true` for raw JSON, XML wrapper tags, stack traces, bare filesystem paths,
+ * compact tool lines, or raw session IDs that must NEVER appear as display titles/deltas.
+ */
+export function isMachineNoise(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  if (/^\s*[\[{]/.test(trimmed)) return true;
+  if (/^\s*<\/?[a-zA-Z_-]+[\s>]/.test(trimmed)) return true;
+  if (/^\s*tool:\s+/i.test(trimmed)) return true;
+  if (RAW_ID_ONLY_RE.test(trimmed)) return true;
+  if (
+    /^\s*(?:at\s+(?:async\s+)?[\w.<>$]+\s*\(|Traceback \(most recent call last\))/i.test(trimmed) ||
+    /\n\s*at\s+(?:async\s+)?[\w.<>$]+\s*\([^)]*:\d+:\d+\)/.test(trimmed)
+  ) {
+    return true;
+  }
+  if (
+    /^\s*(?:\/(?:Users|home|var|tmp|private|etc|opt|usr|Volumes)\/\S+|\/[\w.@+-]+(?:\/[\w.@+-]+){2,}|[A-Za-z]:\\\S+)\s*$/.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Clean a string for user-facing display (`title`, `goal`, `delta`, `headline`):
+ * strips harness XML wrappers, markdown formatting, code blocks, home-dir paths,
+ * rejects machine noise, and cleanly truncates at a sentence or word boundary.
+ */
+export function sanitizeDisplayLine(raw: string, maxLen: number): string {
+  if (typeof raw !== "string" || raw.length === 0 || maxLen <= 0) return "";
+  const unwrapped = cleanTranscriptText(raw);
+  if (unwrapped.length === 0 || isMachineNoise(unwrapped)) return "";
+
+  const withoutFences = unwrapped.replace(/```[\s\S]*?```/g, " ");
+  const lines = withoutFences
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !isMachineNoise(line) &&
+        !/^\s*at\s+(?:async\s+)?[\w.<>$]+\s*\(/i.test(line),
+    );
+  if (lines.length === 0) return "";
+
+  let cleaned = lines.join(" ");
+  // Strip markdown formatting and optional `GOAL:` / `ЦЕЛЬ:` prefixes.
+  cleaned = cleaned
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^(?:[-*+>|]\s+)+/, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/[*`]+/g, "")
+    .replace(/^(?:GOAL|ЦЕЛЬ)\s*:\s*/i, "");
+
+  // Scrub embedded `/Users/...` or `/home/...` paths to avoid exposing local home directories.
+  cleaned = cleaned.replace(/\/(?:Users|home)\/[^/\s]+(?:\/[^\s,;:)]*)*/g, (match) => {
+    const segs = match.replace(/\/+$/, "").split("/").filter(Boolean);
+    return segs.length > 2 ? segs.at(-1)! : "";
+  });
+
+  cleaned = cleaned.replace(/\s+/g, " ").trim();
+  if (cleaned.length === 0 || isMachineNoise(cleaned)) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+
+  // Prefer sentence boundary within [40%, 100%] of maxLen.
+  const minCut = Math.floor(maxLen * 0.4);
+  const windowStr = cleaned.slice(0, maxLen);
+  let sentenceCut = -1;
+  for (const sep of [". ", "! ", "? ", "; "]) {
+    const idx = windowStr.lastIndexOf(sep);
+    if (idx >= minCut && idx > sentenceCut) {
+      sentenceCut = sep === "; " ? idx : idx + 1;
+    }
+  }
+  if (sentenceCut >= minCut) {
+    return cleaned.slice(0, sentenceCut).trim();
+  }
+
+  // Otherwise truncate at word boundary with ellipsis.
+  if (maxLen <= 1) return cleaned.slice(0, maxLen);
+  const wordCut = cleaned.lastIndexOf(" ", maxLen - 1);
+  if (wordCut >= minCut) {
+    return `${cleaned.slice(0, wordCut).trimEnd()}…`;
+  }
+  return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+/** Return a clean human session title from `sourceLabel`, or `""` when it is just a raw ID/harness fallback. */
+export function isCleanSourceLabel(
+  label: string | undefined,
+  source?: Pick<SourceRow, "harness" | "installation" | "nativeId">,
+): string {
+  if (!label) return "";
+  const trimmed = label.trim();
+  if (trimmed.length === 0) return "";
+  if (MANAGED_SESSION_ID_RE.test(trimmed)) return "";
+  if (RAW_ID_ONLY_RE.test(trimmed)) return "";
+  if (source !== undefined) {
+    if (
+      trimmed === `${source.harness}:${source.nativeId}` ||
+      trimmed === `${source.installation}:${source.nativeId}` ||
+      trimmed === `${source.harness} ${source.nativeId}` ||
+      trimmed === `${source.installation} ${source.nativeId}` ||
+      trimmed === source.nativeId
+    ) {
+      return "";
+    }
+  }
+  if (!trimmed.includes(" ") && RAW_HARNESS_LABEL_RE.test(trimmed)) return "";
+  return sanitizeDisplayLine(trimmed, 76);
+}
+
 /**
  * Grounded deterministic extractor: parses real transcript entries into points, facts,
  * artifacts, conditions, and handoff lines with exact UTF-8 byte-range citations.
- * Never fabricates claims or invents citations.
+ * Never fabricates claims or invents citations, and never surfaces raw tool/JSON/XML noise
+ * in display headlines or handoff fields.
  */
 export const defaultDeterministicExtractor: DistillExtractor = {
   version: "continuity-det-v1",
-  async extract({ entries, path, previousHandoff, modelAllowed }) {
+  async extract({ source, sourceLabel, entries, path, previousHandoff, modelAllowed }) {
     const points: ExtractedPointDraft[] = [];
     const totalBytes = entries.reduce((sum, e) => sum + Buffer.byteLength(e.text, "utf8"), 0);
     const inputTokens = Math.max(1, Math.ceil(totalBytes / 4));
+    let explicitGoalDirectiveCount = 0;
 
     for (const entry of entries) {
       if (points.length >= MAX_CAPSULE_POINTS) break;
@@ -885,19 +1023,24 @@ export const defaultDeterministicExtractor: DistillExtractor = {
         continue;
       }
 
+      // Skip raw machine noise (JSON dumps, XML notifications, stack traces, compact `tool:` lines)
+      // when they don't carry structured FACT/ARTIFACT/RETURN_IF directives.
+      const cleanedText = entry.role === "tool" ? text : cleanTranscriptText(text);
+      if (cleanedText.length === 0 || isMachineNoise(cleanedText)) continue;
+
       // 5. Natural ambiguous deferred condition (Russian/English "когда ... вернёмся" / "when ... revisit").
-      if (/(?:когда|when)\s+.+(?:верн[её]мся|revisit|return to)/i.test(text)) {
+      if (/(?:когда|when)\s+.+(?:верн[её]мся|revisit|return to)/i.test(cleanedText)) {
         points.push({
           kind: "condition",
-          text: text.slice(0, 1000),
+          text: cleanedText.slice(0, 1000),
           actor: entry.role,
           at: entry.at,
           status: "open",
           fact: null,
           citations: [cite],
-          goalHint: text.slice(0, 240),
+          goalHint: sanitizeDisplayLine(cleanedText, 240) || cleanedText.slice(0, 240),
           conditionHint: {
-            intent: text.slice(0, 1000),
+            intent: cleanedText.slice(0, 1000),
             ambiguous: true,
             ownerVoiced: entry.role === "owner",
           },
@@ -910,18 +1053,18 @@ export const defaultDeterministicExtractor: DistillExtractor = {
       let status: PointStatus = "current";
       let fact: Fact | null = null;
 
-      if (/(?<![\p{L}\p{N}_])(?:reject(?:ed)?|отклон(?:или|ено|ить)|не делаем|won't do)(?![\p{L}\p{N}_])/iu.test(text)) {
+      if (/(?<![\p{L}\p{N}_])(?:reject(?:ed)?|отклон(?:или|ено|ить)|не делаем|won't do)(?![\p{L}\p{N}_])/iu.test(cleanedText)) {
         kind = "rejection";
-      } else if (/(?<![\p{L}\p{N}_])(?:correct(?:ed|ion)?|исправ(?:или|ление)|поправка|supersede[sd]?)(?![\p{L}\p{N}_])/iu.test(text)) {
+      } else if (/(?<![\p{L}\p{N}_])(?:correct(?:ed|ion)?|исправ(?:или|ление)|поправка|supersede[sd]?)(?![\p{L}\p{N}_])/iu.test(cleanedText)) {
         kind = "correction";
-      } else if (/(?<![\p{L}\p{N}_])(?:decid(?:ed|e)|decision|решили|решение|договорились|запомни|remember)(?![\p{L}\p{N}_])/iu.test(text)) {
+      } else if (/(?<![\p{L}\p{N}_])(?:decid(?:ed|e)|decision|решили|решение|договорились|запомни|remember)(?![\p{L}\p{N}_])/iu.test(cleanedText)) {
         kind = "decision";
-      } else if (/(?<![\p{L}\p{N}_])(?:error|failed|failure|exception|ошибка|упал|не прош[её]л)(?![\p{L}\p{N}_])/iu.test(text)) {
+      } else if (/(?<![\p{L}\p{N}_])(?:error|failed|failure|exception|ошибка|упал|не прош[её]л)(?![\p{L}\p{N}_])/iu.test(cleanedText)) {
         kind = "evidence";
-      } else if (/(?<![\p{L}\p{N}_])(?:waiting|blocked|todo|open question|жд[её]м|ожида|вопрос)(?![\p{L}\p{N}_])/iu.test(text)) {
+      } else if (/(?<![\p{L}\p{N}_])(?:waiting|blocked|todo|open question|жд[её]м|ожида|вопрос)(?![\p{L}\p{N}_])/iu.test(cleanedText)) {
         kind = "loop";
         status = "open";
-      } else if (/(?<![\p{L}\p{N}_])(?:готово|done|completed|ready)(?![\p{L}\p{N}_])/iu.test(text)) {
+      } else if (/(?<![\p{L}\p{N}_])(?:готово|done|completed|ready)(?![\p{L}\p{N}_])/iu.test(cleanedText)) {
         kind = "action";
         fact = {
           subject: "workstream",
@@ -935,13 +1078,21 @@ export const defaultDeterministicExtractor: DistillExtractor = {
       }
 
       // Extract optional explicit task/run/goal references.
-      const taskMatch = text.match(/\b(task-[a-z0-9_-]{3,40})\b/i);
-      const runMatch = text.match(/\b(run-[a-z0-9_-]{3,40})\b/i);
-      const goalMatch = text.match(/(?:GOAL|ЦЕЛЬ)\s*:\s*([^\n]+)/i);
+      const taskMatch = cleanedText.match(/\b(task-[a-z0-9_-]{3,40})\b/i);
+      const runMatch = cleanedText.match(/\b(run-[a-z0-9_-]{3,40})\b/i);
+      const goalMatch = cleanedText.match(/(?:GOAL|ЦЕЛЬ)\s*:\s*([^\n]+)/i);
+      if (goalMatch) explicitGoalDirectiveCount += 1;
+
+      const cleanGoalHint =
+        goalMatch?.[1] !== undefined
+          ? sanitizeDisplayLine(goalMatch[1], 240)
+          : kind === "intent" && entry.role !== "tool"
+            ? sanitizeDisplayLine(cleanedText, 240)
+            : "";
 
       points.push({
         kind,
-        text: text.slice(0, 1000),
+        text: cleanedText.slice(0, 1000),
         actor: entry.role,
         at: entry.at,
         status,
@@ -949,24 +1100,40 @@ export const defaultDeterministicExtractor: DistillExtractor = {
         citations: [cite],
         taskRef: taskMatch?.[1],
         runRef: runMatch?.[1],
-        goalHint: goalMatch?.[1]?.trim() ?? (kind === "intent" ? text.slice(0, 240) : undefined),
+        goalHint: cleanGoalHint.length > 0 ? cleanGoalHint : undefined,
       });
     }
 
-    const firstIdx = points.length > 0 ? 0 : -1;
-    const goalPointIdx = points.findIndex((p) => p.kind === "intent" || p.goalHint !== undefined);
+    // Displayable points exclude `role === "tool"` and machine noise so headlines/handoffs stay human-readable.
+    const cleanDisplayPoints = points
+      .map((p, idx) => ({ p, idx, display: sanitizeDisplayLine(p.text, 160) }))
+      .filter(({ p, display }) => p.actor !== "tool" && !isMachineNoise(p.text) && display.length > 0);
+
+    const cleanGoalItem =
+      cleanDisplayPoints.find(({ p }) => p.kind === "intent" || p.goalHint !== undefined) ??
+      cleanDisplayPoints[0];
+    const cleanLatestItem =
+      [...cleanDisplayPoints].reverse().find(({ p }) => p.actor === "assistant" || p.actor === "owner") ??
+      cleanDisplayPoints.at(-1);
+
     const verifiedItems = points
-      .map((p, idx) => ({ p, idx }))
-      .filter(({ p }) => p.kind === "evidence" || p.fact?.proof === "verified")
+      .map((p, idx) => ({ p, idx, line: sanitizeDisplayLine(p.text, 240) }))
+      .filter(({ p, line }) => (p.kind === "evidence" || p.fact?.proof === "verified") && line.length > 0)
       .slice(0, 8)
-      .map(({ p, idx }) => ({ text: p.text.slice(0, 1000), citationIndex: idx }));
+      .map(({ line, idx }) => ({ text: line, citationIndex: idx }));
     const remainingItems = points
-      .map((p, idx) => ({ p, idx }))
-      .filter(({ p }) => p.kind === "loop" || p.kind === "condition")
+      .map((p, idx) => ({ p, idx, line: sanitizeDisplayLine(p.text, 240) }))
+      .filter(({ p, line }) => (p.kind === "loop" || p.kind === "condition") && line.length > 0)
       .slice(0, 8)
-      .map(({ p, idx }) => ({ text: p.text.slice(0, 1000), citationIndex: idx }));
-    const lastIdx = points.length - 1;
-    const headline = (points[lastIdx]?.text ?? previousHandoff?.state?.text ?? "Session activity observed").slice(0, 240);
+      .map(({ line, idx }) => ({ text: line, citationIndex: idx }));
+
+    const cleanLabel = isCleanSourceLabel(sourceLabel, source);
+    const prevHeadline = previousHandoff?.state?.text ? sanitizeDisplayLine(previousHandoff.state.text, 76) : "";
+    const latestTitle = cleanLatestItem
+      ? sanitizeDisplayLine(cleanLatestItem.p.goalHint ?? cleanLatestItem.p.text, 76)
+      : "";
+    const headline = cleanLabel || latestTitle || prevHeadline || "Session activity observed";
+    const streamTitle = cleanLabel && explicitGoalDirectiveCount <= 1 ? cleanLabel : undefined;
 
     const quality: CapsuleQuality =
       path === "receipt" || !modelAllowed ? "limited" : "verified";
@@ -975,14 +1142,15 @@ export const defaultDeterministicExtractor: DistillExtractor = {
       extractorVersion: defaultDeterministicExtractor.version,
       quality,
       headline,
+      ...(streamTitle ? { streamTitle } : {}),
       handoff: {
-        goal:
-          goalPointIdx >= 0
-            ? { text: (points[goalPointIdx]!.goalHint ?? points[goalPointIdx]!.text).slice(0, 1000), citationIndex: goalPointIdx }
-            : firstIdx >= 0
-              ? { text: points[firstIdx]!.text.slice(0, 1000), citationIndex: firstIdx }
-              : null,
-        state: lastIdx >= 0 ? { text: points[lastIdx]!.text.slice(0, 1000), citationIndex: lastIdx } : null,
+        goal: cleanGoalItem
+          ? {
+              text: sanitizeDisplayLine(cleanGoalItem.p.goalHint ?? cleanGoalItem.p.text, 160) || cleanGoalItem.display,
+              citationIndex: cleanGoalItem.idx,
+            }
+          : null,
+        state: cleanLatestItem ? { text: cleanLatestItem.display, citationIndex: cleanLatestItem.idx } : null,
         verified: verifiedItems,
         limits: [],
         remaining: remainingItems,
@@ -997,8 +1165,453 @@ export const defaultDeterministicExtractor: DistillExtractor = {
   },
 };
 
+const ObserverPointSchema = z.object({
+  kind: PointKind,
+  text: z.string().trim().min(1).max(1000),
+  actor: Actor.optional(),
+  status: PointStatus.optional().default("current"),
+  evidenceIdx: z.number().int().nonnegative().optional(),
+});
+
+const ObserverHandoffSchema = z.object({
+  goal: z.string().trim().max(1000).nullable().optional(),
+  state: z.string().trim().max(1000).nullable().optional(),
+  verified: z.array(z.string().trim().min(1).max(1000)).max(8).optional().default([]),
+  limits: z.array(z.string().trim().min(1).max(1000)).max(8).optional().default([]),
+  remaining: z.array(z.string().trim().min(1).max(1000)).max(8).optional().default([]),
+  next: z.string().trim().max(1000).nullable().optional(),
+});
+
+const ObserverOutputSchema = z.object({
+  title: z.string().trim().min(1).max(240),
+  goal: z.string().trim().max(1000).nullable().optional(),
+  delta: z.string().trim().max(400).nullable().optional(),
+  handoff: ObserverHandoffSchema.optional(),
+  points: z.array(ObserverPointSchema).max(MAX_CAPSULE_POINTS).optional().default([]),
+});
+
+const MAX_OBSERVER_DIGEST_CHARS = 12_000;
+
+/** Extract balanced top-level `{ ... }` JSON object substrings from free-form model output. */
+function extractJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start >= 0) {
+          candidates.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+function parseObserverPayload(raw: unknown): z.output<typeof ObserverOutputSchema> {
+  const direct = ObserverOutputSchema.safeParse(raw);
+  if (direct.success) return direct.data;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    const fence = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
+    const firstCandidates = fence?.[1] ? [fence[1].trim(), trimmed] : [trimmed];
+    for (const candidate of firstCandidates) {
+      try {
+        return ObserverOutputSchema.parse(JSON.parse(candidate));
+      } catch {
+        // Fall through to balanced JSON object scan.
+      }
+    }
+    const objects = extractJsonObjects(trimmed);
+    for (let i = objects.length - 1; i >= 0; i--) {
+      try {
+        return ObserverOutputSchema.parse(JSON.parse(objects[i]!));
+      } catch {
+        // Try earlier candidate.
+      }
+    }
+  }
+  throw new Error("observer output did not match strict JSON schema");
+}
+
+/**
+ * Build a compact cleaned transcript digest (ONLY clean owner/assistant messages + compact `tool:` action list,
+ * <= 12k chars, ZERO raw JSON) keeping exact `[idx]` indices matching `entries`.
+ */
+export function buildObserverTranscriptDigest(
+  entries: readonly TranscriptEntry[],
+  maxChars = MAX_OBSERVER_DIGEST_CHARS,
+): string {
+  const lines: Array<{ idx: number; role: Actor; line: string }> = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (entry.role === "tool") {
+      const trimmed = entry.text.trim();
+      if (/^tool:\s+/i.test(trimmed)) {
+        lines.push({ idx: i, role: "tool", line: `[${i}] ${trimmed.slice(0, 120)}` });
+      } else {
+        const cleanTool = sanitizeDisplayLine(trimmed, 140);
+        if (cleanTool.length > 0) {
+          lines.push({ idx: i, role: "tool", line: `[${i}] tool: ${cleanTool}` });
+        }
+      }
+      continue;
+    }
+    const unwrapped = cleanTranscriptText(entry.text);
+    if (unwrapped.length === 0 || isMachineNoise(unwrapped)) continue;
+    const compact = unwrapped.replace(/```[\s\S]*?```/g, "[code]").replace(/\s+/g, " ").trim().slice(0, 1200);
+    if (compact.length === 0 || isMachineNoise(compact)) continue;
+    lines.push({ idx: i, role: entry.role, line: `[${i}] ${entry.role}: ${compact}` });
+  }
+
+  if (lines.length === 0) return "";
+
+  // Always preserve the first owner message (original goal) + most recent entries up to maxChars.
+  const firstOwnerIdx = lines.findIndex((l) => l.role === "owner");
+  const selected: string[] = [];
+  let usedChars = 0;
+
+  if (firstOwnerIdx >= 0) {
+    const headLine = lines[firstOwnerIdx]!.line;
+    if (headLine.length <= maxChars) {
+      selected.push(headLine);
+      usedChars += headLine.length + 1;
+    }
+  }
+
+  const tailSelected: string[] = [];
+  for (let j = lines.length - 1; j >= 0; j--) {
+    if (j === firstOwnerIdx) continue;
+    const item = lines[j]!.line;
+    if (usedChars + item.length + 1 > maxChars) continue;
+    tailSelected.push(item);
+    usedChars += item.length + 1;
+  }
+  tailSelected.reverse();
+
+  return [...selected, ...tailSelected].join("\n");
+}
+
+function buildObserverPrompt(params: {
+  readonly digest: string;
+  readonly sourceLabel?: string;
+  readonly previousHandoff: CapsuleHandoff | null;
+}): string {
+  const headerLines = [
+    "You are Continuity's read-only session observer.",
+    "Summarize the cleaned session transcript below into ONE strict JSON object.",
+    "Write concise Russian matching the user's language (use English only if the conversation is purely English).",
+    "",
+    "Output JSON schema (ONLY raw JSON, no markdown fences, no commentary):",
+    '{"title":"3-7 word human title (<=76 chars, no paths/IDs/JSON)","goal":"1 concise goal sentence","delta":"1 crisp sentence describing latest meaningful result (<=140 chars)","handoff":{"goal":"string|null","state":"string|null","verified":["..."],"limits":["..."],"remaining":["..."],"next":"string|null"},"points":[{"kind":"intent|action|decision|rejection|discovery|evidence|loop|condition|correction","text":"concise factual claim","actor":"owner|assistant|tool|system","status":"open|current|resolved","evidenceIdx":0}]}',
+    "",
+    "Rules:",
+    "- Every point MUST set `evidenceIdx` to an exact integer `[N]` present in the transcript below.",
+    "- Never output file paths containing /Users/ or /home/, raw JSON, XML tags, stack traces, or markdown.",
+    "- Keep `title` short (3-7 words, <=76 chars) and `delta` crisp (1 sentence, <=140 chars).",
+    "- Keep at most 12 high-signal points (decisions, actions, verified outcomes, open loops, corrections).",
+  ];
+
+  if (params.sourceLabel) {
+    headerLines.push("", `Session label hint: ${params.sourceLabel}`);
+  }
+  if (params.previousHandoff?.state?.text) {
+    headerLines.push("", `Previous state: ${sanitizeDisplayLine(params.previousHandoff.state.text, 200)}`);
+  }
+  headerLines.push("", "Cleaned transcript:", params.digest);
+  return headerLines.join("\n");
+}
+
+/** Build the prompt sent to an idle warm human session before cache expiry. */
+export function buildWarmHandoffPrompt(params: {
+  readonly entries: readonly TranscriptEntry[];
+  readonly sourceLabel?: string;
+}): string {
+  const indexMap = buildObserverTranscriptDigest(params.entries, 4_000);
+  return [
+    HANDOFF_PROMPT_MARKER,
+    "Before prompt cache expires, produce a compact structured handoff + action/decision log of our work so far.",
+    "Do NOT run any tools or edit files. Reply ONLY with a single raw JSON object (no markdown fences, no extra prose) in concise Russian matching our conversation:",
+    '{"title":"3-7 word human title (<=76 chars)","goal":"1 concise goal sentence","delta":"1 crisp sentence describing current state (<=140 chars)","handoff":{"goal":"string|null","state":"string|null","verified":["..."],"limits":["..."],"remaining":["..."],"next":"string|null"},"points":[{"kind":"intent|action|decision|rejection|discovery|evidence|loop|condition|correction","text":"concise factual log item","actor":"owner|assistant|tool","status":"open|current|resolved","evidenceIdx":0}]}',
+    ...(params.sourceLabel ? [`Session title hint: ${params.sourceLabel}`] : []),
+    ...(indexMap.length > 0 ? ["", "Reference indices for `evidenceIdx`:", indexMap] : []),
+  ].join("\n");
+}
+
+/** Parse and validate strict JSON output from an LLM observer or warm handoff into a grounded `ExtractedCapsuleDraft`. */
+export function parseObserverJsonToDraft(params: {
+  readonly raw: unknown;
+  readonly entries: readonly TranscriptEntry[];
+  readonly version: string;
+  readonly modelAllowed: boolean;
+  readonly usage?: {
+    readonly input?: number;
+    readonly output?: number;
+    readonly inputTokens?: number;
+    readonly outputTokens?: number;
+    readonly cachedRead?: number;
+    readonly cachedWrite?: number;
+    readonly cachedReadTokens?: number;
+    readonly cachedWriteTokens?: number;
+  };
+  readonly allowDefaultAnchor?: boolean;
+}): ExtractedCapsuleDraft {
+  const parsed = parseObserverPayload(params.raw);
+  const title = sanitizeDisplayLine(parsed.title, 76);
+  if (title.length === 0) {
+    throw new Error("observer output produced an empty or noisy title");
+  }
+
+  const cleanEntries = params.entries
+    .map((e, idx) => ({ e, idx }))
+    .filter(({ e }) => e.role !== "tool" && !isMachineNoise(e.text));
+  const fallbackEntry = cleanEntries.at(-1)?.e ?? params.entries.at(-1);
+  if (fallbackEntry === undefined) {
+    throw new Error("cannot ground observer draft without transcript entries");
+  }
+
+  const citeEntry = (entry: TranscriptEntry): ExtractedCitation => {
+    const trimmed = entry.text.trim();
+    const range = findUtf8ByteRange(entry.text, trimmed);
+    return {
+      recordId: entry.stableId,
+      startByte: range.startByte,
+      endByte: range.endByte,
+      actor: entry.role,
+      occurred: entry.at,
+    };
+  };
+
+  const groundedPoints: ExtractedPointDraft[] = [];
+  for (const pt of parsed.points.slice(0, MAX_CAPSULE_POINTS)) {
+    const cleanText = sanitizeDisplayLine(pt.text, 500);
+    if (cleanText.length === 0) continue;
+
+    let entry: TranscriptEntry | undefined;
+    if (pt.evidenceIdx !== undefined && Number.isInteger(pt.evidenceIdx) && pt.evidenceIdx >= 0 && pt.evidenceIdx < params.entries.length) {
+      entry = params.entries[pt.evidenceIdx];
+    } else if (params.allowDefaultAnchor === true) {
+      entry = fallbackEntry;
+    } else {
+      continue;
+    }
+    if (entry === undefined) continue;
+
+    groundedPoints.push({
+      kind: pt.kind,
+      text: cleanText,
+      actor: pt.actor ?? (entry.role === "tool" ? "assistant" : entry.role),
+      at: entry.at,
+      status: pt.status ?? "current",
+      fact: null,
+      citations: [citeEntry(entry)],
+    });
+  }
+
+  // Reject observer output when it returned points but EVERY citation index was invalid.
+  if (parsed.points.length > 0 && groundedPoints.length === 0) {
+    throw new Error("observer output had zero valid grounded point citations");
+  }
+
+  const goalText = sanitizeDisplayLine(parsed.goal ?? parsed.handoff?.goal ?? "", 240);
+  const deltaText = sanitizeDisplayLine(parsed.delta ?? parsed.handoff?.state ?? "", 140);
+
+  if (groundedPoints.length === 0) {
+    groundedPoints.push({
+      kind: "action",
+      text: deltaText || goalText || title,
+      actor: fallbackEntry.role === "tool" ? "assistant" : fallbackEntry.role,
+      at: fallbackEntry.at,
+      status: "current",
+      fact: null,
+      citations: [citeEntry(fallbackEntry)],
+    });
+  }
+
+  const defaultGoalIdx = Math.max(0, groundedPoints.findIndex((p) => p.kind === "intent" || p.kind === "decision"));
+  const defaultStateIdx = groundedPoints.length - 1;
+  const verifiedIdx = Math.max(0, groundedPoints.findIndex((p) => p.kind === "evidence" || p.kind === "decision"));
+  const remainingIdx = Math.max(0, groundedPoints.findIndex((p) => p.kind === "loop" || p.kind === "condition"));
+
+  const cleanList = (items: readonly string[] | undefined, citIdx: number) =>
+    (items ?? [])
+      .map((s) => sanitizeDisplayLine(s, 200))
+      .filter((s) => s.length > 0)
+      .slice(0, 8)
+      .map((text) => ({ text, citationIndex: citIdx }));
+
+  const handoffGoalText = sanitizeDisplayLine(parsed.handoff?.goal ?? goalText, 240);
+  const handoffStateText = sanitizeDisplayLine(parsed.delta ?? parsed.handoff?.state ?? "", 140);
+  const handoffNextText = sanitizeDisplayLine(parsed.handoff?.next ?? "", 200);
+
+  const totalBytes = params.entries.reduce((sum, e) => sum + Buffer.byteLength(e.text, "utf8"), 0);
+  const inputTokens = params.usage?.inputTokens ?? params.usage?.input ?? Math.max(1, Math.ceil(totalBytes / 4));
+  const outputTokens =
+    params.usage?.outputTokens ?? params.usage?.output ?? Math.max(1, Math.ceil(groundedPoints.length * 32));
+  const cachedReadTokens = params.usage?.cachedReadTokens ?? params.usage?.cachedRead;
+  const cachedWriteTokens = params.usage?.cachedWriteTokens ?? params.usage?.cachedWrite;
+
+  return {
+    extractorVersion: params.version,
+    quality: params.modelAllowed ? "verified" : "limited",
+    headline: title,
+    streamTitle: title,
+    ...(goalText.length > 0 ? { streamGoal: goalText } : {}),
+    handoff: {
+      goal: handoffGoalText.length > 0 ? { text: handoffGoalText, citationIndex: defaultGoalIdx } : null,
+      state: handoffStateText.length > 0 ? { text: handoffStateText, citationIndex: defaultStateIdx } : null,
+      verified: cleanList(parsed.handoff?.verified, verifiedIdx),
+      limits: cleanList(parsed.handoff?.limits, defaultStateIdx),
+      remaining: cleanList(parsed.handoff?.remaining, remainingIdx),
+      next: handoffNextText.length > 0 ? { text: handoffNextText, citationIndex: remainingIdx } : null,
+    },
+    points: groundedPoints,
+    usage: {
+      inputTokens,
+      outputTokens,
+      ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+      ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    },
+  };
+}
+
+export interface NiwaObserverExtractorOptions {
+  /** Configured Niwa harness id used for ephemeral read-only observer turns (e.g. `ncode-flash`). */
+  readonly harness: string;
+  /** Optional model override passed to `session.start`. */
+  readonly model?: string;
+  /** Working directory for ephemeral observer sessions (defaults to `process.cwd()`). */
+  readonly cwd?: string;
+  /** Turn wait timeout in ms (defaults to 60_000). */
+  readonly timeoutMs?: number;
+  /** Shared set tracking Continuity's own observer sessions so reconciliation always skips them. */
+  readonly selfSessions?: Set<string>;
+}
+
+/**
+ * Ephemeral Niwa LLM Observer Extractor using the proven `triage` pattern:
+ * `session.start` (`tools: "niwa-only", visible: { actions: [] }`) -> register in `selfSessions` ->
+ * `session.turn-wait` -> `session.end` in `finally`.
+ * Strictly validates JSON & citation indices and falls back cleanly to `defaultDeterministicExtractor`
+ * on any failure, timeout, or malformed output.
+ */
+export function createNiwaObserverExtractor(api: PluginApi, options: NiwaObserverExtractorOptions): DistillExtractor {
+  const version = `continuity-niwa-observer-v1:${options.harness}`;
+  const timeoutMs = options.timeoutMs ?? 60_000;
+
+  return {
+    version,
+    async extract(ctx) {
+      if (!ctx.modelAllowed || ctx.path === "receipt" || ctx.entries.length === 0) {
+        return defaultDeterministicExtractor.extract(ctx);
+      }
+      if (
+        api.actionMeta("session.start") === undefined ||
+        api.actionMeta("session.turn-wait") === undefined ||
+        api.actionMeta("session.end") === undefined
+      ) {
+        return defaultDeterministicExtractor.extract(ctx);
+      }
+
+      const digest = buildObserverTranscriptDigest(ctx.entries);
+      if (digest.length === 0) {
+        return defaultDeterministicExtractor.extract(ctx);
+      }
+
+      const cleanLabel = isCleanSourceLabel(ctx.sourceLabel, ctx.source);
+      const prompt = buildObserverPrompt({
+        digest,
+        sourceLabel: cleanLabel || undefined,
+        previousHandoff: ctx.previousHandoff,
+      });
+
+      let startedSessionId: string | undefined;
+      try {
+        const started = await api.call(sessionStart, {
+          harness: options.harness,
+          ...(options.model === undefined ? {} : { model: options.model }),
+          cwd: options.cwd ?? process.cwd(),
+          mode: "full",
+          tools: "niwa-only",
+          visible: { actions: [] },
+          prompt,
+        });
+        startedSessionId = started.session;
+        // Register immediately so Continuity reconciliation always classifies this session as `ephemeral` and skips it.
+        registerSelfSession(options.selfSessions, { session: started.session, ref: started.ref });
+
+        const settled =
+          started.result ??
+          (started.handle !== undefined
+            ? await api.call(sessionTurnWait, {
+                session: started.session,
+                operation: started.handle.operation,
+                ...(started.handle.turn === undefined ? {} : { turn: started.handle.turn }),
+                timeoutMs,
+              })
+            : undefined);
+
+        if (settled === undefined || settled.status !== "completed") {
+          return defaultDeterministicExtractor.extract(ctx);
+        }
+
+        return parseObserverJsonToDraft({
+          raw: settled.value,
+          entries: ctx.entries,
+          version,
+          modelAllowed: ctx.modelAllowed,
+          usage: settled.usage,
+          allowDefaultAnchor: false,
+        });
+      } catch {
+        return defaultDeterministicExtractor.extract(ctx);
+      } finally {
+        if (startedSessionId !== undefined) {
+          try {
+            await api.call(sessionEnd, {
+              session: startedSessionId,
+              reason: "continuity observer completed",
+            });
+          } catch {
+            // Best-effort cleanup: session may have already ended.
+          }
+        }
+      }
+    },
+  };
+}
+
 export interface DistillExecutionCallbacks {
-  readonly onCapsuleCreated?: (tx: ContinuityTx, capsuleId: string, scope: string, pointIds: readonly string[], pointDrafts: readonly ExtractedPointDraft[], now: number) => void;
+  readonly onCapsuleCreated?: (
+    tx: ContinuityTx,
+    capsuleId: string,
+    scope: string,
+    pointIds: readonly string[],
+    pointDrafts: readonly ExtractedPointDraft[],
+    now: number,
+    meta?: {
+      readonly streamTitle?: string;
+      readonly streamGoal?: string;
+      readonly headline?: string;
+      readonly path?: DistillPath;
+    },
+  ) => void;
 }
 
 export interface ProcessDistillResult {
@@ -1053,7 +1666,7 @@ export async function processDueDistillJobs(params: {
         .orderBy(asc(continuityDistillJobsTable.dueAt), asc(continuityDistillJobsTable.id))
         .all();
 
-      const enriched: Array<{ job: JobRow; source: SourceRow; config: Config; configRev: number }> = [];
+      const enriched: Array<{ job: JobRow; source: SourceRow; detail: SourceDetailRow | undefined; config: Config; configRev: number }> = [];
       for (const job of candidates) {
         if (activeSources.has(job.sourceId)) continue;
         const src = tx
@@ -1077,7 +1690,12 @@ export async function processDueDistillJobs(params: {
             .run();
           continue;
         }
-        enriched.push({ job, source: src, config: eff.config, configRev: eff.rev });
+        const detail = tx
+          .select()
+          .from(continuitySourceDetailsTable)
+          .where(eq(continuitySourceDetailsTable.sourceId, src.id))
+          .get();
+        enriched.push({ job, source: src, detail, config: eff.config, configRev: eff.rev });
       }
 
       if (enriched.length === 0) return null;
@@ -1091,41 +1709,109 @@ export async function processDueDistillJobs(params: {
       const nextFence = chosen.job.fence + 1;
       const leaseUntil = params.now + LEASE_DURATION_MS;
 
-      // Determine execution path under lock (fail-closed for protected sources!).
+      // Determine execution path under lock:
+      // - Human sessions (`kind === "human"` or `humanTouched`) are the PRIMARY target for warm handoffs
+      //   when `warmHuman: true` and cache is warm & session is idle; otherwise fall back cleanly to `observer`.
+      // - AI/Niwa sessions (`workflow`, `agent`, `subagent`, `ephemeral`) default to lightweight `receipt`
+      //   (only using `warm` if `warmAi: true` and explicitly eligible; never burning observer LLM on noisy churn).
       const profile = resolveProfile(chosen.config, chosen.source.harness, chosen.source.provider);
       const isProtected = chosen.source.protected !== 0;
+      const isHumanSession = chosen.source.kind === "human" || chosen.source.humanTouched !== 0;
+      const isRunning = (chosen.detail?.running ?? 0) !== 0;
+      const isTerminal = (chosen.detail?.terminal ?? 0) !== 0;
+      const alreadyHandedOff =
+        chosen.detail?.lastHandoffAt != null && chosen.source.lastMeaningful <= chosen.detail.lastHandoffAt;
       const isOverdue = chosen.job.cause === "recovery" || (chosen.job.expiresAt !== null && params.now >= chosen.job.expiresAt);
+      const inWarmWindow =
+        profile.ttlMs !== null &&
+        !isOverdue &&
+        chosen.job.expiresAt !== null &&
+        params.now <= chosen.job.expiresAt - profile.leadMs;
       const modelAllowed = params.scopeModelAllowed ? params.scopeModelAllowed(chosen.source.scope) : true;
       const day = utcDayOf(params.now);
 
       let chosenPath: DistillPath;
+      let warmTarget: "human" | "ai" | null = null;
       let reservedBucket: string | null = null;
       let reservedAmount = 0;
 
-      if (chosen.source.kind === "ephemeral" || chosen.source.kind === "subagent") {
+      if (isHumanSession) {
+        if (
+          chosen.job.path !== "observer" &&
+          chosen.config.warmHuman &&
+          !isRunning &&
+          !isTerminal &&
+          !alreadyHandedOff &&
+          inWarmWindow &&
+          params.port.warmHandoff !== undefined &&
+          reserveBudget(tx, {
+            scope: chosen.source.scope,
+            day,
+            bucket: "warm_calls",
+            amount: 1,
+            limit: chosen.config.maxWarmCallsDay,
+          })
+        ) {
+          chosenPath = "warm";
+          warmTarget = "human";
+          reservedBucket = "warm_calls";
+          reservedAmount = 1;
+        } else if (
+          modelAllowed &&
+          reserveBudget(tx, {
+            scope: chosen.source.scope,
+            day,
+            bucket: "observer_tokens",
+            amount: 1000,
+            limit: chosen.config.maxObserverTokensDay,
+          })
+        ) {
+          chosenPath = "observer";
+          reservedBucket = "observer_tokens";
+          reservedAmount = 1000;
+        } else {
+          chosenPath = "receipt";
+        }
+      } else if (chosen.source.kind === "ephemeral" || chosen.source.kind === "subagent") {
         chosenPath = "receipt";
-      } else if (
-        chosen.job.path !== "observer" &&
-        !isProtected &&
-        (chosen.source.kind === "workflow" || chosen.source.kind === "agent") &&
-        chosen.source.origin === "managed" &&
-        chosen.config.warmAi &&
-        chosen.source.clockQuality === "observed" &&
-        !isOverdue &&
-        chosen.job.expiresAt !== null &&
-        params.now + profile.leadMs <= chosen.job.expiresAt &&
-        params.port.isolatedHandoff !== undefined &&
-        reserveBudget(tx, {
-          scope: chosen.source.scope,
-          day,
-          bucket: "warm_calls",
-          amount: 1,
-          limit: chosen.config.maxWarmCallsDay,
-        })
-      ) {
-        chosenPath = "warm";
-        reservedBucket = "warm_calls";
-        reservedAmount = 1;
+      } else if (chosen.source.kind === "workflow" || chosen.source.kind === "agent") {
+        if (
+          chosen.job.path !== "observer" &&
+          !isProtected &&
+          chosen.source.origin === "managed" &&
+          chosen.config.warmAi &&
+          chosen.source.clockQuality === "observed" &&
+          inWarmWindow &&
+          params.port.isolatedHandoff !== undefined &&
+          reserveBudget(tx, {
+            scope: chosen.source.scope,
+            day,
+            bucket: "warm_calls",
+            amount: 1,
+            limit: chosen.config.maxWarmCallsDay,
+          })
+        ) {
+          chosenPath = "warm";
+          warmTarget = "ai";
+          reservedBucket = "warm_calls";
+          reservedAmount = 1;
+        } else if (
+          (chosen.job.path === "observer" || (isOverdue && chosen.config.warmAi)) &&
+          modelAllowed &&
+          reserveBudget(tx, {
+            scope: chosen.source.scope,
+            day,
+            bucket: "observer_tokens",
+            amount: 1000,
+            limit: chosen.config.maxObserverTokensDay,
+          })
+        ) {
+          chosenPath = "observer";
+          reservedBucket = "observer_tokens";
+          reservedAmount = 1000;
+        } else {
+          chosenPath = "receipt";
+        }
       } else if (
         modelAllowed &&
         reserveBudget(tx, {
@@ -1167,9 +1853,11 @@ export async function processDueDistillJobs(params: {
       return {
         jobId: chosen.job.id,
         source: chosen.source,
+        detail: chosen.detail,
         config: chosen.config,
         fence: nextFence,
         path: chosenPath,
+        warmTarget,
         day,
         reservedBucket,
         reservedAmount,
@@ -1181,8 +1869,12 @@ export async function processDueDistillJobs(params: {
     if (leased === null) break;
     processed += 1;
 
+    let effectivePath: DistillPath = leased.path;
+    let effectiveReservedBucket: string | null = leased.reservedBucket;
+    let effectiveReservedAmount = leased.reservedAmount;
+
     try {
-      // Transition leased -> reading (checking fence and protection under lock).
+      // Transition leased -> reading (checking fence and mid-lease invariants under lock).
       const stillValid = params.db.transaction((tx) => {
         const freshSrc = tx
           .select()
@@ -1197,14 +1889,20 @@ export async function processDueDistillJobs(params: {
         if (!freshSrc || freshSrc.state !== "active" || !freshJob || freshJob.fence !== leased.fence) {
           return { ok: false as const, reason: "fenced_or_inactive" };
         }
-        // Fail-closed: if source became protected mid-lease, abort warm immediately without retry!
-        if (leased.path === "warm" && freshSrc.protected !== 0) {
-          if (leased.reservedBucket) {
+        const freshDetail = tx
+          .select()
+          .from(continuitySourceDetailsTable)
+          .where(eq(continuitySourceDetailsTable.sourceId, freshSrc.id))
+          .get();
+
+        // Fail-closed for AI warm: if an AI session became protected mid-lease, abort warm -> observer!
+        if (leased.path === "warm" && leased.warmTarget === "ai" && freshSrc.protected !== 0) {
+          if (effectiveReservedBucket) {
             settleBudget(tx, {
               scope: freshSrc.scope,
               day: leased.day,
-              bucket: leased.reservedBucket,
-              reservedAmount: leased.reservedAmount,
+              bucket: effectiveReservedBucket,
+              reservedAmount: effectiveReservedAmount,
               actualSpent: 0,
             });
           }
@@ -1229,11 +1927,49 @@ export async function processDueDistillJobs(params: {
           });
           return { ok: false as const, reason: "protected_aborted_warm" };
         }
+
+        // Guard for human warm: abort if session became active/running or ended mid-lease.
+        if (
+          leased.path === "warm" &&
+          leased.warmTarget === "human" &&
+          ((freshDetail?.running ?? 0) !== 0 || (freshDetail?.terminal ?? 0) !== 0)
+        ) {
+          if (effectiveReservedBucket) {
+            settleBudget(tx, {
+              scope: freshSrc.scope,
+              day: leased.day,
+              bucket: effectiveReservedBucket,
+              reservedAmount: effectiveReservedAmount,
+              actualSpent: 0,
+            });
+          }
+          tx.update(continuityDistillJobsTable)
+            .set({
+              state: "scheduled",
+              path: "observer",
+              leaseUntil: null,
+              reason: "human_session_busy_aborted_warm",
+              dueAt: params.now,
+              updatedAt: params.now,
+            })
+            .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
+            .run();
+          publishEvent(tx, {
+            type: "continuity.distill.changed",
+            scope: freshSrc.scope,
+            entityId: leased.jobId,
+            rev: leased.attempts + 1,
+            at: params.now,
+            data: { sourceId: freshSrc.id, state: "scheduled", path: "observer", reasonCode: "human_session_busy_aborted_warm" },
+          });
+          return { ok: false as const, reason: "human_session_busy_aborted_warm" };
+        }
+
         tx.update(continuityDistillJobsTable)
           .set({ state: "reading", leaseUntil: params.now + LEASE_DURATION_MS, updatedAt: params.now })
           .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
           .run();
-        return { ok: true as const, source: freshSrc };
+        return { ok: true as const, source: freshSrc, detail: freshDetail };
       });
 
       if (!stillValid.ok) continue;
@@ -1242,8 +1978,11 @@ export async function processDueDistillJobs(params: {
       let prefixHash: string | null = stillValid.source.prefixHash;
       let incarnation = stillValid.source.incarnation;
       let warmUsage: { inputTokens: number; outputTokens: number; cachedReadTokens?: number; cachedWriteTokens?: number } | undefined;
+      let humanWarmDraft: ExtractedCapsuleDraft | null = null;
+      let humanWarmCompletedAt: number | null = null;
+      let humanWarmPostHead: number | undefined;
 
-      if (leased.path === "warm" && params.port.isolatedHandoff) {
+      if (effectivePath === "warm" && leased.warmTarget === "ai" && params.port.isolatedHandoff) {
         warmAttempted += 1;
         const warmRes = await params.port.isolatedHandoff({
           installation: stillValid.source.installation,
@@ -1267,12 +2006,12 @@ export async function processDueDistillJobs(params: {
         });
         if (readRes.status === "revoked" || readRes.status === "missing") {
           params.db.transaction((tx) => {
-            if (leased.reservedBucket) {
+            if (effectiveReservedBucket) {
               settleBudget(tx, {
                 scope: stillValid.source.scope,
                 day: leased.day,
-                bucket: leased.reservedBucket,
-                reservedAmount: leased.reservedAmount,
+                bucket: effectiveReservedBucket,
+                reservedAmount: effectiveReservedAmount,
                 actualSpent: 0,
               });
             }
@@ -1297,12 +2036,12 @@ export async function processDueDistillJobs(params: {
         (stillValid.source.prefixHash !== null && prefixHash !== null && prefixHash !== stillValid.source.prefixHash)
       ) {
         params.db.transaction((tx) => {
-          if (leased.reservedBucket) {
+          if (effectiveReservedBucket) {
             settleBudget(tx, {
               scope: stillValid.source.scope,
               day: leased.day,
-              bucket: leased.reservedBucket,
-              reservedAmount: leased.reservedAmount,
+              bucket: effectiveReservedBucket,
+              reservedAmount: effectiveReservedAmount,
               actualSpent: 0,
             });
           }
@@ -1318,12 +2057,12 @@ export async function processDueDistillJobs(params: {
       const { completed } = resolveCompletedPrefix(entries);
       if (completed.length === 0) {
         params.db.transaction((tx) => {
-          if (leased.reservedBucket) {
+          if (effectiveReservedBucket) {
             settleBudget(tx, {
               scope: stillValid.source.scope,
               day: leased.day,
-              bucket: leased.reservedBucket,
-              reservedAmount: leased.reservedAmount,
+              bucket: effectiveReservedBucket,
+              reservedAmount: effectiveReservedAmount,
               actualSpent: 0,
             });
           }
@@ -1340,17 +2079,18 @@ export async function processDueDistillJobs(params: {
       if (effectiveEntries.length === 0) {
         const coveredHi = completed.at(-1)!.ord + 1;
         params.db.transaction((tx) => {
-          if (leased.reservedBucket) {
+          if (effectiveReservedBucket) {
             settleBudget(tx, {
               scope: stillValid.source.scope,
               day: leased.day,
-              bucket: leased.reservedBucket,
-              reservedAmount: leased.reservedAmount,
+              bucket: effectiveReservedBucket,
+              reservedAmount: effectiveReservedAmount,
               actualSpent: 0,
             });
           }
+          const nextHead = Math.max(stillValid.source.head, coveredHi);
           tx.update(continuitySourcesTable)
-            .set({ covered: Math.min(Math.max(stillValid.source.covered, coveredHi), stillValid.source.head) })
+            .set({ head: nextHead, covered: Math.min(Math.max(stillValid.source.covered, coveredHi), nextHead) })
             .where(eq(continuitySourcesTable.id, stillValid.source.id))
             .run();
           tx.update(continuityDistillJobsTable)
@@ -1361,13 +2101,88 @@ export async function processDueDistillJobs(params: {
         continue;
       }
 
-      // Chunk into 8k-token windows carrying forward previous handoff.
-      const chunks = chunkEntries(effectiveEntries);
+      // Execute human warm handoff BEFORE cache expiry when eligible; fall back cleanly to `observer` on failure/unsupported!
+      if (effectivePath === "warm" && leased.warmTarget === "human" && params.port.warmHandoff) {
+        warmAttempted += 1;
+        const cleanLabel = isCleanSourceLabel(stillValid.detail?.label, stillValid.source);
+        const prompt = buildWarmHandoffPrompt({
+          entries: effectiveEntries,
+          sourceLabel: cleanLabel || undefined,
+        });
+        try {
+          const warmRes = await params.port.warmHandoff({
+            installation: stillValid.source.installation,
+            nativeId: stillValid.source.nativeId,
+            incarnation: stillValid.source.incarnation,
+            openSession: stillValid.detail?.openSession ?? null,
+            lo: stillValid.source.covered,
+            hi: Math.max(stillValid.source.head, effectiveEntries.at(-1)!.ord + 1),
+            operation: leased.jobId,
+            deadline: params.now + LEASE_DURATION_MS,
+            prompt,
+          });
+          warmSucceeded += 1;
+          warmUsage = warmRes.usage;
+          humanWarmCompletedAt = warmRes.completedAt ?? params.now;
+          humanWarmPostHead = warmRes.postHandoffHead;
+          try {
+            humanWarmDraft = parseObserverJsonToDraft({
+              raw: warmRes.text,
+              entries: effectiveEntries,
+              version: "continuity-warm-human-v1",
+              modelAllowed: leased.modelAllowed,
+              usage: warmRes.usage,
+              allowDefaultAnchor: true,
+            });
+          } catch {
+            // Handoff turn succeeded (watermark will still be recorded), fall back to extractor over real entries.
+            humanWarmDraft = null;
+          }
+        } catch {
+          // Warm handoff unsupported/unavailable/failed -> refund warm budget & immediately fall back to observer!
+          params.db.transaction((tx) => {
+            if (effectiveReservedBucket) {
+              settleBudget(tx, {
+                scope: stillValid.source.scope,
+                day: leased.day,
+                bucket: effectiveReservedBucket,
+                reservedAmount: effectiveReservedAmount,
+                actualSpent: 0,
+              });
+            }
+            if (
+              leased.modelAllowed &&
+              reserveBudget(tx, {
+                scope: stillValid.source.scope,
+                day: leased.day,
+                bucket: "observer_tokens",
+                amount: 1000,
+                limit: leased.config.maxObserverTokensDay,
+              })
+            ) {
+              effectivePath = "observer";
+              effectiveReservedBucket = "observer_tokens";
+              effectiveReservedAmount = 1000;
+            } else {
+              effectivePath = "receipt";
+              effectiveReservedBucket = null;
+              effectiveReservedAmount = 0;
+            }
+            tx.update(continuityDistillJobsTable)
+              .set({ path: effectivePath, updatedAt: params.now })
+              .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
+              .run();
+          });
+        }
+      }
+
+      // Chunk into 8k-token windows carrying forward previous handoff (single unified chunk when warm handoff produced a full draft).
+      const chunks = humanWarmDraft !== null ? [effectiveEntries] : chunkEntries(effectiveEntries);
 
       // Transition reading -> verifying.
       params.db.transaction((tx) => {
         tx.update(continuityDistillJobsTable)
-          .set({ state: "verifying", leaseUntil: params.now + LEASE_DURATION_MS, updatedAt: params.now })
+          .set({ state: "verifying", path: effectivePath, leaseUntil: params.now + LEASE_DURATION_MS, updatedAt: params.now })
           .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
           .run();
       });
@@ -1381,7 +2196,9 @@ export async function processDueDistillJobs(params: {
         .get();
 
       let previousCapsuleId: string | null = prevCapRow?.id ?? null;
-      let previousHandoff: CapsuleHandoff | null = prevCapRow ? (JSON.parse(prevCapRow.handoffJson) as CapsuleHandoff) : null;
+      let previousHandoff: CapsuleHandoff | null = prevCapRow
+        ? ((JSON.parse(prevCapRow.handoffJson) as { handoff?: CapsuleHandoff }).handoff ?? null)
+        : null;
 
       let totalInputTokens = 0;
       let totalOutputTokens = 0;
@@ -1389,14 +2206,18 @@ export async function processDueDistillJobs(params: {
       let finalQuality: CapsuleQuality = "verified";
 
       for (const chunk of chunks) {
-        const draft = await extractor.extract({
-          scope: stillValid.source.scope,
-          source: stillValid.source,
-          path: leased.path,
-          entries: chunk,
-          previousHandoff,
-          modelAllowed: leased.modelAllowed,
-        });
+        const draft =
+          humanWarmDraft !== null
+            ? humanWarmDraft
+            : await extractor.extract({
+                scope: stillValid.source.scope,
+                source: stillValid.source,
+                sourceLabel: stillValid.detail?.label,
+                path: effectivePath,
+                entries: chunk,
+                previousHandoff,
+                modelAllowed: leased.modelAllowed,
+              });
 
         totalInputTokens += warmUsage?.inputTokens ?? draft.usage.inputTokens;
         totalOutputTokens += warmUsage?.outputTokens ?? draft.usage.outputTokens;
@@ -1423,7 +2244,7 @@ export async function processDueDistillJobs(params: {
             checkJob.fence !== leased.fence ||
             !checkSrc ||
             checkSrc.state !== "active" ||
-            (leased.path === "warm" && checkSrc.protected !== 0)
+            (effectivePath === "warm" && leased.warmTarget === "ai" && checkSrc.protected !== 0)
           ) {
             return null;
           }
@@ -1454,7 +2275,17 @@ export async function processDueDistillJobs(params: {
             )
             .get();
           if (dupCap !== undefined) {
-            return { capsuleId: dupCap.id, handoff: JSON.parse(dupCap.handoffJson) as CapsuleHandoff };
+            return {
+              capsuleId: dupCap.id,
+              handoff: (JSON.parse(dupCap.handoffJson) as { handoff?: CapsuleHandoff }).handoff ?? {
+                goal: null,
+                state: null,
+                verified: [],
+                limits: [],
+                remaining: [],
+                next: null,
+              },
+            };
           }
 
           // Check if enriching a previous `limited` capsule for the same range.
@@ -1563,7 +2394,7 @@ export async function processDueDistillJobs(params: {
               hi: chunkHi,
               digest: rangeDigest,
               extractor: draft.extractorVersion,
-              path: leased.path,
+              path: effectivePath,
               quality: effectiveQuality,
               previousId: previousCapsuleId,
               replacesId,
@@ -1611,17 +2442,36 @@ export async function processDueDistillJobs(params: {
           }
 
           // Advance source covered watermark continuously inside the same transaction.
-          const newCovered = Math.max(checkSrc.covered, chunkHi);
+          const newCovered = Math.max(checkSrc.covered, chunkHi, humanWarmPostHead ?? 0);
+          const nextHead = Math.max(checkSrc.head, newCovered);
           tx.update(continuitySourcesTable)
             .set({
-              covered: Math.min(newCovered, checkSrc.head),
+              head: nextHead,
+              covered: Math.min(newCovered, nextHead),
               prefixHash: prefixHash ?? checkSrc.prefixHash,
             })
             .where(eq(continuitySourcesTable.id, checkSrc.id))
             .run();
 
+          // Persist handoff loop-prevention watermark when human warm handoff ran!
+          if (humanWarmCompletedAt !== null) {
+            tx.update(continuitySourceDetailsTable)
+              .set({
+                lastHandoffAt: humanWarmCompletedAt,
+                handoffHead: humanWarmPostHead ?? nextHead,
+                updatedAt: params.now,
+              })
+              .where(eq(continuitySourceDetailsTable.sourceId, checkSrc.id))
+              .run();
+          }
+
           // Invoke workstream / trigger / detector projection hooks inside the same durable transaction!
-          params.callbacks?.onCapsuleCreated?.(tx, capId, checkSrc.scope, createdPointIds, createdPointDrafts, params.now);
+          params.callbacks?.onCapsuleCreated?.(tx, capId, checkSrc.scope, createdPointIds, createdPointDrafts, params.now, {
+            streamTitle: draft.streamTitle,
+            streamGoal: draft.streamGoal,
+            headline: draft.headline,
+            path: effectivePath,
+          });
 
           return { capsuleId: capId, handoff };
         });
@@ -1635,21 +2485,21 @@ export async function processDueDistillJobs(params: {
 
       // Finalize job and settle budgets atomically.
       params.db.transaction((tx) => {
-        if (leased.reservedBucket === "observer_tokens") {
+        if (effectiveReservedBucket === "observer_tokens") {
           settleBudget(tx, {
             scope: leased.source.scope,
             day: leased.day,
             bucket: "observer_tokens",
-            reservedAmount: leased.reservedAmount,
+            reservedAmount: effectiveReservedAmount,
             actualSpent: totalInputTokens + totalOutputTokens,
           });
           recordMetricBucket(tx, leased.source.scope, leased.day, "cold_input_tokens", totalInputTokens);
-        } else if (leased.reservedBucket === "warm_calls") {
+        } else if (effectiveReservedBucket === "warm_calls") {
           settleBudget(tx, {
             scope: leased.source.scope,
             day: leased.day,
             bucket: "warm_calls",
-            reservedAmount: leased.reservedAmount,
+            reservedAmount: effectiveReservedAmount,
             actualSpent: 1,
           });
           recordMetricBucket(tx, leased.source.scope, leased.day, "cached_read", warmUsage?.cachedReadTokens ?? 0);
@@ -1662,6 +2512,7 @@ export async function processDueDistillJobs(params: {
         tx.update(continuityDistillJobsTable)
           .set({
             state: terminalState,
+            path: effectivePath,
             capsuleId: lastCapsuleId,
             leaseUntil: null,
             costJson: JSON.stringify({
@@ -1684,7 +2535,7 @@ export async function processDueDistillJobs(params: {
           data: {
             sourceId: leased.source.id,
             state: terminalState,
-            path: leased.path,
+            path: effectivePath,
             reasonCode: finalQuality === "limited" ? "limited_quality" : null,
           },
         });
@@ -1692,12 +2543,12 @@ export async function processDueDistillJobs(params: {
     } catch (err) {
       const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240);
       params.db.transaction((tx) => {
-        if (leased.reservedBucket) {
+        if (effectiveReservedBucket) {
           settleBudget(tx, {
             scope: leased.source.scope,
             day: leased.day,
-            bucket: leased.reservedBucket,
-            reservedAmount: leased.reservedAmount,
+            bucket: effectiveReservedBucket,
+            reservedAmount: effectiveReservedAmount,
             actualSpent: 0,
           });
         }
@@ -1707,7 +2558,7 @@ export async function processDueDistillJobs(params: {
           .set({
             state: nextState,
             dueAt: backoff !== undefined ? params.now + backoff : params.now,
-            path: leased.path === "warm" ? "observer" : leased.path,
+            path: effectivePath === "warm" ? "observer" : effectivePath,
             leaseUntil: null,
             reason: msg,
             updatedAt: params.now,
@@ -1721,7 +2572,7 @@ export async function processDueDistillJobs(params: {
           entityId: leased.jobId,
           rev: leased.attempts + 1,
           at: params.now,
-          data: { sourceId: leased.source.id, state: nextState, path: leased.path, reasonCode: "read_or_extract_error" },
+          data: { sourceId: leased.source.id, state: nextState, path: effectivePath, reasonCode: "read_or_extract_error" },
         });
       });
     }

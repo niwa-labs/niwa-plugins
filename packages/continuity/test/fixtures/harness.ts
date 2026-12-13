@@ -45,6 +45,8 @@ import type {
   ReadRecordBytesResult,
   SourcePort,
   TranscriptEntry,
+  WarmHandoffRequest,
+  WarmHandoffResponse,
 } from "../../src/index.ts";
 
 export interface StoredSessionRecord {
@@ -62,11 +64,14 @@ export class FakeSourcePort implements SourcePort {
     resumeCalls: [] as string[],
     compactCalls: [] as string[],
     handoffCalls: [] as IsolatedHandoffRequest[],
+    warmHandoffCalls: [] as WarmHandoffRequest[],
     readRangeCalls: [] as Array<{ installation: string; nativeId: string; after: number; through?: number }>,
     readRecordBytesCalls: [] as Array<{ installation: string; nativeId: string; recordId: string }>,
     listMetadataCalls: 0,
   };
   enableWarmHandoff = false;
+  enableHumanWarmHandoff = false;
+  warmHandoffHandler?: (req: WarmHandoffRequest, rec: StoredSessionRecord | undefined) => Promise<WarmHandoffResponse>;
 
   private sortedCache: ObservedSessionMetadata[] | null = null;
 
@@ -250,6 +255,44 @@ export class FakeSourcePort implements SourcePort {
       return {
         entries: res.entries,
         usage: { inputTokens: 120, outputTokens: 40, cachedReadTokens: 100 },
+      };
+    };
+  }
+
+  get warmHandoff(): ((req: WarmHandoffRequest) => Promise<WarmHandoffResponse>) | undefined {
+    if (!this.enableHumanWarmHandoff) return undefined;
+    return async (req) => {
+      this.spies.warmHandoffCalls.push(req);
+      this.spies.resumeCalls.push(req.openSession ?? `${req.installation}:${req.nativeId}`);
+      const rec = this.sessions.get(this.keyOf(req.installation, req.nativeId, req.incarnation));
+      if (this.warmHandoffHandler) {
+        return this.warmHandoffHandler(req, rec);
+      }
+      const replyJson = JSON.stringify({
+        title: "Тёплый хэндофф человеческой сессии",
+        goal: "Собрать структурированный хэндофф до истечения кэша",
+        delta: "Зафиксировали решения и текущий статус работы",
+        handoff: {
+          goal: "Собрать структурированный хэндофф до истечения кэша",
+          state: "Зафиксировали решения и текущий статус работы",
+          verified: ["Кэш сессии оставался тёплым"],
+          limits: [],
+          remaining: [],
+          next: "Продолжить после возвращения владельца",
+        },
+        points: [
+          {
+            kind: "decision",
+            text: "Собран тёплый хэндофф до протухания кэша",
+            actor: "assistant",
+            status: "current",
+            evidenceIdx: 0,
+          },
+        ],
+      });
+      return {
+        text: replyJson,
+        usage: { inputTokens: 150, outputTokens: 80, cachedReadTokens: 120 },
       };
     };
   }
