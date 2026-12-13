@@ -71,7 +71,6 @@ export default workflow(
       "git.worktree.unpin",
       "request.create",
       "request.cancel",
-      "workflow.wait.any",
       "swarm.bind",
       "swarm.drain",
       "swarm.ack",
