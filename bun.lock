@@ -39,6 +39,18 @@
         "react-dom": "^19.3.1",
       },
     },
+    "packages/cass": {
+      "name": "@niwa-labs/cass",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/core": "*",
+        "@niwa-labs/plugin": "*",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "*",
+      },
+    },
     "packages/commitments": {
       "name": "@niwa-labs/commitments",
       "version": "0.4.0",
@@ -270,6 +282,8 @@
     "@niwa-labs/agent": ["@niwa-labs/agent@link:../niwa/packages/agent", {}],
 
     "@niwa-labs/apps": ["@niwa-labs/apps@workspace:packages/apps"],
+
+    "@niwa-labs/cass": ["@niwa-labs/cass@workspace:packages/cass"],
 
     "@niwa-labs/cockpit-sdk": ["@niwa-labs/cockpit-sdk@link:../niwa/packages/cockpit-sdk", {}],
 

@@ -1,0 +1,18 @@
+{
+  "name": "@niwa-labs/cass",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./records": "./src/records.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/core": "*",
+    "@niwa-labs/plugin": "*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@niwa-labs/testing": "*"
+  }
+}
