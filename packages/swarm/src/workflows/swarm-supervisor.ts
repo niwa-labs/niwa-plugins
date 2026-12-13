@@ -1,0 +1,349 @@
+// Deterministic built-in Swarm supervisor workflow (`swarm-supervisor`).
+//
+// Owns command ordering, bounded parallel dispatch across disjoint members, persistent isolated
+// session lifecycle (`prompt: ""`, `context: "isolated"`), non-blocking `session.turn-submit`
+// (zero Swarm-owned retry or quota logic!), and clean `continueAsNew` rotation every 512 commands
+// or 2 MiB of replay input.
+
+import type { ScriptApi, WaitAnySource } from "@niwa-labs/script";
+
+declare const workflow: ScriptApi["workflow"];
+declare const z: ScriptApi["z"];
+
+const SupervisorInput = z.object({
+  mission: z.string().min(1),
+  epoch: z.number().int().positive(),
+  rootPin: z
+    .object({
+      id: z.string().min(1),
+      rev: z.number().int().positive(),
+    })
+    .optional(),
+  profileId: z.string().min(1).optional(),
+  policyHash: z.string().min(1).optional(),
+});
+
+interface DrainedCommand {
+  id: string;
+  kind: string;
+  member: string | null;
+  gen: number | null;
+  fence: number;
+  payload: Record<string, unknown>;
+  operationKey: string;
+}
+
+interface DrainBatch {
+  mission: string;
+  epoch: number;
+  rev: number;
+  journalSeq: number;
+  commands: DrainedCommand[];
+  terminal: boolean;
+  summaryRef?: string | null;
+  rotate: boolean;
+  more: boolean;
+  nextDue?: number | null;
+  requests: string[];
+}
+
+export default workflow(
+  {
+    name: "swarm-supervisor",
+    description: "Deterministic mission supervisor for one independent Niwa Swarm conversation",
+    input: SupervisorInput,
+    output: z.object({
+      mission: z.string(),
+      summaryRef: z.string().nullable().optional(),
+    }),
+    uses: [
+      "session.start",
+      "session.turn-submit",
+      "session.operation.get",
+      "session.operation.cancel",
+      "session.end",
+      "session.interrupt",
+      "git.root.resolve",
+      "git.worktree.create",
+      "git.worktree.get",
+      "git.worktree.remove",
+      "git.worktree.pin",
+      "git.worktree.unpin",
+      "request.create",
+      "request.cancel",
+      "workflow.wait.any",
+      "swarm.bind",
+      "swarm.drain",
+      "swarm.ack",
+      "swarm.checkpoint",
+      "swarm.tick",
+    ],
+  },
+  async (input, niwa) => {
+    const { mission, epoch } = input;
+
+    await niwa.call(
+      "swarm.bind",
+      {
+        mission,
+        epoch,
+        ...(input.rootPin === undefined ? {} : { rootPin: input.rootPin }),
+        ...(input.policyHash === undefined ? {} : { policyHash: input.policyHash }),
+      },
+      { key: `bind-${epoch}` },
+    );
+
+    for (let iter = 0; ; iter += 1) {
+      const batch = (await niwa.call(
+        "swarm.drain",
+        { mission, epoch, limit: 32 },
+        { key: `drain-${epoch}-${iter}` },
+      )) as DrainBatch;
+
+      if (batch.commands.length > 0) {
+        // Bounded parallel scope (max 8 concurrent disjoint short actions; never awaits provider completion!)
+        await niwa.parallel(
+          batch.commands.map((cmd) => async () => {
+            const baseKey = `cmd-${cmd.id}-f${cmd.fence}`;
+            try {
+              let result: Record<string, unknown> = {};
+
+              if (cmd.kind === "provision") {
+                const p = cmd.payload as {
+                  memberName: string;
+                  role: string;
+                  model: { harness: string; model: string; effort?: string };
+                  briefText: string;
+                  startKey: string;
+                  workspaceMode: string;
+                  cwd?: string;
+                  visibleActions?: string[];
+                  holder?: string;
+                  repo?: string;
+                  base?: string;
+                };
+
+                let cwd = p.cwd;
+                let treeId: string | undefined;
+                if (
+                  (p.workspaceMode === "branch" || p.workspaceMode === "share") &&
+                  p.repo !== undefined
+                ) {
+                  const wt = (await niwa.call(
+                    "git.worktree.create",
+                    {
+                      repo: p.repo,
+                      ...(p.base ? { base: p.base } : {}),
+                      description: `swarm ${mission} ${p.memberName}`,
+                      includeSandbox: true,
+                      ...(p.holder ? { holder: p.holder } : {}),
+                    },
+                    { key: `${baseKey}-wt` },
+                  )) as { id: string; path: string };
+                  cwd = wt.path;
+                  treeId = wt.id;
+                }
+
+                // Idle-open persistent isolated session (prompt: "", context: "isolated")
+                const started = (await niwa.call(
+                  "session.start",
+                  {
+                    harness: p.model.harness,
+                    prompt: "",
+                    context: "isolated",
+                    model: p.model.model,
+                    ...(p.model.effort ? { effort: p.model.effort } : {}),
+                    ...(cwd ? { cwd } : {}),
+                    ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
+                    operation: p.startKey,
+                  },
+                  { key: `${baseKey}-start` },
+                )) as { session: string; mark?: string };
+
+                // Submit initial brief via non-blocking session.turn-submit (zero Swarm retry logic!)
+                const submitted = (await niwa.call(
+                  "session.turn-submit",
+                  {
+                    session: started.session,
+                    operation: `${cmd.operationKey}:brief`,
+                    message: p.briefText,
+                  },
+                  { key: `${baseKey}-submit` },
+                )) as { handle: { session: string; operation: string; turn?: number } };
+
+                result = {
+                  session: started.session,
+                  ...(started.mark ? { mark: started.mark } : {}),
+                  ...(treeId ? { treeId, cwd } : {}),
+                  handle: submitted.handle,
+                };
+              } else if (cmd.kind === "wake" || cmd.kind === "steer") {
+                const p = cmd.payload as {
+                  session?: string;
+                  message?: string;
+                  wakeOp?: string;
+                  body?: string;
+                };
+                if (p.session !== undefined) {
+                  const submitted = (await niwa.call(
+                    "session.turn-submit",
+                    {
+                      session: p.session,
+                      operation: p.wakeOp ?? cmd.operationKey,
+                      message: p.message ?? p.body ?? "",
+                    },
+                    { key: `${baseKey}-submit` },
+                  )) as { handle: { session: string; operation: string; turn?: number } };
+                  result = { handle: submitted.handle };
+                }
+              } else if (cmd.kind === "interrupt") {
+                const p = cmd.payload as { session?: string };
+                if (p.session !== undefined) {
+                  await niwa.call("session.interrupt", { session: p.session }, { key: `${baseKey}-int` });
+                  result = { interrupted: true };
+                }
+              } else if (cmd.kind === "kill") {
+                const p = cmd.payload as { session?: string; reason?: string };
+                if (p.session !== undefined) {
+                  await niwa.call(
+                    "session.end",
+                    { session: p.session, reason: p.reason ?? "killed" },
+                    { key: `${baseKey}-end` },
+                  );
+                }
+                result = { killed: true };
+              } else if (cmd.kind === "decision") {
+                const p = cmd.payload as {
+                  decisionId: string;
+                  question: string;
+                  choices: Array<{ id: string; label: string; description?: string }>;
+                  deadline?: number;
+                };
+                const created = (await niwa.call(
+                  "request.create",
+                  {
+                    to: { kind: "owner" },
+                    answerPolicy: "owner-only",
+                    question: `swarm.decision.${p.decisionId}`,
+                    input: {
+                      kind: "choice",
+                      title: p.question,
+                      options: p.choices,
+                    },
+                    ...(p.deadline !== undefined ? { deadline: p.deadline } : {}),
+                  },
+                  { key: `${baseKey}-req` },
+                )) as { id: string };
+                result = { request: created.id };
+              } else if (cmd.kind === "switch-model") {
+                const p = cmd.payload as {
+                  oldSession?: string;
+                  to: { harness: string; model: string; effort?: string };
+                  startKey: string;
+                  cwd?: string;
+                  visibleActions?: string[];
+                };
+                const started = (await niwa.call(
+                  "session.start",
+                  {
+                    harness: p.to.harness,
+                    prompt: "",
+                    context: "isolated",
+                    model: p.to.model,
+                    ...(p.to.effort ? { effort: p.to.effort } : {}),
+                    ...(p.cwd ? { cwd: p.cwd } : {}),
+                    ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
+                    operation: p.startKey,
+                  },
+                  { key: `${baseKey}-start` },
+                )) as { session: string; mark?: string };
+                if (p.oldSession !== undefined) {
+                  await niwa.call(
+                    "session.end",
+                    { session: p.oldSession, reason: "generation-switched" },
+                    { key: `${baseKey}-end-old` },
+                  );
+                }
+                result = { session: started.session, ...(started.mark ? { mark: started.mark } : {}) };
+              }
+
+              await niwa.call(
+                "swarm.ack",
+                {
+                  mission,
+                  epoch,
+                  id: cmd.id,
+                  fence: cmd.fence,
+                  status: "acknowledged",
+                  result,
+                },
+                { key: `${baseKey}-ack` },
+              );
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              await niwa.call(
+                "swarm.ack",
+                {
+                  mission,
+                  epoch,
+                  id: cmd.id,
+                  fence: cmd.fence,
+                  status: "failed",
+                  error: message.slice(0, 900),
+                },
+                { key: `${baseKey}-ack-err` },
+              );
+            }
+          }),
+          { concurrency: 8 },
+        );
+      }
+
+      if (batch.terminal && batch.commands.length === 0) {
+        return { mission, summaryRef: batch.summaryRef ?? null };
+      }
+
+      if (batch.rotate && batch.commands.length === 0) {
+        const next = (await niwa.call(
+          "swarm.checkpoint",
+          { mission, epoch },
+          { key: `checkpoint-${epoch}` },
+        )) as {
+          mission: string;
+          epoch: number;
+          rootPin: { id: string; rev: number };
+          profileId: string;
+          policyHash: string;
+        };
+        return await niwa.continueAsNew(next, { label: `swarm ${mission} epoch ${next.epoch}` });
+      }
+
+      if (batch.more || batch.commands.length > 0) continue;
+
+      const sources: WaitAnySource[] = [
+        {
+          kind: "event",
+          type: "swarm.changed",
+          filter: { mission, actionable: true },
+          after: batch.journalSeq,
+          tag: "changed",
+        },
+      ];
+      if (typeof batch.nextDue === "number") {
+        sources.push({ kind: "timer", at: batch.nextDue, tag: "tick" });
+      }
+      for (const reqId of batch.requests) {
+        sources.push({ kind: "request", id: reqId, tag: `req:${reqId}` });
+      }
+
+      const winner = await niwa.wait.any(`wait-${epoch}-${iter}`, sources);
+      if (winner.tag === "tick" && typeof batch.nextDue === "number") {
+        await niwa.call(
+          "swarm.tick",
+          { mission, epoch, due: batch.nextDue },
+          { key: `tick-${epoch}-${iter}` },
+        );
+      }
+    }
+  },
+);

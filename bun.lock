@@ -89,6 +89,7 @@
         "@niwa-labs/memory": "workspace:*",
         "@niwa-labs/plugin": "*",
         "@niwa-labs/sessions": "*",
+        "@niwa-labs/swarm": "workspace:*",
         "@niwa-labs/timer": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
@@ -228,6 +229,25 @@
         "@niwa-labs/testing": "*",
       },
     },
+    "packages/swarm": {
+      "name": "@niwa-labs/swarm",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/core": "*",
+        "@niwa-labs/flow": "*",
+        "@niwa-labs/git": "*",
+        "@niwa-labs/plugin": "*",
+        "@niwa-labs/requests": "*",
+        "@niwa-labs/script": "*",
+        "@niwa-labs/sessions": "*",
+        "@niwa-labs/workflow": "*",
+        "drizzle-orm": "^0.45.4",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "*",
+      },
+    },
     "packages/triage": {
       "name": "@niwa-labs/triage",
       "version": "0.4.0",
@@ -277,6 +297,7 @@
     "@niwa-labs/cockpit-sdk": "link:../niwa/packages/cockpit-sdk",
     "@niwa-labs/core": "link:../niwa/packages/core",
     "@niwa-labs/digest": "link:../niwa/packages/digest",
+    "@niwa-labs/flow": "link:../niwa/packages/flow",
     "@niwa-labs/git": "link:../niwa/packages/git",
     "@niwa-labs/harness": "link:../niwa/packages/harness",
     "@niwa-labs/history": "link:../niwa/packages/history",
@@ -315,7 +336,11 @@
 
     "@niwa-labs/evidence": ["@niwa-labs/evidence@workspace:packages/evidence"],
 
+    "@niwa-labs/flow": ["@niwa-labs/flow@link:../niwa/packages/flow", {}],
+
     "@niwa-labs/forge": ["@niwa-labs/forge@workspace:packages/forge"],
+
+    "@niwa-labs/git": ["@niwa-labs/git@link:../niwa/packages/git", {}],
 
     "@niwa-labs/history": ["@niwa-labs/history@link:../niwa/packages/history", {}],
 
@@ -334,6 +359,8 @@
     "@niwa-labs/script": ["@niwa-labs/script@link:../niwa/packages/script", {}],
 
     "@niwa-labs/sessions": ["@niwa-labs/sessions@link:../niwa/packages/sessions", {}],
+
+    "@niwa-labs/swarm": ["@niwa-labs/swarm@workspace:packages/swarm"],
 
     "@niwa-labs/testing": ["@niwa-labs/testing@link:../niwa/packages/testing", {}],
 

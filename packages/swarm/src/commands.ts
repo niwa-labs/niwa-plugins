@@ -1,0 +1,434 @@
+import { and, asc, eq, inArray } from "drizzle-orm";
+import type { PluginDb } from "@niwa-labs/plugin";
+import type { SwarmActor } from "./acl.ts";
+import { makeSwarmId } from "./artifacts.ts";
+import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
+import { SwarmDeniedError, SwarmDomainError } from "./contracts.ts";
+import type { CommandState } from "./contracts.ts";
+import type { SupervisorCommand } from "./actions.ts";
+import { swarmCommandsTable, swarmMissionsTable } from "./db.ts";
+import { emitSwarmRecord } from "./events.ts";
+import { canonicalDigest } from "./external.ts";
+import { SwarmCommandChanged } from "./records.ts";
+
+export interface EnqueueCommandResult {
+  readonly mission: string;
+  readonly command: string;
+  readonly state: CommandState;
+  readonly rev: number;
+  readonly duplicate: boolean;
+}
+
+/**
+ * Enqueue a durable supervisor command with strict idempotency deduplication BEFORE revision CAS (Section 3.9).
+ * Same (mission, actor, key, digest) returns original command without error; different digest returns `conflict`.
+ */
+export function enqueueCommandInTx(params: {
+  tx: SwarmTx;
+  artifacts: SwarmArtifactRegistry;
+  missionId: string;
+  actor: SwarmActor;
+  key: string;
+  expectedRev?: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  member?: string | null;
+  gen?: number | null;
+  now: number;
+  due?: number;
+  sections?: string[];
+  entityIds?: string[];
+}): EnqueueCommandResult {
+  const { tx, artifacts, missionId, actor, key, kind, payload, now } = params;
+  const mission = tx
+    .select()
+    .from(swarmMissionsTable)
+    .where(eq(swarmMissionsTable.id, missionId))
+    .get();
+  if (mission === undefined) {
+    throw new SwarmDeniedError("mission-not-found", "Access denied");
+  }
+
+  const digest = canonicalDigest({
+    kind,
+    member: params.member ?? null,
+    gen: params.gen ?? null,
+    payload,
+  });
+
+  // Deduplicate authenticated principal + mission + key BEFORE checking expectedRev!
+  const existing = tx
+    .select()
+    .from(swarmCommandsTable)
+    .where(
+      and(
+        eq(swarmCommandsTable.m, missionId),
+        eq(swarmCommandsTable.actor, actor.principalId),
+        eq(swarmCommandsTable.key, key),
+      ),
+    )
+    .get();
+  if (existing !== undefined) {
+    if (existing.digest !== digest) {
+      throw new SwarmDomainError({
+        status: "conflict",
+        code: "idempotency-conflict",
+        message: `Command key "${key}" already used with a different payload`,
+        currentRev: mission.rev,
+      });
+    }
+    return {
+      mission: missionId,
+      command: existing.id,
+      state: existing.state as CommandState,
+      rev: mission.rev,
+      duplicate: true,
+    };
+  }
+
+  // Control revision CAS check
+  if (params.expectedRev !== undefined && mission.rev !== params.expectedRev) {
+    throw new SwarmDomainError({
+      status: "conflict",
+      code: "revision-mismatch",
+      message: `Control revision mismatch: expected ${params.expectedRev}, current is ${mission.rev}`,
+      currentRev: mission.rev,
+    });
+  }
+
+  const commandId = makeSwarmId("cmd");
+  const payloadJson = JSON.stringify(payload);
+  const stored = artifacts.storeTextInTx(tx, {
+    mission: missionId,
+    owner: actor.principalId,
+    rootId: mission.rootId,
+    purpose: "handoff",
+    text: payloadJson,
+    mime: "application/json",
+    now,
+  });
+
+  const nextRev = mission.rev + 1;
+  tx.insert(swarmCommandsTable)
+    .values({
+      m: missionId,
+      id: commandId,
+      actor: actor.principalId,
+      key,
+      digest,
+      kind,
+      payloadRef: stored.ref,
+      payloadJson,
+      member: params.member ?? null,
+      gen: params.gen ?? null,
+      expectedRev: params.expectedRev ?? null,
+      state: "pending",
+      epoch: mission.epoch,
+      fence: 0,
+      due: params.due ?? now,
+      resultRef: null,
+      resultJson: null,
+      reason: null,
+    })
+    .run();
+
+  tx.update(swarmMissionsTable)
+    .set({ rev: nextRev, updated: now, lastActivityAt: now })
+    .where(eq(swarmMissionsTable.id, missionId))
+    .run();
+
+  emitSwarmRecord(
+    tx,
+    SwarmCommandChanged,
+    {
+      v: 1,
+      mission: missionId,
+      rev: nextRev,
+      at: now,
+      actorId: actor.principalId,
+      commandId,
+      epoch: mission.epoch,
+      id: commandId,
+      kind,
+      state: "pending",
+      fence: 0,
+    },
+    {
+      mission: missionId,
+      rev: nextRev,
+      at: now,
+      actorId: actor.principalId,
+      commandId,
+      epoch: mission.epoch,
+      sections: params.sections ?? ["overview", "roster"],
+      entityIds: params.entityIds ?? [`command:${commandId}`],
+      actionable: true,
+    },
+  );
+
+  return {
+    mission: missionId,
+    command: commandId,
+    state: "pending",
+    rev: nextRev,
+    duplicate: false,
+  };
+}
+
+/**
+ * Claim up to `limit` pending commands across disjoint members (at most one active claim per member at a time).
+ * Also reclaims stale claims from older epochs with an incremented fence (Section 3.1 & 3.8).
+ */
+export function claimCommandsInTx(params: {
+  tx: SwarmTx;
+  missionId: string;
+  epoch: number;
+  limit: number;
+  now: number;
+}): { commands: SupervisorCommand[]; more: boolean } {
+  const { tx, missionId, epoch, limit, now } = params;
+  const maxBatch = Math.min(32, Math.max(1, limit));
+
+  // Find members currently holding an in-flight claim in the CURRENT epoch
+  const activeClaimed = tx
+    .select()
+    .from(swarmCommandsTable)
+    .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.state, "claimed")))
+    .all();
+
+  const busyMembers = new Set<string>();
+  const staleClaims: (typeof swarmCommandsTable.$inferSelect)[] = [];
+  for (const row of activeClaimed) {
+    if (row.epoch < epoch) {
+      staleClaims.push(row);
+    } else if (row.member !== null) {
+      busyMembers.add(row.member);
+    }
+  }
+
+  // Pending commands ordered by due ascending, id ascending
+  const pending = tx
+    .select()
+    .from(swarmCommandsTable)
+    .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.state, "pending")))
+    .orderBy(asc(swarmCommandsTable.due), asc(swarmCommandsTable.id))
+    .all();
+
+  const candidates = [...staleClaims, ...pending.filter((p) => p.due <= now)];
+  const claimed: SupervisorCommand[] = [];
+  let more = false;
+
+  for (const row of candidates) {
+    if (row.member !== null && busyMembers.has(row.member)) {
+      more = true;
+      continue;
+    }
+    if (claimed.length >= maxBatch) {
+      more = true;
+      break;
+    }
+    const nextFence = row.fence + 1;
+    tx.update(swarmCommandsTable)
+      .set({ state: "claimed", epoch, fence: nextFence })
+      .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, row.id)))
+      .run();
+
+    if (row.member !== null) busyMembers.add(row.member);
+    const payload = JSON.parse(row.payloadJson) as Record<string, unknown>;
+    const operationKey = `${missionId}:${row.id}:g${row.gen ?? 0}:${row.kind}`;
+    claimed.push({
+      id: row.id,
+      kind: row.kind,
+      member: row.member,
+      gen: row.gen,
+      fence: nextFence,
+      payload,
+      operationKey,
+    });
+  }
+
+  return { commands: claimed, more };
+}
+
+export function ackCommandInTx(params: {
+  tx: SwarmTx;
+  missionId: string;
+  epoch: number;
+  commandId: string;
+  fence: number;
+  status: "acknowledged" | "failed" | "uncertain" | "cancelled";
+  outcomeRef?: string;
+  result?: Record<string, unknown>;
+  error?: string;
+  actorId: string;
+  now: number;
+}): { rev: number; state: CommandState } {
+  const { tx, missionId, epoch, commandId, fence, status, outcomeRef, result, error, actorId, now } = params;
+  const mission = tx
+    .select()
+    .from(swarmMissionsTable)
+    .where(eq(swarmMissionsTable.id, missionId))
+    .get();
+  if (mission === undefined) throw new SwarmDeniedError("mission-not-found", "Access denied");
+  if (mission.epoch !== epoch) {
+    throw new SwarmDomainError({
+      status: "conflict",
+      code: "stale-epoch",
+      message: `Stale supervisor epoch ${epoch}; active epoch is ${mission.epoch}`,
+      currentRev: mission.rev,
+    });
+  }
+
+  const cmd = tx
+    .select()
+    .from(swarmCommandsTable)
+    .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, commandId)))
+    .get();
+  if (cmd === undefined) {
+    throw new SwarmDomainError({
+      status: "invalid",
+      code: "command-not-found",
+      message: `Command "${commandId}" not found`,
+    });
+  }
+  if (cmd.fence !== fence) {
+    throw new SwarmDomainError({
+      status: "conflict",
+      code: "stale-command-fence",
+      message: `Command "${commandId}" fence mismatch: expected ${cmd.fence}, got ${fence}`,
+      currentRev: mission.rev,
+    });
+  }
+
+  const resultJson = result === undefined ? cmd.resultJson : JSON.stringify(result);
+  const addedBytes =
+    new TextEncoder().encode(cmd.payloadJson).byteLength +
+    (resultJson ? new TextEncoder().encode(resultJson).byteLength : 0);
+
+  tx.update(swarmCommandsTable)
+    .set({
+      state: status,
+      resultRef: outcomeRef ?? cmd.resultRef,
+      resultJson,
+      reason: error ?? cmd.reason,
+    })
+    .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, commandId)))
+    .run();
+
+  const nextRev = mission.rev + 1;
+  tx.update(swarmMissionsTable)
+    .set({
+      rev: nextRev,
+      settledCommands: mission.settledCommands + 1,
+      replayBytes: mission.replayBytes + addedBytes,
+      updated: now,
+    })
+    .where(eq(swarmMissionsTable.id, missionId))
+    .run();
+
+  emitSwarmRecord(
+    tx,
+    SwarmCommandChanged,
+    {
+      v: 1,
+      mission: missionId,
+      rev: nextRev,
+      at: now,
+      actorId,
+      commandId,
+      epoch,
+      id: commandId,
+      kind: cmd.kind,
+      state: status,
+      fence,
+      ...(outcomeRef === undefined ? {} : { resultRef: outcomeRef }),
+    },
+    {
+      mission: missionId,
+      rev: nextRev,
+      at: now,
+      actorId,
+      commandId,
+      epoch,
+      sections: ["overview", "roster"],
+      entityIds: [`command:${commandId}`],
+      actionable: false,
+    },
+  );
+
+  return { rev: nextRev, state: status };
+}
+
+export function getCommandView(params: {
+  db: PluginDb;
+  missionId: string;
+  commandId: string;
+  actor: SwarmActor;
+}) {
+  const { db, missionId, commandId, actor } = params;
+  const mission = db.client
+    .select()
+    .from(swarmMissionsTable)
+    .where(eq(swarmMissionsTable.id, missionId))
+    .get();
+  if (mission === undefined) throw new SwarmDeniedError("mission-not-found", "Access denied");
+
+  const cmd = db.client
+    .select()
+    .from(swarmCommandsTable)
+    .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, commandId)))
+    .get();
+  if (cmd === undefined) {
+    throw new SwarmDomainError({
+      status: "invalid",
+      code: "command-not-found",
+      message: `Command "${commandId}" not found`,
+    });
+  }
+
+  // ACL: O and C see all; W/M/external see own unless owner/coordinator
+  const canSeeAll =
+    actor.kind === "owner" ||
+    actor.kind === "internal" ||
+    (actor.kind === "member" && actor.role === "coordinator");
+  if (!canSeeAll && cmd.actor !== actor.principalId) {
+    throw new SwarmDeniedError("command-access-denied", "Access denied");
+  }
+
+  return {
+    mission: missionId,
+    command: cmd.id,
+    kind: cmd.kind,
+    state: cmd.state as CommandState,
+    ...(cmd.resultJson !== null ? { result: JSON.parse(cmd.resultJson) } : {}),
+    resultRef: cmd.resultRef,
+    reason: cmd.reason,
+    fence: cmd.fence,
+    rev: mission.rev,
+  };
+}
+
+export function cancelPendingCommandsInTx(
+  tx: SwarmTx,
+  missionId: string,
+  memberName?: string,
+): number {
+  const conds = [
+    eq(swarmCommandsTable.m, missionId),
+    inArray(swarmCommandsTable.state, ["pending"]),
+  ];
+  if (memberName !== undefined) {
+    conds.push(eq(swarmCommandsTable.member, memberName));
+  }
+  const rows = tx
+    .select()
+    .from(swarmCommandsTable)
+    .where(and(...conds))
+    .all();
+  if (rows.length === 0) return 0;
+  tx.update(swarmCommandsTable)
+    .set({ state: "cancelled", reason: "cancelled" })
+    .where(and(...conds))
+    .run();
+  return rows.length;
+}

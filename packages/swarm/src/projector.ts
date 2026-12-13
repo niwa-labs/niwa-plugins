@@ -1,0 +1,981 @@
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import type { StoredRecord } from "@niwa-labs/core";
+import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
+import { makeSwarmId } from "./artifacts.ts";
+import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
+import { enqueueCommandInTx } from "./commands.ts";
+import {
+  WAKE_BUNDLE_MAX_BYTES,
+  WAKE_BUNDLE_MAX_POSTS,
+} from "./contracts.ts";
+import type { GenericWait, Goal, MemberState, MissionState } from "./contracts.ts";
+import {
+  swarmAssignmentsTable,
+  swarmDecisionsTable,
+  swarmFactsTable,
+  swarmGenerationsTable,
+  swarmInboxTable,
+  swarmMembersTable,
+  swarmMissionsTable,
+  swarmNodesTable,
+  swarmPostsTable,
+  swarmProjectionTable,
+  swarmRunsTable,
+  swarmSegmentsTable,
+} from "./db.ts";
+import { emitSwarmRecord } from "./events.ts";
+import { deriveAttentionItems } from "./monitor.ts";
+import {
+  SwarmChanged,
+  SwarmDecisionChanged,
+  SwarmMemberChanged,
+  SwarmRollup,
+  SwarmTelemetry,
+  SwarmWakeQueued,
+} from "./records.ts";
+
+/** Emit a compact `SwarmRollup` for Continuity anchor upsert and Studio overview (Section 3.5 & 3.8). */
+export function emitMissionRollupInTx(params: {
+  tx: SwarmTx;
+  db: PluginDb;
+  missionId: string;
+  actorId: string;
+  now: number;
+  parentRef?: string;
+}): void {
+  const { tx, db, missionId, actorId, now, parentRef } = params;
+  const mission = tx
+    .select()
+    .from(swarmMissionsTable)
+    .where(eq(swarmMissionsTable.id, missionId))
+    .get();
+  if (mission === undefined) return;
+
+  const goal = JSON.parse(mission.goal) as Goal;
+  const attention = deriveAttentionItems(db, missionId);
+  const evidenceRefs: string[] = [];
+  const nodes = tx
+    .select()
+    .from(swarmNodesTable)
+    .where(eq(swarmNodesTable.m, missionId))
+    .all()
+    .filter((n) => n.kind !== "coordination" && n.state === "accepted");
+  for (const n of nodes) {
+    const evs = JSON.parse(n.evidence) as Array<{ ref: string }>;
+    for (const e of evs) {
+      if (evidenceRefs.length < 16) evidenceRefs.push(e.ref);
+    }
+  }
+
+  tx.emit(SwarmRollup, {
+    v: 1,
+    mission: missionId,
+    rev: mission.rev,
+    at: now,
+    actorId,
+    epoch: mission.epoch,
+    anchor: `swarm:${missionId}`,
+    rootId: mission.rootId,
+    rootLabel: mission.rootLabel,
+    title: goal.title,
+    goal: goal.line ?? goal.details ?? goal.title,
+    attentionCount: attention.length,
+    ...(parentRef === undefined ? {} : { parentRef }),
+    ...(mission.summaryRef === null ? {} : { summaryRef: mission.summaryRef }),
+    ...(evidenceRefs.length > 0 ? { evidenceRefs } : {}),
+    state: mission.state as MissionState,
+  });
+}
+
+/**
+ * Deterministic journal projector (Section 3.1 & 3.6):
+ * - Maps every host session/operation/tool/request/run fact to its registered `(mission, member, generation)`
+ *   BEFORE any attribution; rejects unbound or foreign facts.
+ * - Persists `swarm_projection.journal_seq` atomically with state updates.
+ * - Tool-only deltas emit `SwarmTelemetry` WITHOUT waking the supervisor (`actionable: false`).
+ * - Settlements atomically rescan inbox and queue one coalesced wake (or mark waiting / pending switch).
+ */
+export class SwarmProjector {
+  private readonly api: PluginApi;
+  private readonly artifacts: SwarmArtifactRegistry;
+  private readonly now: () => number;
+  private readonly onTerminalLineage?: (missionId: string, reason: string) => void;
+
+  constructor(params: {
+    api: PluginApi;
+    artifacts: SwarmArtifactRegistry;
+    now: () => number;
+    onTerminalLineage?: (missionId: string, reason: string) => void;
+  }) {
+    this.api = params.api;
+    this.artifacts = params.artifacts;
+    this.now = params.now;
+    this.onTerminalLineage = params.onTerminalLineage;
+  }
+
+  /** Project a batch of committed journal records atomically in ascending seq order. */
+  projectRecords(records: readonly StoredRecord[]): void {
+    if (!this.api.db.open || records.length === 0) return;
+
+    const sorted = [...records].sort((a, b) => Number(a.seq) - Number(b.seq));
+    const terminalMissions: Array<{ missionId: string; reason: string }> = [];
+
+    this.api.db.transaction((tx) => {
+      const cursorRow = tx
+        .select()
+        .from(swarmProjectionTable)
+        .where(eq(swarmProjectionTable.source, "journal"))
+        .get();
+      let cursor = cursorRow?.journalSeq ?? 0;
+
+      for (const rec of sorted) {
+        const seq = Number(rec.seq);
+        if (seq <= cursor) continue;
+
+        // Ignore our own Swarm records to prevent recursive projection loops (Section 3.8)
+        if (rec.type.startsWith("swarm.")) {
+          cursor = seq;
+          continue;
+        }
+
+        const at = Number(rec.at) || this.now();
+        switch (rec.type) {
+          case "session.admission.changed":
+          case "session.operation.queued":
+            this.handleAdmissionRecord(tx, rec.type, rec.data as Record<string, unknown>, at);
+            break;
+          case "session.tool.delta":
+            this.handleToolDelta(tx, rec.data as Record<string, unknown>, at);
+            break;
+          case "session.turn.settled":
+          case "session.turn-ended":
+            this.handleTurnSettled(tx, rec.type, rec.data as Record<string, unknown>, at);
+            break;
+          case "session.operation.uncertain":
+            this.handleOperationUncertain(tx, rec.data as Record<string, unknown>, at);
+            break;
+          case "session.operation.cancelled":
+            this.handleOperationCancelled(tx, rec.data as Record<string, unknown>, at);
+            break;
+          case "request.answered":
+          case "request.cancelled":
+          case "request.expired":
+            this.handleRequestOutcome(tx, rec.type, rec.data as Record<string, unknown>, at);
+            break;
+          case "workflow.run.superseded":
+            this.handleRunSuperseded(tx, rec.data as Record<string, unknown>);
+            break;
+          case "workflow.run.finished": {
+            const term = this.handleRunFinished(tx, rec.data as Record<string, unknown>);
+            if (term !== null) terminalMissions.push(term);
+            break;
+          }
+        }
+        cursor = seq;
+      }
+
+      if (cursorRow === undefined) {
+        tx.insert(swarmProjectionTable)
+          .values({ source: "journal", journalSeq: cursor })
+          .run();
+      } else if (cursor > cursorRow.journalSeq) {
+        tx.update(swarmProjectionTable)
+          .set({ journalSeq: cursor })
+          .where(eq(swarmProjectionTable.source, "journal"))
+          .run();
+      }
+    });
+
+    for (const t of terminalMissions) {
+      this.onTerminalLineage?.(t.missionId, t.reason);
+    }
+  }
+
+  /** Replay any missed journal pages on boot starting from persisted `swarm_projection.journal_seq`. */
+  async replayMissed(): Promise<number> {
+    if (!this.api.db.open) return 0;
+    const reader = this.api.journal?.();
+    if (reader === undefined) return 0;
+    const cursorRow = this.api.db.client
+      .select()
+      .from(swarmProjectionTable)
+      .where(eq(swarmProjectionTable.source, "journal"))
+      .get();
+    let from = cursorRow?.journalSeq ?? 0;
+    let total = 0;
+
+    for (;;) {
+      const batch = reader.since(from as never, undefined, 200);
+      if (batch.length === 0) break;
+      this.projectRecords(batch);
+      total += batch.length;
+      const lastSeq = Number(batch[batch.length - 1]!.seq);
+      if (lastSeq <= from) break;
+      from = lastSeq;
+      if (batch.length < 200) break;
+    }
+    return total;
+  }
+
+  private lookupBindingByOpOrSession(
+    tx: SwarmTx,
+    op?: string,
+    sessionRef?: string,
+  ): {
+    mission: typeof swarmMissionsTable.$inferSelect;
+    member: typeof swarmMembersTable.$inferSelect;
+    generation: typeof swarmGenerationsTable.$inferSelect;
+    assignment?: typeof swarmAssignmentsTable.$inferSelect;
+  } | null {
+    // Prefer operation correlation first (handles settlements even before ack or session binding!)
+    if (op !== undefined) {
+      const assignment = tx
+        .select()
+        .from(swarmAssignmentsTable)
+        .where(eq(swarmAssignmentsTable.op, op))
+        .get();
+      if (assignment !== undefined) {
+        const mission = tx
+          .select()
+          .from(swarmMissionsTable)
+          .where(eq(swarmMissionsTable.id, assignment.m))
+          .get();
+        const member = tx
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, assignment.m), eq(swarmMembersTable.name, assignment.member)))
+          .get();
+        const generation = tx
+          .select()
+          .from(swarmGenerationsTable)
+          .where(
+            and(
+              eq(swarmGenerationsTable.m, assignment.m),
+              eq(swarmGenerationsTable.member, member?.id ?? ""),
+              eq(swarmGenerationsTable.gen, assignment.gen),
+            ),
+          )
+          .get();
+        if (mission !== undefined && member !== undefined && generation !== undefined) {
+          return { mission, member, generation, assignment };
+        }
+      }
+    }
+
+    if (sessionRef !== undefined) {
+      const generation = tx
+        .select()
+        .from(swarmGenerationsTable)
+        .where(eq(swarmGenerationsTable.session, sessionRef))
+        .get();
+      if (generation !== undefined && generation.isCurrent === 1) {
+        const mission = tx
+          .select()
+          .from(swarmMissionsTable)
+          .where(eq(swarmMissionsTable.id, generation.m))
+          .get();
+        const member = tx
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, generation.m), eq(swarmMembersTable.id, generation.member)))
+          .get();
+        if (mission !== undefined && member !== undefined) {
+          return { mission, member, generation };
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Handle generic host admission transitions (`SessionAdmissionChanged` / `SessionOperationQueued`).
+   * Surface ONLY opaque generic `operation-wait` to Swarm & Studio (ZERO pool/retry/countdown data!).
+   */
+  private handleAdmissionRecord(
+    tx: SwarmTx,
+    type: string,
+    data: Record<string, unknown>,
+    at: number,
+  ): void {
+    const op = typeof data.op === "string" ? data.op : undefined;
+    const session = typeof data.session === "string" ? data.session : undefined;
+    const bound = this.lookupBindingByOpOrSession(tx, op, session);
+    if (bound === null) return; // Foreign / unbound fact — ignore cleanly!
+    const { mission, member, generation } = bound;
+    if (member.gen !== generation.gen || member.state === "killed") return;
+
+    const rawState = type === "session.operation.queued" ? "queued" : String(data.state ?? "");
+    const prevState = member.state as MemberState;
+
+    if (rawState === "queued" || rawState === "retry_due" || rawState === "reserved") {
+      const genericWait: GenericWait = {
+        waiting: true,
+        kind: "operation-wait",
+        ...(op === undefined ? {} : { operation: op }),
+        since: at,
+        label: "Waiting on host operation",
+      };
+      if (prevState !== "operation-wait") {
+        tx.update(swarmMembersTable)
+          .set({ state: "operation-wait", wait: JSON.stringify(genericWait), rev: member.rev + 1 })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
+        emitSwarmRecord(
+          tx,
+          SwarmMemberChanged,
+          {
+            v: 1,
+            mission: mission.id,
+            rev: mission.rev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            member: member.name,
+            gen: member.gen,
+            from: prevState,
+            to: "operation-wait",
+          },
+          {
+            mission: mission.id,
+            rev: mission.rev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            sections: ["roster", "overview"],
+            entityIds: [`member:${member.name}`],
+            actionable: false,
+          },
+        );
+      }
+    } else if (rawState === "dispatching" || rawState === "running") {
+      if (prevState === "operation-wait" || prevState === "queued") {
+        tx.update(swarmMembersTable)
+          .set({ state: "working", wait: null, lastActive: at, rev: member.rev + 1 })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
+        emitSwarmRecord(
+          tx,
+          SwarmMemberChanged,
+          {
+            v: 1,
+            mission: mission.id,
+            rev: mission.rev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            member: member.name,
+            gen: member.gen,
+            from: prevState,
+            to: "working",
+          },
+          {
+            mission: mission.id,
+            rev: mission.rev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            sections: ["roster", "overview"],
+            entityIds: [`member:${member.name}`],
+            actionable: false,
+          },
+        );
+      }
+    }
+  }
+
+  /**
+   * Project sanitized `SessionToolDelta` into `swarm_facts` + `swarm_segments` (Section 3.6).
+   * Emits `SwarmTelemetry` only — NEVER spins the supervisor workflow (`actionable: false`).
+   */
+  private handleToolDelta(tx: SwarmTx, data: Record<string, unknown>, at: number): void {
+    const op = typeof data.op === "string" ? data.op : undefined;
+    const session = typeof data.session === "string" ? data.session : undefined;
+    const bound = this.lookupBindingByOpOrSession(tx, op, session);
+    if (bound === null) return;
+    const { mission, member, generation, assignment } = bound;
+    if (member.gen !== generation.gen) return;
+
+    const attempt = typeof data.attempt === "number" && data.attempt > 0 ? data.attempt : 1;
+    const opKey = op ?? `sess:${session}:${at}`;
+    const nodeId = assignment?.node ?? `__coord:${member.name}`;
+    const segId = `seg:${opKey}:a${attempt}`;
+
+    const rawCoverage = String(data.coverage ?? "none");
+    const coverage =
+      rawCoverage === "full"
+        ? "exact"
+        : rawCoverage === "turn-only"
+          ? "turn-fallback"
+          : rawCoverage === "partial"
+            ? "turn-fallback"
+            : "lower-bound";
+
+    const rounds = Array.isArray(data.rounds) ? (data.rounds as Array<{ roundId: string; ordinal?: number; final?: boolean }>) : [];
+    const entries = Array.isArray(data.entries) ? (data.entries as Array<{ callId: string; roundId?: string; tool: string; started: number; ended?: number; status: string }>) : [];
+
+    // Ensure realized segment exists (linking sequential predecessor segment for same member!)
+    let seg = tx
+      .select()
+      .from(swarmSegmentsTable)
+      .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.id, segId)))
+      .get();
+
+    if (seg === undefined) {
+      const priorSegs = tx
+        .select()
+        .from(swarmSegmentsTable)
+        .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.member, member.name)))
+        .orderBy(asc(swarmSegmentsTable.started))
+        .all();
+      const lastPred = priorSegs.at(-1)?.id;
+      const preds = lastPred !== undefined ? [lastPred] : [];
+      tx.insert(swarmSegmentsTable)
+        .values({
+          m: mission.id,
+          id: segId,
+          node: nodeId,
+          op: opKey,
+          attempt,
+          member: member.name,
+          gen: generation.gen,
+          predecessors: JSON.stringify(preds),
+          started: at,
+          ended: null,
+          rounds: 0,
+          calls: 0,
+          turns: 1,
+          coverage,
+        })
+        .run();
+      seg = tx
+        .select()
+        .from(swarmSegmentsTable)
+        .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.id, segId)))
+        .get()!;
+    }
+
+    let addedRounds = 0;
+    let addedCalls = 0;
+    let updatedToolStatus = false;
+
+    for (const r of rounds) {
+      if (typeof r.roundId !== "string" || r.roundId.length === 0) continue;
+      const existing = tx
+        .select()
+        .from(swarmFactsTable)
+        .where(
+          and(
+            eq(swarmFactsTable.m, mission.id),
+            eq(swarmFactsTable.op, opKey),
+            eq(swarmFactsTable.attempt, attempt),
+            eq(swarmFactsTable.kind, "round"),
+            eq(swarmFactsTable.sourceKey, r.roundId),
+          ),
+        )
+        .get();
+      if (existing === undefined) {
+        tx.insert(swarmFactsTable)
+          .values({
+            m: mission.id,
+            op: opKey,
+            attempt,
+            kind: "round",
+            sourceKey: r.roundId,
+            segment: segId,
+            payload: JSON.stringify({ ordinal: r.ordinal ?? 0, final: r.final === true }),
+          })
+          .run();
+        addedRounds += 1;
+      }
+    }
+
+    for (const e of entries) {
+      if (typeof e.callId !== "string" || e.callId.length === 0) continue;
+      const existing = tx
+        .select()
+        .from(swarmFactsTable)
+        .where(
+          and(
+            eq(swarmFactsTable.m, mission.id),
+            eq(swarmFactsTable.op, opKey),
+            eq(swarmFactsTable.attempt, attempt),
+            eq(swarmFactsTable.kind, "tool-call"),
+            eq(swarmFactsTable.sourceKey, e.callId),
+          ),
+        )
+        .get();
+      const nextPayload = JSON.stringify({
+        tool: e.tool,
+        status: e.status,
+        roundId: e.roundId ?? null,
+        started: typeof e.started === "number" ? e.started : at,
+        ended: typeof e.ended === "number" ? e.ended : null,
+      });
+      if (existing === undefined) {
+        tx.insert(swarmFactsTable)
+          .values({
+            m: mission.id,
+            op: opKey,
+            attempt,
+            kind: "tool-call",
+            sourceKey: e.callId,
+            segment: segId,
+            payload: nextPayload,
+          })
+          .run();
+        addedCalls += 1;
+      } else if (existing.payload !== nextPayload) {
+        tx.update(swarmFactsTable)
+          .set({ payload: nextPayload })
+          .where(
+            and(
+              eq(swarmFactsTable.m, mission.id),
+              eq(swarmFactsTable.op, opKey),
+              eq(swarmFactsTable.attempt, attempt),
+              eq(swarmFactsTable.kind, "tool-call"),
+              eq(swarmFactsTable.sourceKey, e.callId),
+            ),
+          )
+          .run();
+        updatedToolStatus = true;
+      }
+    }
+
+    if (addedRounds > 0 || addedCalls > 0 || updatedToolStatus || seg.coverage !== coverage) {
+      tx.update(swarmSegmentsTable)
+        .set({
+          rounds: seg.rounds + addedRounds,
+          calls: seg.calls + addedCalls,
+          coverage,
+        })
+        .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.id, segId)))
+        .run();
+
+      tx.update(swarmMembersTable)
+        .set({ lastActive: at })
+        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+        .run();
+
+      tx.emit(SwarmTelemetry, {
+        v: 1,
+        mission: mission.id,
+        rev: mission.rev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        planRev: mission.planRev,
+        throughSeq: mission.boardSeq,
+        coverage: coverage as "exact" | "turn-fallback" | "lower-bound" | "none",
+        dirtyIds: [nodeId, `member:${member.name}`],
+      });
+    }
+  }
+
+  /**
+   * Handle terminal turn settlement (`SessionTurnSettled` / `SessionTurnEnded`):
+   * Atomically rescans member inbox; if unread qualifying posts arrived during turn,
+   * queues one coalesced wake command, otherwise transitions member to `waiting` (or `switching` if self-switch pending).
+   */
+  private handleTurnSettled(
+    tx: SwarmTx,
+    _type: string,
+    data: Record<string, unknown>,
+    at: number,
+  ): void {
+    const op = typeof data.operation === "string" ? data.operation : undefined;
+    const session = typeof data.session === "string" ? data.session : undefined;
+    const bound = this.lookupBindingByOpOrSession(tx, op, session);
+    if (bound === null) return;
+    const { mission, member, generation, assignment } = bound;
+    if (member.gen !== generation.gen || member.state === "killed") return;
+
+    // Close active assignment & realized segment
+    if (assignment !== undefined && (assignment.state === "queued" || assignment.state === "running")) {
+      tx.update(swarmAssignmentsTable)
+        .set({ state: "settled", ended: at })
+        .where(
+          and(
+            eq(swarmAssignmentsTable.m, mission.id),
+            eq(swarmAssignmentsTable.node, assignment.node),
+            eq(swarmAssignmentsTable.attempt, assignment.attempt),
+          ),
+        )
+        .run();
+    }
+
+    if (op !== undefined) {
+      tx.update(swarmSegmentsTable)
+        .set({ ended: at })
+        .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.op, op), isNull(swarmSegmentsTable.ended)))
+        .run();
+    }
+
+    const prevState = member.state as MemberState;
+    const mPolicy = JSON.parse(member.policy) as {
+      waitMode?: "mentions" | "all";
+      pendingSwitchCommand?: string;
+    };
+
+    // Check if member requested a deferred self model-switch while working (Section 3.5)
+    if (mPolicy.pendingSwitchCommand !== undefined) {
+      tx.update(swarmMembersTable)
+        .set({ state: "switching", wait: null, lastActive: at, rev: member.rev + 1 })
+        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+        .run();
+      emitSwarmRecord(
+        tx,
+        SwarmMemberChanged,
+        {
+          v: 1,
+          mission: mission.id,
+          rev: mission.rev,
+          at,
+          actorId: "handler:swarm/projector",
+          epoch: mission.epoch,
+          member: member.name,
+          gen: member.gen,
+          from: prevState,
+          to: "switching",
+          reason: "Executing deferred self model switch at settled boundary",
+        },
+        {
+          mission: mission.id,
+          rev: mission.rev,
+          at,
+          actorId: "handler:swarm/projector",
+          epoch: mission.epoch,
+          sections: ["roster"],
+          entityIds: [`member:${member.name}`],
+          actionable: true,
+        },
+      );
+      return;
+    }
+
+    // Atomically rescan pending inbox to close settlement-vs-post race (Section 3.3)
+    const pending = tx
+      .select()
+      .from(swarmInboxTable)
+      .where(
+        and(
+          eq(swarmInboxTable.m, mission.id),
+          eq(swarmInboxTable.member, member.name),
+          eq(swarmInboxTable.state, "pending"),
+        ),
+      )
+      .orderBy(asc(swarmInboxTable.seq))
+      .all();
+
+    if (mission.state === "running" && pending.length > 0) {
+      const seqs = pending.slice(0, WAKE_BUNDLE_MAX_POSTS).map((p) => p.seq);
+      const wakeOp = makeSwarmId("op_wake");
+      const cmd = enqueueCommandInTx({
+        tx,
+        artifacts: this.artifacts,
+        missionId: mission.id,
+        actor: { kind: "internal", principalId: "handler:swarm/projector", badge: "system" },
+        key: `wake:${member.name}:g${member.gen}:${seqs[0]}-${seqs[seqs.length - 1]}`,
+        kind: "wake",
+        member: member.name,
+        gen: member.gen,
+        payload: {
+          memberId: member.id,
+          memberName: member.name,
+          session: generation.session,
+          seqs,
+          wakeOp,
+          maxBytes: WAKE_BUNDLE_MAX_BYTES,
+        },
+        now: at,
+        sections: ["roster", "board"],
+        entityIds: [`member:${member.name}`],
+      });
+
+      tx.update(swarmInboxTable)
+        .set({ state: "claimed", op: wakeOp })
+        .where(
+          and(
+            eq(swarmInboxTable.m, mission.id),
+            eq(swarmInboxTable.member, member.name),
+            inArray(swarmInboxTable.seq, seqs),
+          ),
+        )
+        .run();
+
+      tx.update(swarmMembersTable)
+        .set({ state: "queued", wait: null, lastActive: at, rev: member.rev + 1 })
+        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+        .run();
+
+      tx.emit(SwarmWakeQueued, {
+        v: 1,
+        mission: mission.id,
+        rev: cmd.rev,
+        at,
+        actorId: "handler:swarm/projector",
+        commandId: cmd.command,
+        epoch: mission.epoch,
+        member: member.name,
+        gen: member.gen,
+        op: wakeOp,
+        seqs,
+      });
+      return;
+    }
+
+    // No unread messages -> mark member cleanly waiting (0 tokens consumed!)
+    tx.update(swarmMembersTable)
+      .set({ state: "waiting", wait: null, lastActive: at, rev: member.rev + 1 })
+      .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+      .run();
+
+    emitSwarmRecord(
+      tx,
+      SwarmMemberChanged,
+      {
+        v: 1,
+        mission: mission.id,
+        rev: mission.rev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        member: member.name,
+        gen: member.gen,
+        from: prevState,
+        to: "waiting",
+      },
+      {
+        mission: mission.id,
+        rev: mission.rev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        sections: ["roster", "overview"],
+        entityIds: [`member:${member.name}`],
+        actionable: false,
+      },
+    );
+  }
+
+  private handleOperationUncertain(tx: SwarmTx, data: Record<string, unknown>, at: number): void {
+    const op = typeof data.op === "string" ? data.op : undefined;
+    const session = typeof data.session === "string" ? data.session : undefined;
+    const bound = this.lookupBindingByOpOrSession(tx, op, session);
+    if (bound === null) return;
+    const { mission, member, generation } = bound;
+    if (member.gen !== generation.gen || member.state === "killed") return;
+
+    const prevState = member.state as MemberState;
+    const reason = typeof data.reason === "string" ? data.reason : "Uncertain operation delivery requires owner reconciliation";
+    tx.update(swarmMembersTable)
+      .set({ state: "blocked", reason, rev: member.rev + 1 })
+      .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+      .run();
+    emitSwarmRecord(
+      tx,
+      SwarmMemberChanged,
+      {
+        v: 1,
+        mission: mission.id,
+        rev: mission.rev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        member: member.name,
+        gen: member.gen,
+        from: prevState,
+        to: "blocked",
+        reason,
+      },
+      {
+        mission: mission.id,
+        rev: mission.rev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        sections: ["roster", "overview"],
+        entityIds: [`member:${member.name}`],
+        actionable: true,
+      },
+    );
+  }
+
+  private handleOperationCancelled(tx: SwarmTx, data: Record<string, unknown>, at: number): void {
+    const op = typeof data.op === "string" ? data.op : undefined;
+    const session = typeof data.session === "string" ? data.session : undefined;
+    const bound = this.lookupBindingByOpOrSession(tx, op, session);
+    if (bound === null) return;
+    const { mission, member, generation, assignment } = bound;
+    if (assignment !== undefined) {
+      tx.update(swarmAssignmentsTable)
+        .set({ state: "cancelled", ended: at })
+        .where(
+          and(
+            eq(swarmAssignmentsTable.m, mission.id),
+            eq(swarmAssignmentsTable.node, assignment.node),
+            eq(swarmAssignmentsTable.attempt, assignment.attempt),
+          ),
+        )
+        .run();
+    }
+    if (member.gen === generation.gen && member.state !== "killed" && member.state !== "retiring") {
+      tx.update(swarmMembersTable)
+        .set({ state: "waiting", wait: null, rev: member.rev + 1 })
+        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+        .run();
+    }
+  }
+
+  private handleRequestOutcome(
+    tx: SwarmTx,
+    type: string,
+    data: Record<string, unknown>,
+    at: number,
+  ): void {
+    const reqId = typeof data.id === "string" ? data.id : undefined;
+    if (reqId === undefined) return;
+    const dec = tx
+      .select()
+      .from(swarmDecisionsTable)
+      .where(eq(swarmDecisionsTable.request, reqId))
+      .get();
+    if (dec === undefined) return;
+    const mission = tx
+      .select()
+      .from(swarmMissionsTable)
+      .where(eq(swarmMissionsTable.id, dec.m))
+      .get();
+    if (mission === undefined) return;
+
+    const nextState: "answered" | "cancelled" | "expired" =
+      type === "request.answered"
+        ? "answered"
+        : type === "request.cancelled"
+          ? "cancelled"
+          : "expired";
+
+    let answerRef: string | null = null;
+    let answerJson: string | null = null;
+    if (type === "request.answered" && data.answer !== undefined) {
+      answerJson = JSON.stringify(data.answer);
+      const art = this.artifacts.storeTextInTx(tx, {
+        mission: mission.id,
+        owner: "owner",
+        rootId: mission.rootId,
+        purpose: "evidence",
+        text: answerJson,
+        mime: "application/json",
+        now: at,
+      });
+      answerRef = art.ref;
+    }
+
+    tx.update(swarmDecisionsTable)
+      .set({ state: nextState, answerRef, answerJson })
+      .where(and(eq(swarmDecisionsTable.m, mission.id), eq(swarmDecisionsTable.id, dec.id)))
+      .run();
+
+    // Unblock node waiting on this decision
+    if (dec.node !== null && nextState === "answered") {
+      tx.update(swarmNodesTable)
+        .set({ state: "ready" })
+        .where(
+          and(
+            eq(swarmNodesTable.m, mission.id),
+            eq(swarmNodesTable.id, dec.node),
+            eq(swarmNodesTable.state, "blocked"),
+          ),
+        )
+        .run();
+    }
+
+    const nextRev = mission.rev + 1;
+    tx.update(swarmMissionsTable)
+      .set({ rev: nextRev, updated: at, lastActivityAt: at })
+      .where(eq(swarmMissionsTable.id, mission.id))
+      .run();
+
+    emitSwarmRecord(
+      tx,
+      SwarmDecisionChanged,
+      {
+        v: 1,
+        mission: mission.id,
+        rev: nextRev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        id: dec.id,
+        request: reqId,
+        state: nextState,
+      },
+      {
+        mission: mission.id,
+        rev: nextRev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        sections: ["decisions", "overview"],
+        entityIds: [`decision:${dec.id}`],
+        actionable: true,
+      },
+    );
+  }
+
+  private handleRunSuperseded(tx: SwarmTx, data: Record<string, unknown>): void {
+    const oldRun = typeof data.run === "string" ? data.run : undefined;
+    const byRun = typeof data.by === "string" ? data.by : undefined;
+    if (oldRun === undefined || byRun === undefined) return;
+    const runRow = tx
+      .select()
+      .from(swarmRunsTable)
+      .where(eq(swarmRunsTable.run, oldRun))
+      .get();
+    if (runRow === undefined) return;
+    tx.update(swarmRunsTable)
+      .set({ state: "superseded" })
+      .where(and(eq(swarmRunsTable.m, runRow.m), eq(swarmRunsTable.epoch, runRow.epoch)))
+      .run();
+  }
+
+  private handleRunFinished(
+    tx: SwarmTx,
+    data: Record<string, unknown>,
+  ): { missionId: string; reason: string } | null {
+    const runId = typeof data.run === "string" ? data.run : undefined;
+    if (runId === undefined) return null;
+    const runRow = tx
+      .select()
+      .from(swarmRunsTable)
+      .where(eq(swarmRunsTable.run, runId))
+      .get();
+    if (runRow === undefined) return null;
+
+    const outcome = data.outcome as { status?: string } | string | undefined;
+    const status = typeof outcome === "string" ? outcome : outcome?.status ?? "unknown";
+    if (status === "continued" || runRow.state === "superseded") {
+      // Rotation handoff to successor — NEVER run cleanup!
+      return null;
+    }
+
+    tx.update(swarmRunsTable)
+      .set({ state: status })
+      .where(and(eq(swarmRunsTable.m, runRow.m), eq(swarmRunsTable.epoch, runRow.epoch)))
+      .run();
+
+    const mission = tx
+      .select()
+      .from(swarmMissionsTable)
+      .where(eq(swarmMissionsTable.id, runRow.m))
+      .get();
+    if (mission === undefined) return null;
+    if (mission.run !== runId) return null;
+    if (mission.state === "completed" || mission.state === "cancelled" || mission.state === "failed") {
+      return null;
+    }
+    return { missionId: mission.id, reason: `Supervisor run ended (${status})` };
+  }
+}
+
+/** Suppress unused import check if needed. */
+export const _PROJECTOR_VERSION = 1;

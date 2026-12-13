@@ -23,6 +23,7 @@
     "@niwa-labs/cockpit-sdk": "link:../niwa/packages/cockpit-sdk",
     "@niwa-labs/core": "link:../niwa/packages/core",
     "@niwa-labs/digest": "link:../niwa/packages/digest",
+    "@niwa-labs/flow": "link:../niwa/packages/flow",
     "@niwa-labs/git": "link:../niwa/packages/git",
     "@niwa-labs/harness": "link:../niwa/packages/harness",
     "@niwa-labs/history": "link:../niwa/packages/history",

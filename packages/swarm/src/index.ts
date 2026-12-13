@@ -1,0 +1,2753 @@
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { and, asc, desc, eq, gt, isNull } from "drizzle-orm";
+import { action } from "@niwa-labs/core";
+import type { Action, ActionContext, Caller, StoredRecord } from "@niwa-labs/core";
+import { gitRootResolve } from "@niwa-labs/git/records";
+import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
+import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/plugin";
+import { harnessList } from "@niwa-labs/sessions/records";
+import { workflowStart } from "@niwa-labs/workflow/records";
+
+import { authorizeVerb, ensureMissionExists, resolveSwarmActor } from "./acl.ts";
+import type { SwarmActor } from "./acl.ts";
+import {
+  ExternalWaitInputSchema,
+  MemberWaitInputSchema,
+  swarmAck,
+  swarmActivity,
+  swarmAdd,
+  swarmArtifactImport,
+  swarmArtifactRead,
+  swarmBind,
+  swarmBuild,
+  swarmCancel,
+  swarmCapture,
+  swarmChanges,
+  swarmChannel,
+  swarmCheckpoint,
+  swarmCleanup,
+  swarmCommandGet,
+  swarmDecision,
+  swarmDrain,
+  swarmEdit,
+  swarmEvidence,
+  swarmFinish,
+  swarmInterrupt,
+  swarmKill,
+  swarmLand,
+  swarmLaunch,
+  swarmList,
+  swarmMetrics,
+  swarmModel,
+  swarmModels,
+  swarmPause,
+  swarmPlanGet,
+  swarmPlanPatch,
+  swarmPost,
+  swarmPreflight,
+  swarmPresets,
+  swarmRead,
+  swarmReel,
+  swarmResume,
+  swarmSnapshot,
+  swarmStatus,
+  swarmSteer,
+  swarmThread,
+  swarmTick,
+  swarmTitle,
+  swarmWait,
+  swarmWorkReport,
+} from "./actions.ts";
+import { SwarmArtifactRegistry, makeSwarmId, sha256Hex, verifyImageSignature } from "./artifacts.ts";
+import {
+  buildMemberView,
+  executeMemberWait,
+  handleChannelOp,
+  makePostInTx,
+  readBoard,
+} from "./board.ts";
+import { BuildProfileRegistry, executeControlledBuild } from "./build-broker.ts";
+import type { BuildProfile, BuildTemplate } from "./build-broker.ts";
+import { runMissionCleanup } from "./cleanup.ts";
+import {
+  ackCommandInTx,
+  claimCommandsInTx,
+  enqueueCommandInTx,
+  getCommandView,
+} from "./commands.ts";
+import {
+  DEFAULT_PAGE_LIMIT,
+  MAX_PAGE_LIMIT,
+  MONITOR_TICK_MS,
+  SUPERVISOR_ROTATE_BYTES,
+  SUPERVISOR_ROTATE_COMMANDS,
+  SWARM_BUILTIN_WORKFLOW_NAME,
+  SwarmDeniedError,
+  SwarmDomainError,
+  TERMINAL_MISSION_STATES,
+  openBoardPath,
+} from "./contracts.ts";
+import type {
+  CatalogModel,
+  Goal,
+  GoalInput,
+  MissionState,
+  ModelSpec,
+  PresetView,
+  RootPin,
+  WorkspaceMode,
+} from "./contracts.ts";
+import {
+  swarmAssignmentsTable,
+  swarmCapturesTable,
+  swarmChannelsTable,
+  swarmCommandsTable,
+  swarmDecisionsTable,
+  swarmGenerationsTable,
+  swarmInboxTable,
+  swarmLaunchKeysTable,
+  swarmMembersTable,
+  swarmMissionsTable,
+  swarmNodesTable,
+  swarmPlansTable,
+  swarmProjectionTable,
+  swarmRunsTable,
+  swarmSubscriptionsTable,
+  swarmWorkspacesTable,
+} from "./db.ts";
+import { executeRestrictedEdit } from "./edit-broker.ts";
+import { SwarmWaitBus, emitSwarmRecord } from "./events.ts";
+import { canonicalDigest, grantExternalAccess, revokeExternalAccess } from "./external.ts";
+import { ExternalWaitTracker, executeExternalWait } from "./external-wait.ts";
+import { applyPlanPatchInTx, checkFinishGates, getPlanView, reportWorkInTx } from "./graph.ts";
+import { computeMetricsSnapshot } from "./metrics.ts";
+import { SWARM_MIGRATIONS } from "./migrations.ts";
+import {
+  buildMissionRow,
+  buildMissionSnapshot,
+  listActivityView,
+  listEvidenceView,
+  listMissions,
+  listReelView,
+  listThreadDetail,
+} from "./mission-list.ts";
+import { runDeterministicMonitorTickInTx } from "./monitor.ts";
+import { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
+import {
+  SWARM_TYPES,
+  SwarmBound,
+  SwarmCaptured,
+  SwarmCheckpointed,
+  SwarmCreated,
+  SwarmDecisionChanged,
+  SwarmStateChanged,
+} from "./records.ts";
+import {
+  DEFAULT_MISSION_POLICY,
+  addMembersInTx,
+  commitGenerationSwitchInTx,
+  finalizeKillInTx,
+  requestKillInTx,
+  requestModelSwitchInTx,
+} from "./roster.ts";
+import type { MissionPolicy } from "./roster.ts";
+import { captureDirectoryManifest, createWorkspaceInTx } from "./workspace.ts";
+
+export * from "./records.ts";
+export * from "./db.ts";
+export { SWARM_MIGRATIONS } from "./migrations.ts";
+export { BuildProfileRegistry, executeControlledBuild } from "./build-broker.ts";
+export type { BuildProfile, BuildTemplate } from "./build-broker.ts";
+export { grantExternalAccess, revokeExternalAccess } from "./external.ts";
+export { computeRealizedCpm, computeMetricsSnapshot } from "./metrics.ts";
+export { findCircularWaits, runDeterministicMonitorTickInTx, deriveAttentionItems } from "./monitor.ts";
+export { parseBoardTokens } from "./board.ts";
+export {
+  normalizeOwnedPath,
+  prefixesOverlap,
+  pathCoveredByPrefix,
+  assertNoSymlinkEscape,
+  captureDirectoryManifest,
+  auditManifestDiff,
+  reserveOwnershipClaimsInTx,
+  releaseOwnershipClaimsInTx,
+} from "./workspace.ts";
+export { executeRestrictedEdit, EMPTY_FILE_DIGEST } from "./edit-broker.ts";
+export { hasCycle } from "./graph.ts";
+export { runMissionCleanup } from "./cleanup.ts";
+export { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
+
+export interface ResolvedRootInfo {
+  readonly id: string;
+  readonly rev: number;
+  readonly label: string;
+  readonly local: string;
+  readonly base: string;
+  readonly remote?: string | null;
+}
+
+export interface PresetDefinition extends PresetView {
+  readonly policy: Partial<MissionPolicy>;
+}
+
+export interface SwarmOptions {
+  /** Approved presets exposed by `swarm.presets`, `swarm.preflight`, and `swarm.launch`. */
+  readonly presets?: readonly PresetDefinition[];
+  /** Approved host build profiles for mandatory 3A `swarm.build` execution. */
+  readonly buildProfiles?: readonly BuildProfile[];
+  /** Approved model catalog (capabilities only; zero subscription pool metadata). */
+  readonly catalog?: readonly CatalogModel[];
+  /** Optional root resolver override (defaults to `git.root.resolve`). */
+  readonly resolveRoot?: (pin: RootPin, ctx: ActionContext) => Promise<ResolvedRootInfo>;
+  /** Optional app file bytes loader for `swarm.artifact.import`. */
+  readonly readAppFile?: (appFileId: string, owner: string) => Promise<Uint8Array | undefined>;
+  /** Optional build command runner override for deterministic tests. */
+  readonly buildRunner?: (opts: {
+    argv: readonly string[];
+    cwd: string;
+    env: Record<string, string>;
+    timeoutMs: number;
+  }) => Promise<{ exit: number; output: string }>;
+  /** Whether to offer the built-in `swarm-supervisor` workflow to `@niwa-labs/workflow` (default true). */
+  readonly registerBuiltinWorkflow?: boolean;
+  /** Whether `swarm.launch` should attempt to start the supervisor workflow run (default true when workflow is present). */
+  readonly autoStartSupervisor?: boolean;
+}
+
+const DEFAULT_PRESETS: readonly PresetDefinition[] = [
+  {
+    id: "standard",
+    title: "Standard Engineering Swarm",
+    description: "Coordinator plus vertical-slice workers with independent cross-review and 3A ownership controls.",
+    workspaceMode: "inherit",
+    requireIndependentReview: true,
+    maxLiveMembers: 32,
+    maxDepth: 2,
+    policy: {
+      defaultWorkspaceMode: "inherit",
+      requireIndependentReview: true,
+      maxLiveMembers: 32,
+      maxDepth: 2,
+    },
+  },
+  {
+    id: "isolated-branches",
+    title: "Branch-Isolated Swarm",
+    description: "Dedicated linked Git worktrees per author with pinned lifecycle and reviewed landing.",
+    workspaceMode: "branch",
+    requireIndependentReview: true,
+    maxLiveMembers: 16,
+    maxDepth: 2,
+    policy: {
+      defaultWorkspaceMode: "branch",
+      requireIndependentReview: true,
+      maxLiveMembers: 16,
+      maxDepth: 2,
+    },
+  },
+  {
+    id: "review-audit",
+    title: "Read-Only Audit Swarm",
+    description: "Parallel read-only scouts synthesizing a cited architecture or security dossier.",
+    workspaceMode: "inherit",
+    requireIndependentReview: true,
+    maxLiveMembers: 16,
+    maxDepth: 1,
+    policy: {
+      defaultWorkspaceMode: "inherit",
+      requireIndependentReview: true,
+      maxLiveMembers: 16,
+      maxDepth: 1,
+    },
+  },
+];
+
+const DEFAULT_CATALOG: readonly CatalogModel[] = [
+  {
+    harness: "default",
+    model: "default",
+    displayName: "Default Configured Model",
+    efforts: ["low", "medium", "high"],
+    supportsMcp: true,
+    supportsResume: true,
+    supportsLiveSteer: false,
+    recommendedRoles: ["coordinator", "worker", "verifier"],
+  },
+];
+
+function normalizeGoal(input: GoalInput | undefined, fallback?: Goal): Goal {
+  if (input === undefined) {
+    if (fallback !== undefined) return fallback;
+    throw new SwarmDomainError({
+      status: "invalid",
+      code: "missing-goal",
+      message: "Mission launch requires a goal, goalRef, or preset with a defaultGoal",
+    });
+  }
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    const firstLine = trimmed.split(/\r?\n/, 1)[0]!.slice(0, 160);
+    return {
+      title: firstLine.length > 0 ? firstLine : "Swarm mission",
+      line: trimmed.length <= 240 ? trimmed : `${trimmed.slice(0, 237)}...`,
+      details: trimmed,
+    };
+  }
+  return {
+    title: input.title.trim(),
+    ...(input.line === undefined ? {} : { line: input.line.trim() }),
+    ...(input.details === undefined ? {} : { details: input.details }),
+  };
+}
+
+function requireDb(api: PluginApi): PluginDb {
+  if (!api.db.open) {
+    throw new SwarmDomainError({
+      status: "unavailable",
+      code: "db-closed",
+      message: "Swarm database is not open",
+    });
+  }
+  return api.db;
+}
+
+export function swarm(options: SwarmOptions = {}): Plugin {
+  return plugin(
+    "swarm",
+    (api) => {
+      api.db.migrate(SWARM_MIGRATIONS);
+      api.declare(...SWARM_TYPES);
+
+      api.offer(SCRIPT_PACKAGE, {
+        name: "@niwa-labs/swarm",
+        root: fileURLToPath(new URL("..", import.meta.url)),
+      });
+
+      if (options.registerBuiltinWorkflow !== false) {
+        api.offer(BUILTIN_WORKFLOW, {
+          name: SWARM_BUILTIN_WORKFLOW_NAME,
+          file: fileURLToPath(new URL("./workflows/swarm-supervisor.ts", import.meta.url)),
+          description: "Deterministic mission supervisor for one independent Niwa Swarm conversation",
+        });
+      }
+
+      const presets = options.presets ?? DEFAULT_PRESETS;
+      const presetsById = new Map(presets.map((p) => [p.id, p]));
+      const buildProfiles = new BuildProfileRegistry(options.buildProfiles ?? []);
+      const artifacts = new SwarmArtifactRegistry(api.artifacts);
+      const waitBus = new SwarmWaitBus();
+      const waitTracker = new ExternalWaitTracker();
+
+      let clock: () => number = Date.now;
+      const now = () => clock();
+
+      const projector = new SwarmProjector({
+        api,
+        artifacts,
+        now,
+        onTerminalLineage(missionId, reason) {
+          void runMissionCleanup({
+            api,
+            artifacts,
+            missionId,
+            targetOutcome: "cancelled",
+            reason,
+            actorId: "handler:swarm/cleanup",
+            now,
+          }).catch(() => {});
+        },
+      });
+
+      const resolveRootPin = async (pin: RootPin, ctx: ActionContext): Promise<ResolvedRootInfo> => {
+        if (options.resolveRoot !== undefined) {
+          return options.resolveRoot(pin, ctx);
+        }
+        const resolved = await ctx.step(gitRootResolve, {
+          id: pin.id as never,
+          rev: pin.rev as never,
+        });
+        return {
+          id: String(resolved.root.id),
+          rev: Number(resolved.root.rev),
+          label: resolved.root.name ?? String(resolved.root.id),
+          local: resolved.local,
+          base: resolved.root.base ?? "main",
+          remote: resolved.root.remote
+            ? `${resolved.root.remote.host}/${resolved.root.remote.path}`
+            : null,
+        };
+      };
+
+      const loadCatalog = async (ctx: ActionContext): Promise<CatalogModel[]> => {
+        if (options.catalog !== undefined) return [...options.catalog];
+        try {
+          const listed = await ctx.step(harnessList, { limit: 100 });
+          if (listed.items.length > 0) {
+            return listed.items.map((h) => ({
+              harness: String(h.name),
+              model: h.model ?? "default",
+              displayName: `${String(h.name)}${h.model ? ` (${h.model})` : ""}`,
+              efforts: h.effort ? [h.effort] : ["low", "medium", "high"],
+              supportsMcp: true,
+              supportsResume: true,
+              supportsLiveSteer: false,
+              recommendedRoles: ["coordinator", "worker", "verifier"] as const,
+            }));
+          }
+        } catch {
+          // Fallback to static default catalog when harness.list is absent in unit tests
+        }
+        return [...DEFAULT_CATALOG];
+      };
+
+      const resolveAndAuthorize = (
+        ctx: ActionContext,
+        verb: Parameters<typeof authorizeVerb>[2],
+        opts?: { mission?: string; channel?: string; allowSupervisorUnboundRun?: boolean },
+      ): { db: PluginDb; actor: SwarmActor; missionId: string } => {
+        const db = requireDb(api);
+        const actor = resolveSwarmActor(db, ctx.caller, {
+          mission: opts?.mission,
+          allowSupervisorUnboundRun: opts?.allowSupervisorUnboundRun,
+        });
+        const missionId = authorizeVerb(db, actor, verb, {
+          mission: opts?.mission,
+          channel: opts?.channel,
+          now: now(),
+        });
+        return { db, actor, missionId };
+      };
+
+      // --- Service lifecycle: commit observer + boot replay + orphan cleanup ---
+      api.service((ctx) => {
+        clock = () => ctx.now();
+        const unsub = api.onCommit((records: readonly StoredRecord[]) => {
+          waitBus.handleCommittedRecords(records);
+          projector.projectRecords(records);
+        });
+        void projector.replayMissed().catch(() => {});
+        return () => {
+          unsub();
+        };
+      });
+
+      // --- Register all 44 Swarm actions ---
+      const actions: Action<any, any>[] = [
+        // 1. swarm.presets
+        action(swarmPresets, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            resolveAndAuthorize(ctx, "presets");
+            const filtered = input.profile
+              ? presets.filter((p) => p.id === input.profile)
+              : presets;
+            return {
+              items: filtered.map(({ policy: _p, ...view }) => view),
+            };
+          },
+        }),
+
+        // 2. swarm.preflight
+        action(swarmPreflight, {
+          effect: "read",
+          recovery: "repeat",
+          async run(input, ctx) {
+            resolveAndAuthorize(ctx, "preflight");
+            const resolved = await resolveRootPin(input.rootPin, ctx);
+            const models = await loadCatalog(ctx);
+            const preset = presetsById.get(input.profile ?? "standard");
+            const risks: string[] = [];
+            const blocking: string[] = [];
+
+            if (preset === undefined) {
+              blocking.push(`Unknown preset "${input.profile}"`);
+            }
+            const manifest = existsSync(resolved.local) ? captureDirectoryManifest(resolved.local) : {};
+            const dirtyCount = Object.keys(manifest).length;
+
+            let buildProfileSummary: { id: string; freeBytes?: number; ready: boolean } | null = null;
+            if (preset?.buildProfileId) {
+              const bp = buildProfiles.get(preset.buildProfileId);
+              if (bp === undefined) {
+                blocking.push(`Required 3A build profile "${preset.buildProfileId}" is not configured on host`);
+              } else {
+                try {
+                  const v = buildProfiles.verifyProfile(bp);
+                  buildProfileSummary = { id: bp.id, freeBytes: v.freeBytes, ready: true };
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  blocking.push(msg);
+                  buildProfileSummary = { id: bp.id, ready: false };
+                }
+              }
+            }
+
+            if (models.length === 0) {
+              blocking.push("No approved models available in catalog");
+            }
+
+            return {
+              resolved: {
+                rootId: resolved.id,
+                rev: resolved.rev,
+                label: resolved.label,
+                base: resolved.base,
+                dirtyCount,
+              },
+              grants: [
+                "session.start",
+                "session.turn-submit",
+                "git.root.resolve",
+                "git.worktree.create",
+                "git.worktree.pin",
+                "git.worktree.unpin",
+                "swarm.*",
+              ],
+              models,
+              buildProfile: buildProfileSummary,
+              risks,
+              blocking,
+            };
+          },
+        }),
+
+        // 3. swarm.launch
+        action(swarmLaunch, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          async run(input, ctx) {
+            const { db, actor } = resolveAndAuthorize(ctx, "launch");
+            const digest = canonicalDigest({
+              rootPin: input.rootPin,
+              profile: input.profile,
+              goal: input.goal ?? null,
+              goalRef: input.goalRef ?? null,
+              policyRev: input.policyRev ?? null,
+            });
+
+            // Idempotency deduplication by (principal, key) BEFORE any side effects
+            const existingKey = db.client
+              .select()
+              .from(swarmLaunchKeysTable)
+              .where(
+                and(
+                  eq(swarmLaunchKeysTable.principal, actor.principalId),
+                  eq(swarmLaunchKeysTable.key, input.key),
+                ),
+              )
+              .get();
+            if (existingKey !== undefined) {
+              if (existingKey.digest !== digest) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "launch-key-conflict",
+                  message: `Launch key "${input.key}" was already used with different parameters`,
+                });
+              }
+              const existingMission = db.client
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, existingKey.m))
+                .get();
+              if (existingMission !== undefined) {
+                const open_board = openBoardPath(existingMission.id);
+                if (existingMission.run !== null) {
+                  return {
+                    mission: existingMission.id,
+                    run: existingMission.run,
+                    rev: existingMission.rev,
+                    open_board,
+                  };
+                }
+                return {
+                  state: "creating" as const,
+                  mission: existingMission.id,
+                  rev: existingMission.rev,
+                  open_board,
+                };
+              }
+            }
+
+            const preset = presetsById.get(input.profile);
+            if (preset === undefined) {
+              throw new SwarmDomainError({
+                status: "invalid",
+                code: "unknown-preset",
+                message: `Unknown Swarm preset "${input.profile}"`,
+              });
+            }
+
+            // Mandatory 3A enforcement: if preset specifies a build profile, fail closed if invalid
+            if (preset.buildProfileId) {
+              const bp = buildProfiles.get(preset.buildProfileId);
+              if (bp === undefined) {
+                throw new SwarmDomainError({
+                  status: "blocked",
+                  code: "missing-3a-build-profile",
+                  message: `Preset "${preset.id}" requires host build profile "${preset.buildProfileId}"`,
+                });
+              }
+              buildProfiles.verifyProfile(bp);
+            }
+
+            const resolvedRoot = await resolveRootPin(input.rootPin, ctx);
+            const at = now();
+
+            // Resolve goal from inline goal, goalRef artifact, or preset defaultGoal
+            let resolvedGoal: Goal;
+            if (input.goalRef !== undefined) {
+              const chunk = await artifacts.readTextChunk(db, {
+                ref: input.goalRef,
+                owner: actor.principalId,
+                rootId: resolvedRoot.id,
+                offset: 0,
+                maxBytes: 8192,
+              });
+              resolvedGoal = { ...normalizeGoal(chunk.text), ref: input.goalRef };
+            } else {
+              resolvedGoal = normalizeGoal(input.goal, preset.defaultGoal);
+            }
+
+            const policy: MissionPolicy = {
+              ...DEFAULT_MISSION_POLICY,
+              ...preset.policy,
+              ...(preset.coordinatorModel ? { coordinatorModel: preset.coordinatorModel } : {}),
+              ...(preset.allowedModels ? { allowedModels: preset.allowedModels } : {}),
+              ...(preset.buildProfileId !== undefined ? { buildProfileId: preset.buildProfileId } : {}),
+            };
+            const policyJson = JSON.stringify(policy);
+            const policyHash = sha256Hex(policyJson);
+
+            const missionId = makeSwarmId("m");
+            const initialManifest = existsSync(resolvedRoot.local)
+              ? captureDirectoryManifest(resolvedRoot.local)
+              : {};
+
+            db.transaction((tx) => {
+              const goalArt =
+                input.goalRef !== undefined
+                  ? (artifacts.attachPrelaunchArtifactInTx(
+                      tx,
+                      input.goalRef,
+                      missionId,
+                      actor.principalId,
+                      resolvedRoot.id,
+                    ),
+                    { ref: input.goalRef })
+                  : artifacts.storeTextInTx(tx, {
+                      mission: missionId,
+                      owner: actor.principalId,
+                      rootId: resolvedRoot.id,
+                      purpose: "goal",
+                      text: JSON.stringify(resolvedGoal, null, 2),
+                      mime: "application/json",
+                      now: at,
+                    });
+
+              const finalGoal: Goal = { ...resolvedGoal, ref: goalArt.ref };
+
+              tx.insert(swarmMissionsTable)
+                .values({
+                  id: missionId,
+                  rootId: resolvedRoot.id,
+                  rootLabel: resolvedRoot.label,
+                  rootPin: JSON.stringify(input.rootPin),
+                  profile: preset.id,
+                  goal: JSON.stringify(finalGoal),
+                  policy: policyJson,
+                  policyHash,
+                  state: "running",
+                  run: null,
+                  epoch: 1,
+                  rev: 1,
+                  planRev: 0,
+                  boardSeq: 0,
+                  settledCommands: 0,
+                  replayBytes: 0,
+                  created: at,
+                  updated: at,
+                  nextTick: at + MONITOR_TICK_MS,
+                  lastActivityAt: at,
+                  summaryRef: null,
+                  closingReason: null,
+                })
+                .run();
+
+              tx.insert(swarmLaunchKeysTable)
+                .values({
+                  principal: actor.principalId,
+                  key: input.key,
+                  digest,
+                  m: missionId,
+                  state: "reserved",
+                })
+                .run();
+
+              // Create root workspace (`inherit` mode, NEVER removed by Swarm!)
+              createWorkspaceInTx({
+                tx,
+                missionId,
+                id: "ws_root",
+                physicalKey: `root:${resolvedRoot.id}`,
+                mode: "inherit",
+                rootPin: input.rootPin,
+                base: resolvedRoot.base,
+                treeId: null,
+                pathRef: resolvedRoot.local,
+                cacheId: policy.buildProfileId ?? null,
+                holder: null,
+                initialManifest,
+                actorId: actor.principalId,
+                epoch: 1,
+                rev: 1,
+                now: at,
+              });
+
+              // Default `main` channel
+              tx.insert(swarmChannelsTable)
+                .values({
+                  m: missionId,
+                  name: "main",
+                  state: "active",
+                  creator: actor.badge,
+                  rev: 1,
+                })
+                .run();
+
+              // Built-in coordinator member + generation 1 + reserved coordination node
+              const coordId = makeSwarmId("mem");
+              const coordStartKey = `${missionId}:${coordId}:g1`;
+              tx.insert(swarmMembersTable)
+                .values({
+                  m: missionId,
+                  id: coordId,
+                  name: "coordinator",
+                  role: "coordinator",
+                  parent: null,
+                  groupId: null,
+                  model: JSON.stringify(policy.coordinatorModel),
+                  gen: 1,
+                  state: "waiting",
+                  workspace: "ws_root",
+                  policy: JSON.stringify({ ownedPaths: [], waitMode: "mentions", waitSince: 0, waitingOn: [] }),
+                  wait: null,
+                  reason: null,
+                  lastPost: null,
+                  lastActive: at,
+                  rev: 1,
+                })
+                .run();
+
+              tx.insert(swarmGenerationsTable)
+                .values({
+                  m: missionId,
+                  member: coordId,
+                  gen: 1,
+                  isCurrent: 1,
+                  startKey: coordStartKey,
+                  session: null,
+                  mark: null,
+                  model: JSON.stringify(policy.coordinatorModel),
+                  status: "reserved",
+                  handoffMode: null,
+                  bundleRef: null,
+                  previous: null,
+                  launched: null,
+                  ended: null,
+                })
+                .run();
+
+              tx.insert(swarmSubscriptionsTable)
+                .values({
+                  m: missionId,
+                  channel: "main",
+                  member: "coordinator",
+                  fromSeq: 0,
+                  toSeq: null,
+                })
+                .run();
+
+              tx.insert(swarmNodesTable)
+                .values({
+                  m: missionId,
+                  id: "__coord:coordinator",
+                  thread: "__coordination",
+                  title: "Coordination (coordinator)",
+                  kind: "coordination",
+                  estimate: null,
+                  creditedRounds: 0,
+                  state: "ready",
+                  required: 0,
+                  owner: "coordinator",
+                  reviewer: null,
+                  paths: "[]",
+                  criteria: "[]",
+                  waits: "[]",
+                  evidence: "[]",
+                  digest: null,
+                  rev: 1,
+                })
+                .run();
+
+              tx.insert(swarmPlansTable)
+                .values({
+                  m: missionId,
+                  rev: 0,
+                  baseRev: 0,
+                  patch: "[]",
+                  author: actor.badge,
+                  reason: "Initial mission creation",
+                  baseline: JSON.stringify({ baselineSpan: null, nodeCount: 0 }),
+                  at,
+                })
+                .run();
+
+              emitSwarmRecord(
+                tx,
+                SwarmCreated,
+                {
+                  v: 1,
+                  mission: missionId,
+                  rev: 1,
+                  at,
+                  actorId: actor.principalId,
+                  epoch: 1,
+                  rootId: resolvedRoot.id,
+                  profile: preset.id,
+                  goalRef: goalArt.ref,
+                },
+                {
+                  mission: missionId,
+                  rev: 1,
+                  at,
+                  actorId: actor.principalId,
+                  epoch: 1,
+                  sections: ["overview", "roster", "board", "plan"],
+                  entityIds: [missionId],
+                  actionable: true,
+                },
+              );
+
+              emitMissionRollupInTx({
+                tx,
+                db,
+                missionId,
+                actorId: actor.principalId,
+                now: at,
+              });
+            });
+
+            // Start or bind supervisor run
+            let runId = `run_${missionId}_e1`;
+            if (options.autoStartSupervisor !== false && api.actionMeta(workflowStart.name) !== undefined) {
+              try {
+                const started = await ctx.step(workflowStart, {
+                  file: fileURLToPath(new URL("./workflows/swarm-supervisor.ts", import.meta.url)),
+                  args: {
+                    mission: missionId,
+                    epoch: 1,
+                    rootPin: input.rootPin,
+                    profileId: preset.id,
+                    policyHash,
+                  },
+                  label: `swarm ${missionId}`,
+                  directory: resolvedRoot.local,
+                });
+                runId = String(started.run);
+              } catch {
+                // Supervisor can also bind asynchronously when workflow runtime starts
+              }
+            }
+
+            db.transaction((tx) => {
+              tx.update(swarmMissionsTable)
+                .set({ run: runId })
+                .where(eq(swarmMissionsTable.id, missionId))
+                .run();
+              tx.insert(swarmRunsTable)
+                .values({ m: missionId, epoch: 1, run: runId, prior: null, checkpoint: null, state: "active" })
+                .onConflictDoNothing()
+                .run();
+              tx.update(swarmLaunchKeysTable)
+                .set({ state: "bound" })
+                .where(
+                  and(
+                    eq(swarmLaunchKeysTable.principal, actor.principalId),
+                    eq(swarmLaunchKeysTable.key, input.key),
+                  ),
+                )
+                .run();
+            });
+
+            return {
+              mission: missionId,
+              run: runId,
+              rev: 1,
+              open_board: openBoardPath(missionId),
+            };
+          },
+        }),
+
+        // 4. swarm.list
+        action(swarmList, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, actor } = resolveAndAuthorize(ctx, "list");
+            return listMissions({
+              db,
+              actor,
+              states: input.states,
+              projectId: input.projectId,
+              cursor: input.cursor,
+              limit: input.limit,
+              now: now(),
+            });
+          },
+        }),
+
+        // 5. swarm.snapshot
+        action(swarmSnapshot, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "snapshot", { mission: input.mission });
+            return buildMissionSnapshot(db, missionId, now());
+          },
+        }),
+
+        // 6. swarm.changes
+        action(swarmChanges, {
+          effect: "read",
+          recovery: "repeat",
+          async run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "changes", { mission: input.mission });
+            const mission = ensureMissionExists(db, missionId);
+            const proj = db.client
+              .select()
+              .from(swarmProjectionTable)
+              .where(eq(swarmProjectionTable.source, "journal"))
+              .get();
+            const journalSeq = proj?.journalSeq ?? 0;
+            const limit = Math.min(MAX_PAGE_LIMIT, Math.max(1, input.limit ?? DEFAULT_PAGE_LIMIT));
+
+            const items: Array<{
+              rev: number;
+              journalSeq: number;
+              type: string;
+              sections: string[];
+              entityIds: string[];
+              at: number;
+            }> = [];
+            const reader = api.journal?.();
+            if (reader !== undefined) {
+              const recs = reader.since(
+                (input.afterJournalSeq ?? 0) as never,
+                ["swarm.changed" as never, "swarm.telemetry" as never],
+                limit * 4,
+              );
+              for (const r of recs) {
+                const d = r.data as {
+                  mission?: string;
+                  rev?: number;
+                  sections?: string[];
+                  entityIds?: string[];
+                  dirtyIds?: string[];
+                };
+                if (d.mission !== missionId) continue;
+                if (input.afterRev !== undefined && (d.rev ?? 0) <= input.afterRev) continue;
+                items.push({
+                  rev: d.rev ?? mission.rev,
+                  journalSeq: Number(r.seq),
+                  type: String(r.type),
+                  sections: d.sections ?? (r.type === "swarm.telemetry" ? ["metrics"] : ["overview"]),
+                  entityIds: d.entityIds ?? d.dirtyIds ?? [],
+                  at: Number(r.at),
+                });
+                if (items.length >= limit) break;
+              }
+            }
+
+            return {
+              mission: missionId,
+              rev: mission.rev,
+              journalSeq,
+              refreshRequired: false,
+              items,
+            };
+          },
+        }),
+
+        // 7. swarm.command.get
+        action(swarmCommandGet, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "command.get", {
+              mission: input.mission,
+            });
+            return getCommandView({ db, missionId, commandId: input.command, actor });
+          },
+        }),
+
+        // 8. swarm.pause
+        action(swarmPause, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "pause", { mission: input.mission });
+            return db.transaction((tx) => {
+              const m = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              const prevState = m.state as MissionState;
+              if (TERMINAL_MISSION_STATES.has(prevState) || prevState === "closing") {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "mission-not-pausable",
+                  message: `Cannot pause mission in state "${prevState}"`,
+                  currentRev: m.rev,
+                });
+              }
+              const cmd = enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                kind: "pause",
+                payload: { reason: input.reason, interrupt: input.interrupt === true },
+                now: now(),
+                sections: ["overview"],
+                entityIds: [missionId],
+              });
+              if (!cmd.duplicate && prevState !== "paused") {
+                tx.update(swarmMissionsTable)
+                  .set({ state: "paused", nextTick: null, updated: now() })
+                  .where(eq(swarmMissionsTable.id, missionId))
+                  .run();
+                tx.emit(SwarmStateChanged, {
+                  v: 1,
+                  mission: missionId,
+                  rev: cmd.rev,
+                  at: now(),
+                  actorId: actor.principalId,
+                  commandId: cmd.command,
+                  epoch: m.epoch,
+                  from: prevState,
+                  to: "paused",
+                  reason: input.reason,
+                });
+                emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: now() });
+              }
+              return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
+            });
+          },
+        }),
+
+        // 9. swarm.resume
+        action(swarmResume, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "resume", { mission: input.mission });
+            return db.transaction((tx) => {
+              const m = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              const prevState = m.state as MissionState;
+              if (prevState !== "paused") {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "mission-not-paused",
+                  message: `Only manually paused missions can be resumed (current state: "${prevState}")`,
+                  currentRev: m.rev,
+                });
+              }
+              const cmd = enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                kind: "resume",
+                payload: { reason: input.reason },
+                now: now(),
+                sections: ["overview"],
+                entityIds: [missionId],
+              });
+              if (!cmd.duplicate) {
+                tx.update(swarmMissionsTable)
+                  .set({ state: "running", nextTick: now() + MONITOR_TICK_MS, updated: now(), lastActivityAt: now() })
+                  .where(eq(swarmMissionsTable.id, missionId))
+                  .run();
+                tx.emit(SwarmStateChanged, {
+                  v: 1,
+                  mission: missionId,
+                  rev: cmd.rev,
+                  at: now(),
+                  actorId: actor.principalId,
+                  commandId: cmd.command,
+                  epoch: m.epoch,
+                  from: prevState,
+                  to: "running",
+                  reason: input.reason,
+                });
+                emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: now() });
+              }
+              return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
+            });
+          },
+        }),
+
+        // 10. swarm.cancel
+        action(swarmCancel, {
+          effect: "write",
+          destructive: true,
+          recovery: "repeat-with-key",
+          async run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "cancel", { mission: input.mission });
+            const ack = db.transaction((tx) =>
+              enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                kind: "cancel",
+                payload: { reason: input.reason },
+                now: now(),
+                sections: ["overview", "roster"],
+                entityIds: [missionId],
+              }),
+            );
+            if (!ack.duplicate) {
+              await runMissionCleanup({
+                api,
+                artifacts,
+                missionId,
+                targetOutcome: "cancelled",
+                reason: input.reason,
+                actorId: actor.principalId,
+                now,
+              });
+            }
+            const refreshed = ensureMissionExists(db, missionId);
+            return {
+              mission: missionId,
+              command: ack.command,
+              state: refreshed.state === "cancelled" ? ("acknowledged" as const) : ack.state,
+              rev: refreshed.rev,
+            };
+          },
+        }),
+
+        // 11. swarm.cleanup
+        action(swarmCleanup, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          async run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "cleanup", { mission: input.mission });
+            const ack = db.transaction((tx) =>
+              enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                kind: "cleanup",
+                payload: { reason: input.reason },
+                now: now(),
+                sections: ["overview"],
+                entityIds: [missionId],
+              }),
+            );
+            if (!ack.duplicate) {
+              await runMissionCleanup({
+                api,
+                artifacts,
+                missionId,
+                targetOutcome: "cancelled",
+                reason: input.reason,
+                actorId: actor.principalId,
+                now,
+              });
+            }
+            const refreshed = ensureMissionExists(db, missionId);
+            return { mission: missionId, command: ack.command, state: ack.state, rev: refreshed.rev };
+          },
+        }),
+
+        // 12. swarm.title
+        action(swarmTitle, {
+          effect: "record",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "title", { mission: input.mission });
+            return db.transaction((tx) => {
+              const m = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              const prev = JSON.parse(m.goal) as Goal;
+              const nextGoal: Goal = {
+                ...prev,
+                title: input.title.trim(),
+                ...(input.line === undefined ? {} : { line: input.line.trim() }),
+              };
+              const nextRev = m.rev + 1;
+              const at = now();
+              tx.update(swarmMissionsTable)
+                .set({ goal: JSON.stringify(nextGoal), rev: nextRev, updated: at })
+                .where(eq(swarmMissionsTable.id, missionId))
+                .run();
+              emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: at });
+              return { mission: missionId, rev: nextRev, goal: nextGoal };
+            });
+          },
+        }),
+
+        // 13. swarm.models (approved catalog ONLY — ZERO pool/subscription/quota data!)
+        action(swarmModels, {
+          effect: "read",
+          recovery: "repeat",
+          async run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "models", { mission: input.mission });
+            const catalog = await loadCatalog(ctx);
+            if (missionId && input.all !== true) {
+              const m = db.client
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get();
+              if (m !== undefined) {
+                const pol = JSON.parse(m.policy) as Partial<MissionPolicy>;
+                if (pol.allowedModels && pol.allowedModels.length > 0) {
+                  const allowed = new Set(pol.allowedModels);
+                  return {
+                    items: catalog.filter(
+                      (c) => allowed.has(c.model) || allowed.has(`${c.harness}:${c.model}`),
+                    ),
+                  };
+                }
+              }
+            }
+            return { items: catalog };
+          },
+        }),
+
+        // 14. swarm.status
+        action(swarmStatus, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "status", { mission: input.mission });
+            const mission = ensureMissionExists(db, missionId);
+            const at = now();
+            const row = buildMissionRow(db, mission, at);
+            const limit = Math.min(MAX_PAGE_LIMIT, Math.max(1, input.limit ?? DEFAULT_PAGE_LIMIT));
+            let members = db.client
+              .select()
+              .from(swarmMembersTable)
+              .where(eq(swarmMembersTable.m, missionId))
+              .orderBy(asc(swarmMembersTable.name))
+              .all();
+            if (input.member !== undefined) {
+              members = members.filter((m) => m.name === input.member);
+            }
+            const offset =
+              input.cursor !== undefined && Number.isInteger(Number(input.cursor))
+                ? Math.max(0, Number(input.cursor))
+                : 0;
+            const slice = members.slice(offset, offset + limit);
+            return {
+              ...row,
+              run: mission.run,
+              boardSeq: mission.boardSeq,
+              roster: {
+                items: slice.map((m) => buildMemberView(db, missionId, m)),
+                ...(offset + limit < members.length ? { next: String(offset + limit) } : {}),
+                asOf: at,
+                rev: mission.rev,
+              },
+            };
+          },
+        }),
+
+        // 15. swarm.add
+        action(swarmAdd, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          async run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "add", { mission: input.mission });
+            const catalog = options.catalog !== undefined ? options.catalog : undefined;
+            return db.transaction((tx) =>
+              addMembersInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                name: input.name,
+                brief: input.brief,
+                model: input.model,
+                role: input.role,
+                workspace: input.workspace,
+                cohort: input.cohort,
+                fork: input.fork,
+                channels: input.channels,
+                ownedPaths: input.ownedPaths,
+                n: input.n,
+                tasks: input.tasks,
+                catalog,
+                now: now(),
+              }),
+            );
+          },
+        }),
+
+        // 16. swarm.model
+        action(swarmModel, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "model", { mission: input.mission });
+            return db.transaction((tx) =>
+              requestModelSwitchInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                memberName: input.member,
+                expectedGen: input.expectedGen,
+                to: input.to,
+                allowLossy: input.allowLossy,
+                catalog: options.catalog,
+                now: now(),
+              }),
+            );
+          },
+        }),
+
+        // 17. swarm.kill
+        action(swarmKill, {
+          effect: "write",
+          destructive: true,
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "kill", { mission: input.mission });
+            return db.transaction((tx) =>
+              requestKillInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                memberName: input.member,
+                expectedGen: input.expectedGen,
+                reason: input.reason,
+                cascade: input.cascade,
+                now: now(),
+              }),
+            );
+          },
+        }),
+
+        // 18. swarm.channel
+        action(swarmChannel, {
+          effect: "record",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "channel", { mission: input.mission });
+            const res = handleChannelOp({
+              db,
+              missionId,
+              actor,
+              op: input.op,
+              name: input.name,
+              member: input.member,
+              now: now(),
+            });
+            return { mission: missionId, ...res };
+          },
+        }),
+
+        // 19. swarm.post
+        action(swarmPost, {
+          effect: "record",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const channel = input.channel ?? "main";
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "post", {
+              mission: input.mission,
+              channel,
+            });
+            return db.transaction((tx) => {
+              const res = makePostInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                channel,
+                body: input.body,
+                kind: input.kind,
+                refs: input.refs,
+                replyTo: input.replyTo,
+                now: now(),
+              });
+              return { mission: missionId, ...res };
+            });
+          },
+        }),
+
+        // 20. swarm.read
+        action(swarmRead, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "read", {
+              mission: input.mission,
+              channel: input.channel === undefined ? "main" : input.channel,
+            });
+            return readBoard({
+              db,
+              missionId,
+              actor,
+              since: input.since,
+              limit: input.limit,
+              seqs: input.seqs,
+              channel: input.channel,
+              status: input.status,
+              now: now(),
+            });
+          },
+        }),
+
+        // 21. swarm.wait (DUAL CONTRACT: branch by authenticated binding BEFORE validating input!)
+        action(swarmWait, {
+          effect: "read",
+          recovery: "repeat",
+          async run(input, ctx) {
+            const db = requireDb(api);
+            const actor = resolveSwarmActor(db, ctx.caller, { mission: input.mission });
+
+            if (actor.kind === "member") {
+              // Bound Swarm member: strict end-turn park protocol; CANNOT escape to outside mode!
+              if (
+                input.mission !== undefined ||
+                input.timeoutMs !== undefined ||
+                input.limit !== undefined ||
+                input.channel !== undefined
+              ) {
+                throw new SwarmDomainError({
+                  status: "invalid",
+                  code: "member-wait-invalid-fields",
+                  message:
+                    "Bound Swarm members must use end-turn wait ({ since, mentions_only?, waitingOn? }) and cannot specify mission/timeoutMs/channel/limit",
+                });
+              }
+              const parsed = MemberWaitInputSchema.parse({
+                since: input.since,
+                ...(input.mentions_only === undefined ? {} : { mentions_only: input.mentions_only }),
+                ...(input.waitingOn === undefined ? {} : { waitingOn: input.waitingOn }),
+              });
+              return executeMemberWait({
+                db,
+                actor,
+                since: parsed.since,
+                mentionsOnly: parsed.mentions_only ?? true,
+                waitingOn: parsed.waitingOn,
+                now: now(),
+              });
+            }
+
+            // Outside caller (Owner / External delegated principal): strict cancellable bounded wait
+            if (input.mentions_only !== undefined || input.waitingOn !== undefined) {
+              throw new SwarmDomainError({
+                status: "invalid",
+                code: "external-wait-invalid-fields",
+                message: "Outside swarm.wait does not accept member-only fields (mentions_only, waitingOn)",
+              });
+            }
+            if (input.mission === undefined) {
+              throw new SwarmDomainError({
+                status: "invalid",
+                code: "mission-required",
+                message: "Outside swarm.wait requires an explicit mission id",
+              });
+            }
+            const parsed = ExternalWaitInputSchema.parse({
+              mission: input.mission,
+              since: input.since,
+              ...(input.channel === undefined ? {} : { channel: input.channel }),
+              ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+            });
+            return executeExternalWait({
+              db,
+              waitBus,
+              tracker: waitTracker,
+              actor,
+              input: parsed,
+              now,
+              signal: ctx.signal,
+            });
+          },
+        }),
+
+        // 22. swarm.plan.get
+        action(swarmPlanGet, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "plan.get", { mission: input.mission });
+            return getPlanView({ db, missionId, threadFilter: input.thread, now: now() });
+          },
+        }),
+
+        // 23. swarm.plan.patch
+        action(swarmPlanPatch, {
+          effect: "record",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "plan.patch", {
+              mission: input.mission,
+            });
+            return db.transaction((tx) => {
+              const res = applyPlanPatchInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                baseRev: input.baseRev,
+                ops: input.ops,
+                reason: input.reason,
+                now: now(),
+              });
+              emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: now() });
+              return { mission: missionId, ...res };
+            });
+          },
+        }),
+
+        // 24. swarm.work.report
+        action(swarmWorkReport, {
+          effect: "record",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "work.report", {
+              mission: input.mission,
+            });
+            return db.transaction((tx) => {
+              const res = reportWorkInTx({
+                tx,
+                missionId,
+                actor,
+                nodeId: input.node,
+                state: input.state,
+                refs: input.refs,
+                digest: input.digest,
+                waitingOn: input.waitingOn,
+                note: input.note,
+                reviewer: input.reviewer,
+                creditedRounds: input.creditedRounds,
+                now: now(),
+              });
+              return { mission: missionId, ...res };
+            });
+          },
+        }),
+
+        // 25. swarm.build (Mandatory 3A serialized build broker)
+        action(swarmBuild, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          async run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "build", {
+              mission: input.mission,
+            });
+            const mission = ensureMissionExists(db, missionId);
+            const node = db.client
+              .select()
+              .from(swarmNodesTable)
+              .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.id, input.node)))
+              .get();
+            if (node === undefined) {
+              throw new SwarmDomainError({
+                status: "invalid",
+                code: "node-not-found",
+                message: `Node "${input.node}" does not exist`,
+              });
+            }
+            if (actor.kind === "member" && actor.role !== "coordinator" && node.owner !== actor.memberName) {
+              throw new SwarmDeniedError("build-not-assigned", "Only the assigned worker may trigger builds for this node");
+            }
+            const pol = JSON.parse(mission.policy) as Partial<MissionPolicy>;
+            const profileId = pol.buildProfileId;
+            if (!profileId) {
+              throw new SwarmDomainError({
+                status: "unavailable",
+                code: "no-build-profile",
+                message: "Mission has no host-approved 3A build profile configured",
+              });
+            }
+            const workspaceId = actor.kind === "member" ? actor.workspaceId : "ws_root";
+            const memberName = actor.kind === "member" ? actor.memberName : actor.badge;
+
+            const ack = db.transaction((tx) =>
+              enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                kind: "build",
+                member: actor.kind === "member" ? actor.memberName : null,
+                gen: actor.kind === "member" ? actor.generation : null,
+                payload: {
+                  node: input.node,
+                  template: input.template,
+                  sourceDigest: input.sourceDigest,
+                  profileId,
+                },
+                now: now(),
+                sections: ["plan", "overview"],
+                entityIds: [`node:${input.node}`],
+              }),
+            );
+
+            if (!ack.duplicate) {
+              // Execute controlled build through trusted host broker (serialized on cache claim!)
+              const res = await executeControlledBuild({
+                db,
+                artifacts,
+                profiles: buildProfiles,
+                missionId,
+                commandId: ack.command,
+                fence: 1,
+                nodeId: input.node,
+                memberName,
+                workspaceId,
+                profileId,
+                templateId: input.template,
+                sourceDigest: input.sourceDigest,
+                actorId: actor.principalId,
+                now,
+                runner: options.buildRunner,
+              });
+              db.transaction((tx) => {
+                tx.update(swarmCommandsTable)
+                  .set({
+                    state: res.exit === 0 ? "acknowledged" : "failed",
+                    fence: 1,
+                    resultRef: res.resultRef,
+                    resultJson: JSON.stringify(res),
+                  })
+                  .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, ack.command)))
+                  .run();
+              });
+              const updated = ensureMissionExists(db, missionId);
+              return {
+                mission: missionId,
+                command: ack.command,
+                state: res.exit === 0 ? ("acknowledged" as const) : ("failed" as const),
+                rev: updated.rev,
+              };
+            }
+
+            return { mission: ack.mission, command: ack.command, state: ack.state, rev: ack.rev };
+          },
+        }),
+
+        // 26. swarm.decision
+        action(swarmDecision, {
+          effect: "record",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "decision", {
+              mission: input.mission,
+            });
+            return db.transaction((tx) => {
+              const m = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              const at = now();
+              const decId = makeSwarmId("dec");
+              const qArt = artifacts.storeTextInTx(tx, {
+                mission: missionId,
+                owner: actor.principalId,
+                rootId: m.rootId,
+                purpose: "evidence",
+                text: JSON.stringify({ question: input.question, choices: input.choices, refs: input.refs ?? [] }),
+                mime: "application/json",
+                now: at,
+              });
+
+              const cmd = enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                kind: "decision",
+                payload: {
+                  decisionId: decId,
+                  node: input.node ?? null,
+                  question: input.question,
+                  choices: input.choices,
+                  refs: input.refs ?? [],
+                  ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
+                },
+                now: at,
+                sections: ["decisions", "overview"],
+                entityIds: [`decision:${decId}`],
+              });
+
+              if (!cmd.duplicate) {
+                tx.insert(swarmDecisionsTable)
+                  .values({
+                    m: missionId,
+                    id: decId,
+                    request: null,
+                    node: input.node ?? null,
+                    question: input.question,
+                    questionRef: qArt.ref,
+                    options: JSON.stringify(input.choices),
+                    state: "open",
+                    answerRef: null,
+                    answerJson: null,
+                    deadline: input.deadline ?? null,
+                    created: at,
+                  })
+                  .run();
+
+                if (input.node !== undefined) {
+                  tx.update(swarmNodesTable)
+                    .set({ state: "blocked" })
+                    .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.id, input.node)))
+                    .run();
+                }
+
+                tx.emit(SwarmDecisionChanged, {
+                  v: 1,
+                  mission: missionId,
+                  rev: cmd.rev,
+                  at,
+                  actorId: actor.principalId,
+                  commandId: cmd.command,
+                  epoch: m.epoch,
+                  id: decId,
+                  state: "open",
+                });
+                emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: at });
+              }
+
+              return {
+                mission: missionId,
+                rev: cmd.rev,
+                id: decId,
+                command: cmd.command,
+                request: null,
+              };
+            });
+          },
+        }),
+
+        // 27. swarm.edit (Mandatory 3A restricted edit broker)
+        action(swarmEdit, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          async run(input, ctx) {
+            const { db, actor } = resolveAndAuthorize(ctx, "edit", { mission: input.mission });
+            return executeRestrictedEdit({
+              db,
+              artifacts,
+              actor,
+              nodeId: input.node,
+              path: input.path,
+              fence: input.fence,
+              expectedDigest: input.expectedDigest,
+              patchRef: input.patchRef,
+              content: input.content,
+              now: now(),
+            });
+          },
+        }),
+
+        // 28. swarm.capture
+        action(swarmCapture, {
+          effect: "record",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "capture", {
+              mission: input.mission,
+            });
+            return db.transaction((tx) => {
+              const m = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              const art = artifacts.getScopedArtifact(tx, input.artifact, {
+                mission: missionId,
+                rootId: m.rootId,
+              });
+              if (art.mime !== "image/png" && art.mime !== "image/jpeg" && art.mime !== "image/webp") {
+                throw new SwarmDomainError({
+                  status: "invalid",
+                  code: "unsupported-capture-mime",
+                  message: `Capture artifact must be PNG, JPEG, or WebP (got "${art.mime}")`,
+                });
+              }
+
+              const at = now();
+              const capId = makeSwarmId("cap");
+              let seq = m.boardSeq;
+              let rev = m.rev + 1;
+
+              if (input.post === true) {
+                const post = makePostInTx({
+                  tx,
+                  artifacts,
+                  missionId,
+                  actor,
+                  key: `${input.key}:capture-post`,
+                  channel: "main",
+                  body: `Capture [${capId}]: ${input.caption}`,
+                  kind: "capture",
+                  now: at,
+                  bypassMemberCheck: true,
+                });
+                seq = post.seq;
+                rev = post.rev;
+              } else {
+                tx.update(swarmMissionsTable)
+                  .set({ rev, updated: at, lastActivityAt: at })
+                  .where(eq(swarmMissionsTable.id, missionId))
+                  .run();
+              }
+
+              const memberName = actor.kind === "member" ? actor.memberName : actor.badge;
+              tx.insert(swarmCapturesTable)
+                .values({
+                  m: missionId,
+                  id: capId,
+                  seq,
+                  node: input.node ?? null,
+                  member: memberName,
+                  artifact: art.ref,
+                  thumb: art.ref,
+                  digest: art.digest,
+                  mime: art.mime,
+                  bytes: art.bytes,
+                  caption: input.caption,
+                  at,
+                })
+                .run();
+
+              emitSwarmRecord(
+                tx,
+                SwarmCaptured,
+                {
+                  v: 1,
+                  mission: missionId,
+                  rev,
+                  at,
+                  actorId: actor.principalId,
+                  epoch: m.epoch,
+                  id: capId,
+                  seq,
+                  ...(input.node === undefined ? {} : { node: input.node }),
+                  digest: art.digest,
+                },
+                {
+                  mission: missionId,
+                  rev,
+                  at,
+                  actorId: actor.principalId,
+                  epoch: m.epoch,
+                  sections: ["reel", "overview"],
+                  entityIds: [`capture:${capId}`],
+                  actionable: false,
+                },
+              );
+
+              return {
+                mission: missionId,
+                rev,
+                id: capId,
+                seq,
+                capture: {
+                  id: capId,
+                  seq,
+                  node: input.node ?? null,
+                  member: memberName,
+                  artifact: art.ref,
+                  thumb: art.ref,
+                  digest: art.digest,
+                  mime: art.mime as "image/png" | "image/jpeg" | "image/webp",
+                  bytes: art.bytes,
+                  caption: input.caption,
+                  at,
+                },
+              };
+            });
+          },
+        }),
+
+        // 29. swarm.finish
+        action(swarmFinish, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          async run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "finish", {
+              mission: input.mission,
+            });
+            const mission = ensureMissionExists(db, missionId);
+            if (mission.planRev !== input.planRev) {
+              throw new SwarmDomainError({
+                status: "conflict",
+                code: "plan-revision-mismatch",
+                message: `Finish planRev ${input.planRev} does not match current planRev ${mission.planRev}`,
+                currentRev: mission.planRev,
+              });
+            }
+            const gates = checkFinishGates(db, missionId);
+            if (!gates.ready) {
+              return {
+                mission: missionId,
+                rev: mission.rev,
+                status: "blocked" as const,
+                missingGates: gates.missingGates,
+              };
+            }
+
+            const ack = db.transaction((tx) => {
+              tx.update(swarmMissionsTable)
+                .set({ summaryRef: input.summaryRef })
+                .where(eq(swarmMissionsTable.id, missionId))
+                .run();
+              return enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                kind: "finish",
+                payload: { summaryRef: input.summaryRef, evidence: input.evidence, planRev: input.planRev },
+                now: now(),
+                sections: ["overview"],
+                entityIds: [missionId],
+              });
+            });
+
+            if (!ack.duplicate) {
+              await runMissionCleanup({
+                api,
+                artifacts,
+                missionId,
+                targetOutcome: "completed",
+                reason: "Mission completed with all gates verified",
+                actorId: actor.principalId,
+                now,
+              });
+            }
+            const finalMission = ensureMissionExists(db, missionId);
+            return {
+              mission: missionId,
+              rev: finalMission.rev,
+              status: finalMission.state === "completed" ? ("completed" as const) : ("draining" as const),
+              command: ack.command,
+            };
+          },
+        }),
+
+        // 30. swarm.steer
+        action(swarmSteer, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "steer", { mission: input.mission });
+            return db.transaction((tx) => {
+              const member = tx
+                .select()
+                .from(swarmMembersTable)
+                .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, input.member)))
+                .get();
+              if (member === undefined || member.state === "killed") {
+                throw new SwarmDomainError({
+                  status: "invalid",
+                  code: "member-not-found",
+                  message: `Active member "${input.member}" not found`,
+                });
+              }
+              if (member.gen !== input.gen) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "generation-mismatch",
+                  message: `Member "${input.member}" is at generation ${member.gen}, expected ${input.gen}`,
+                });
+              }
+              const genRow = tx
+                .select()
+                .from(swarmGenerationsTable)
+                .where(
+                  and(
+                    eq(swarmGenerationsTable.m, missionId),
+                    eq(swarmGenerationsTable.member, member.id),
+                    eq(swarmGenerationsTable.gen, member.gen),
+                  ),
+                )
+                .get();
+
+              const cmd = enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                kind: "steer",
+                member: member.name,
+                gen: member.gen,
+                payload: {
+                  memberName: member.name,
+                  session: genRow?.session ?? null,
+                  body: input.body,
+                  delivery: input.delivery ?? "queued",
+                },
+                now: now(),
+                sections: ["roster", "board"],
+                entityIds: [`member:${member.name}`],
+              });
+              return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
+            });
+          },
+        }),
+
+        // 31. swarm.interrupt
+        action(swarmInterrupt, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "interrupt", {
+              mission: input.mission,
+            });
+            return db.transaction((tx) => {
+              const member = tx
+                .select()
+                .from(swarmMembersTable)
+                .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, input.member)))
+                .get();
+              if (member === undefined || member.gen !== input.gen) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "generation-mismatch",
+                  message: `Member "${input.member}" generation ${input.gen} is not active`,
+                });
+              }
+              const genRow = tx
+                .select()
+                .from(swarmGenerationsTable)
+                .where(
+                  and(
+                    eq(swarmGenerationsTable.m, missionId),
+                    eq(swarmGenerationsTable.member, member.id),
+                    eq(swarmGenerationsTable.gen, member.gen),
+                  ),
+                )
+                .get();
+              const cmd = enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                kind: "interrupt",
+                member: member.name,
+                gen: member.gen,
+                payload: { session: genRow?.session ?? null, reason: input.reason },
+                now: now(),
+                sections: ["roster"],
+                entityIds: [`member:${member.name}`],
+              });
+              return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
+            });
+          },
+        }),
+
+        // 32. swarm.land
+        action(swarmLand, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "land", { mission: input.mission });
+            return db.transaction((tx) => {
+              const ws = tx
+                .select()
+                .from(swarmWorkspacesTable)
+                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, input.workspace)))
+                .get();
+              if (ws === undefined) {
+                throw new SwarmDomainError({
+                  status: "invalid",
+                  code: "workspace-not-found",
+                  message: `Workspace "${input.workspace}" not found`,
+                });
+              }
+              if (ws.base !== input.base) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "base-mismatch",
+                  message: `Workspace base is "${ws.base}", expected "${input.base}"`,
+                });
+              }
+              const cmd = enqueueCommandInTx({
+                tx,
+                artifacts,
+                missionId,
+                actor,
+                key: input.key,
+                expectedRev: input.expectedRev,
+                kind: "land",
+                payload: {
+                  workspace: input.workspace,
+                  base: input.base,
+                  digest: input.digest,
+                  approval: input.approval,
+                },
+                now: now(),
+                sections: ["overview"],
+                entityIds: [`workspace:${input.workspace}`],
+              });
+              if (!cmd.duplicate) {
+                tx.update(swarmWorkspacesTable)
+                  .set({ state: "landed", landedRef: input.approval })
+                  .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, input.workspace)))
+                  .run();
+              }
+              return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
+            });
+          },
+        }),
+
+        // 33. swarm.thread
+        action(swarmThread, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "thread", { mission: input.mission });
+            return listThreadDetail({
+              db,
+              missionId,
+              thread: input.thread,
+              cursor: input.cursor,
+              limit: input.limit,
+              now: now(),
+            });
+          },
+        }),
+
+        // 34. swarm.activity
+        action(swarmActivity, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "activity", { mission: input.mission });
+            return listActivityView({
+              db,
+              missionId,
+              member: input.member,
+              node: input.node,
+              after: input.after,
+              cursor: input.cursor,
+              limit: input.limit,
+              now: now(),
+            });
+          },
+        }),
+
+        // 35. swarm.reel
+        action(swarmReel, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "reel", { mission: input.mission });
+            return listReelView({
+              db,
+              missionId,
+              node: input.node,
+              thread: input.thread,
+              cursor: input.cursor,
+              limit: input.limit,
+              now: now(),
+            });
+          },
+        }),
+
+        // 36. swarm.evidence
+        action(swarmEvidence, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "evidence", { mission: input.mission });
+            return listEvidenceView({
+              db,
+              missionId,
+              node: input.node,
+              ref: input.ref,
+              cursor: input.cursor,
+              limit: input.limit,
+              now: now(),
+            });
+          },
+        }),
+
+        // 37. swarm.metrics
+        action(swarmMetrics, {
+          effect: "read",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "metrics", { mission: input.mission });
+            return computeMetricsSnapshot(db, missionId, now());
+          },
+        }),
+
+        // 38. swarm.artifact.import
+        action(swarmArtifactImport, {
+          effect: "write",
+          recovery: "repeat-with-key",
+          async run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "artifact.import", {
+              mission: input.mission,
+            });
+            const rawBytes = options.readAppFile
+              ? await options.readAppFile(input.appFileId, actor.principalId)
+              : undefined;
+            if (rawBytes !== undefined && input.purpose === "capture") {
+              verifyImageSignature(rawBytes, input.mime);
+            }
+            return db.transaction((tx) =>
+              artifacts.registerExternalImportInTx(tx, {
+                mission: missionId || null,
+                owner: actor.principalId,
+                rootId: input.rootPin.id,
+                appFileId: input.appFileId,
+                digest: input.digest,
+                bytes: input.bytes,
+                mime: input.mime,
+                purpose: input.purpose,
+                rawBytes,
+                now: now(),
+              }),
+            );
+          },
+        }),
+
+        // 39. swarm.artifact.read
+        action(swarmArtifactRead, {
+          effect: "read",
+          recovery: "repeat",
+          async run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "artifact.read", {
+              mission: input.mission,
+            });
+            const m = missionId
+              ? db.client.select().from(swarmMissionsTable).where(eq(swarmMissionsTable.id, missionId)).get()
+              : undefined;
+            return artifacts.readTextChunk(db, {
+              ref: input.ref,
+              mission: missionId || null,
+              owner: actor.kind === "owner" ? undefined : actor.principalId,
+              rootId: m?.rootId,
+              offset: input.offset,
+              maxBytes: input.maxBytes,
+            });
+          },
+        }),
+
+        // --- Internal supervisor actions (Section 3.1 & 3.8) ---
+        // 40. swarm.bind
+        action(swarmBind, {
+          effect: "record",
+          recovery: "repeat",
+          internal: true,
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "bind", {
+              mission: input.mission,
+              allowSupervisorUnboundRun: true,
+            });
+            return db.transaction((tx) => {
+              const m = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              if (input.epoch < m.epoch) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "stale-epoch",
+                  message: `Cannot bind stale epoch ${input.epoch} (current: ${m.epoch})`,
+                  currentRev: m.rev,
+                });
+              }
+              if (input.policyHash !== undefined && input.policyHash !== m.policyHash) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "policy-hash-mismatch",
+                  message: "Supervisor policyHash does not match mission policy",
+                  currentRev: m.rev,
+                });
+              }
+              const runId =
+                input.run ?? (actor.kind === "supervisor" ? actor.runId : (m.run ?? `run_${missionId}_e${input.epoch}`));
+              const prior = m.run !== null && m.run !== runId ? m.run : undefined;
+              const nextRev = m.rev + 1;
+              const at = now();
+
+              tx.update(swarmMissionsTable)
+                .set({ run: runId, epoch: input.epoch, rev: nextRev, updated: at })
+                .where(eq(swarmMissionsTable.id, missionId))
+                .run();
+
+              tx.insert(swarmRunsTable)
+                .values({
+                  m: missionId,
+                  epoch: input.epoch,
+                  run: runId,
+                  prior: prior ?? null,
+                  checkpoint: null,
+                  state: "active",
+                })
+                .onConflictDoNothing()
+                .run();
+
+              tx.emit(SwarmBound, {
+                v: 1,
+                mission: missionId,
+                rev: nextRev,
+                at,
+                actorId: actor.principalId,
+                epoch: input.epoch,
+                run: runId,
+                ...(prior === undefined ? {} : { prior }),
+              });
+
+              return {
+                mission: missionId,
+                epoch: input.epoch,
+                rev: nextRev,
+                bound: true as const,
+                state: m.state as MissionState,
+              };
+            });
+          },
+        }),
+
+        // 41. swarm.drain
+        action(swarmDrain, {
+          effect: "record",
+          recovery: "repeat",
+          internal: true,
+          run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "drain", { mission: input.mission });
+            return db.transaction((tx) => {
+              const m = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              if (m.epoch !== input.epoch) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "stale-epoch",
+                  message: `Stale epoch ${input.epoch}; current epoch is ${m.epoch}`,
+                  currentRev: m.rev,
+                });
+              }
+
+              const at = now();
+              // Fold due monitor tick if due <= now
+              if (m.state === "running" && m.nextTick !== null && m.nextTick <= at) {
+                runDeterministicMonitorTickInTx({ tx, artifacts, missionId, now: at });
+              }
+
+              const refreshed = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+
+              const terminal = TERMINAL_MISSION_STATES.has(refreshed.state as MissionState);
+              const paused = refreshed.state === "paused";
+              const { commands, more } =
+                terminal || paused
+                  ? { commands: [], more: false }
+                  : claimCommandsInTx({
+                      tx,
+                      missionId,
+                      epoch: input.epoch,
+                      limit: input.limit ?? 8,
+                      now: at,
+                    });
+
+              const rotate =
+                !terminal &&
+                (refreshed.settledCommands >= SUPERVISOR_ROTATE_COMMANDS ||
+                  refreshed.replayBytes >= SUPERVISOR_ROTATE_BYTES);
+
+              const openReqs = tx
+                .select({ request: swarmDecisionsTable.request })
+                .from(swarmDecisionsTable)
+                .where(and(eq(swarmDecisionsTable.m, missionId), eq(swarmDecisionsTable.state, "open")))
+                .all()
+                .map((r) => r.request)
+                .filter((id): id is string => id !== null);
+
+              const proj = tx
+                .select()
+                .from(swarmProjectionTable)
+                .where(eq(swarmProjectionTable.source, "journal"))
+                .get();
+
+              return {
+                mission: missionId,
+                epoch: input.epoch,
+                rev: refreshed.rev,
+                journalSeq: proj?.journalSeq ?? 0,
+                commands,
+                terminal,
+                summaryRef: refreshed.summaryRef,
+                rotate,
+                more,
+                nextDue: refreshed.nextTick,
+                requests: openReqs,
+              };
+            });
+          },
+        }),
+
+        // 42. swarm.ack
+        action(swarmAck, {
+          effect: "record",
+          recovery: "repeat",
+          internal: true,
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "ack", { mission: input.mission });
+            return db.transaction((tx) => {
+              const cmd = tx
+                .select()
+                .from(swarmCommandsTable)
+                .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, input.id)))
+                .get();
+
+              const ackRes = ackCommandInTx({
+                tx,
+                missionId,
+                epoch: input.epoch,
+                commandId: input.id,
+                fence: input.fence,
+                status: input.status ?? "acknowledged",
+                outcomeRef: input.outcomeRef,
+                result: input.result,
+                error: input.error,
+                actorId: actor.principalId,
+                now: now(),
+              });
+
+              // Apply command-specific post-ack state bindings
+              if (cmd !== undefined && (input.status ?? "acknowledged") === "acknowledged") {
+                const payload = JSON.parse(cmd.payloadJson) as Record<string, unknown>;
+                const res = input.result ?? {};
+                const at = now();
+
+                if (cmd.kind === "provision" && typeof payload.memberId === "string") {
+                  const session = typeof res.session === "string" ? res.session : null;
+                  const mark = typeof res.mark === "string" ? res.mark : null;
+                  if (session !== null) {
+                    tx.update(swarmGenerationsTable)
+                      .set({ session, mark, status: "bound", launched: at })
+                      .where(
+                        and(
+                          eq(swarmGenerationsTable.m, missionId),
+                          eq(swarmGenerationsTable.member, payload.memberId),
+                          eq(swarmGenerationsTable.gen, cmd.gen ?? 1),
+                        ),
+                      )
+                      .run();
+                  }
+                  if (typeof res.treeId === "string" && typeof payload.workspaceId === "string") {
+                    tx.update(swarmWorkspacesTable)
+                      .set({
+                        treeId: res.treeId,
+                        ...(typeof res.cwd === "string" ? { pathRef: res.cwd } : {}),
+                      })
+                      .where(
+                        and(
+                          eq(swarmWorkspacesTable.m, missionId),
+                          eq(swarmWorkspacesTable.id, payload.workspaceId),
+                        ),
+                      )
+                      .run();
+                  }
+                  const handle = res.handle as { operation?: string } | undefined;
+                  if (handle?.operation && typeof payload.memberName === "string") {
+                    tx.insert(swarmAssignmentsTable)
+                      .values({
+                        m: missionId,
+                        node: `__coord:${payload.memberName}`,
+                        attempt: 1,
+                        member: payload.memberName,
+                        gen: cmd.gen ?? 1,
+                        op: handle.operation,
+                        state: "running",
+                        started: at,
+                        ended: null,
+                        resultRef: null,
+                      })
+                      .onConflictDoNothing()
+                      .run();
+                  }
+                  tx.update(swarmMembersTable)
+                    .set({ state: handle?.operation ? "working" : "waiting", lastActive: at })
+                    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, payload.memberId)))
+                    .run();
+                } else if (cmd.kind === "switch-model" && typeof payload.memberId === "string") {
+                  const session = typeof res.session === "string" ? res.session : `sess_${makeSwarmId("gen")}`;
+                  const mark = typeof res.mark === "string" ? res.mark : makeSwarmId("mark");
+                  commitGenerationSwitchInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    memberId: payload.memberId,
+                    fromGen: Number(payload.fromGen ?? 1),
+                    toGen: Number(payload.toGen ?? 2),
+                    newSession: session,
+                    newMark: mark,
+                    newModel: payload.to as ModelSpec,
+                    handoffMode: "replayed",
+                    actorId: actor.principalId,
+                    commandId: cmd.id,
+                    now: at,
+                  });
+                } else if (cmd.kind === "kill" && typeof payload.memberName === "string") {
+                  finalizeKillInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    memberName: payload.memberName,
+                    reason: String(payload.reason ?? "killed"),
+                    cascade: payload.cascade === true,
+                    workspaceDirtyOrUnlanded: res.dirty === true,
+                    actorId: actor.principalId,
+                    now: at,
+                  });
+                } else if (cmd.kind === "wake" && typeof payload.memberName === "string") {
+                  const seqs = Array.isArray(payload.seqs) ? (payload.seqs as number[]) : [];
+                  if (seqs.length > 0) {
+                    for (const s of seqs) {
+                      tx.update(swarmInboxTable)
+                        .set({ state: "delivered" })
+                        .where(
+                          and(
+                            eq(swarmInboxTable.m, missionId),
+                            eq(swarmInboxTable.member, payload.memberName),
+                            eq(swarmInboxTable.seq, s),
+                          ),
+                        )
+                        .run();
+                    }
+                  }
+                  tx.update(swarmMembersTable)
+                    .set({ state: "working", lastActive: at })
+                    .where(
+                      and(
+                        eq(swarmMembersTable.m, missionId),
+                        eq(swarmMembersTable.name, payload.memberName),
+                      ),
+                    )
+                    .run();
+                } else if (
+                  cmd.kind === "decision" &&
+                  typeof payload.decisionId === "string" &&
+                  typeof res.request === "string"
+                ) {
+                  tx.update(swarmDecisionsTable)
+                    .set({ request: res.request })
+                    .where(
+                      and(
+                        eq(swarmDecisionsTable.m, missionId),
+                        eq(swarmDecisionsTable.id, payload.decisionId),
+                      ),
+                    )
+                    .run();
+                }
+              }
+
+              return { mission: missionId, rev: ackRes.rev, state: ackRes.state };
+            });
+          },
+        }),
+
+        // 43. swarm.checkpoint
+        action(swarmCheckpoint, {
+          effect: "record",
+          recovery: "repeat",
+          internal: true,
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "checkpoint", {
+              mission: input.mission,
+            });
+            return db.transaction((tx) => {
+              const m = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              if (m.epoch !== input.epoch) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "stale-epoch",
+                  message: `Cannot checkpoint stale epoch ${input.epoch} (current: ${m.epoch})`,
+                  currentRev: m.rev,
+                });
+              }
+
+              const nextEpoch = m.epoch + 1;
+              const nextRev = m.rev + 1;
+              const at = now();
+              const rootPin = JSON.parse(m.rootPin) as RootPin;
+              const payload = {
+                mission: missionId,
+                epoch: nextEpoch,
+                rootPin,
+                profileId: m.profile,
+                policyHash: m.policyHash,
+                priorRun: m.run,
+                settledCommands: m.settledCommands,
+                replayBytes: m.replayBytes,
+                at,
+              };
+              const art = artifacts.storeTextInTx(tx, {
+                mission: missionId,
+                owner: actor.principalId,
+                rootId: m.rootId,
+                purpose: "handoff",
+                text: JSON.stringify(payload, null, 2),
+                mime: "application/json",
+                now: at,
+              });
+
+              tx.update(swarmRunsTable)
+                .set({ checkpoint: JSON.stringify(payload), state: "checkpointed" })
+                .where(and(eq(swarmRunsTable.m, missionId), eq(swarmRunsTable.epoch, m.epoch)))
+                .run();
+
+              tx.update(swarmMissionsTable)
+                .set({
+                  epoch: nextEpoch,
+                  rev: nextRev,
+                  settledCommands: 0,
+                  replayBytes: 0,
+                  updated: at,
+                })
+                .where(eq(swarmMissionsTable.id, missionId))
+                .run();
+
+              tx.emit(SwarmCheckpointed, {
+                v: 1,
+                mission: missionId,
+                rev: nextRev,
+                at,
+                actorId: actor.principalId,
+                epoch: m.epoch,
+                nextEpoch,
+                checkpointRef: art.ref,
+              });
+
+              return {
+                mission: missionId,
+                epoch: nextEpoch,
+                rootPin,
+                profileId: m.profile,
+                policyHash: m.policyHash,
+                checkpointRef: art.ref,
+              };
+            });
+          },
+        }),
+
+        // 44. swarm.tick
+        action(swarmTick, {
+          effect: "record",
+          recovery: "repeat",
+          internal: true,
+          run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "tick", {
+              mission: input.mission,
+            });
+            return db.transaction((tx) => {
+              const res = runDeterministicMonitorTickInTx({
+                tx,
+                artifacts,
+                missionId,
+                now: Math.max(now(), input.due),
+                actorId: actor.principalId,
+              });
+              return {
+                mission: missionId,
+                rev: res.rev,
+                incidentsOpened: res.incidentsOpened,
+                incidentsEscalated: res.incidentsEscalated,
+                dormant: res.dormant,
+                nextDue: res.nextDue,
+              };
+            });
+          },
+        }),
+      ];
+
+      for (const act of actions) {
+        api.action(act);
+      }
+
+      api.summarize(() => {
+        if (!api.db.open) return { active: 0, paused: 0, completed: 0 };
+        const rows = api.db.client.select({ state: swarmMissionsTable.state }).from(swarmMissionsTable).all();
+        let active = 0;
+        let paused = 0;
+        let completed = 0;
+        for (const r of rows) {
+          if (r.state === "running" || r.state === "creating" || r.state === "draining") active += 1;
+          else if (r.state === "paused") paused += 1;
+          else if (r.state === "completed") completed += 1;
+        }
+        return { active, paused, completed };
+      });
+    },
+    {
+      summary: "Multi-agent Swarms with isolated boards, graphs, and 3A controls",
+      skill: "niwa-swarm",
+    },
+  );
+}

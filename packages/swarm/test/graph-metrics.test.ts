@@ -1,0 +1,498 @@
+import { describe, expect, test } from "bun:test";
+import { plugin } from "@niwa-labs/plugin";
+import {
+  SessionAdmissionChanged,
+  SessionToolDelta,
+  SessionTurnSettled,
+} from "@niwa-labs/sessions/records";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+import {
+  computeRealizedCpm,
+  swarm,
+  swarmAck,
+  swarmAdd,
+  swarmDrain,
+  swarmFinish,
+  swarmLaunch,
+  swarmMembersTable,
+  swarmMetrics,
+  swarmPlanGet,
+  swarmPlanPatch,
+  swarmSegmentsTable,
+  swarmStatus,
+  swarmWorkReport,
+} from "../src/index.ts";
+import type { RealizedSegmentInput } from "../src/metrics.ts";
+import { eq } from "drizzle-orm";
+
+const START = 1_800_000_000_000;
+
+describe("Work graph DAG, independent cross-review gates, and exact Kimi-style CPM metrics", () => {
+  test("exact CPM matches barrier waves [4,2,3], [5,1], [2] -> C=11, W=17, P=1.55", () => {
+    const segs: RealizedSegmentInput[] = [
+      // Wave 1: [4, 2, 3]
+      { id: "w1-a", node: "n1", member: "a", predecessors: [], rounds: 4, turns: 1, calls: 10, coverage: "exact", started: 1, ended: 2 },
+      { id: "w1-b", node: "n2", member: "b", predecessors: [], rounds: 2, turns: 1, calls: 5, coverage: "exact", started: 1, ended: 2 },
+      { id: "w1-c", node: "n3", member: "c", predecessors: [], rounds: 3, turns: 1, calls: 7, coverage: "exact", started: 1, ended: 2 },
+      // Wave 2 (barrier after Wave 1): [5, 1]
+      { id: "w2-a", node: "n4", member: "a", predecessors: ["w1-a", "w1-b", "w1-c"], rounds: 5, turns: 1, calls: 12, coverage: "exact", started: 3, ended: 4 },
+      { id: "w2-b", node: "n5", member: "b", predecessors: ["w1-a", "w1-b", "w1-c"], rounds: 1, turns: 1, calls: 3, coverage: "exact", started: 3, ended: 4 },
+      // Wave 3 (barrier after Wave 2): [2]
+      { id: "w3-a", node: "n6", member: "a", predecessors: ["w2-a", "w2-b"], rounds: 2, turns: 1, calls: 4, coverage: "exact", started: 5, ended: 6 },
+    ];
+
+    const res = computeRealizedCpm(segs);
+    expect(res.unit).toBe("rounds");
+    expect(res.coverage).toBe("exact");
+    expect(res.criticalSteps).toBe(11);
+    expect(res.totalWork).toBe(17);
+    expect(res.parallelism).toBe(1.55);
+    expect(res.criticalSegments).toEqual(["w1-a", "w2-a", "w3-a"]);
+    expect(res.slack.get("w1-a")).toBe(0);
+    expect(res.slack.get("w1-b")).toBe(2);
+    expect(res.slack.get("w2-b")).toBe(4);
+  });
+
+  test("exact CPM matches Section 6 worked fixture -> C=30, W=79, P=2.63", () => {
+    const mk = (id: string, rounds: number, preds: string[]): RealizedSegmentInput => ({
+      id,
+      node: id,
+      member: id,
+      predecessors: preds,
+      rounds,
+      turns: 1,
+      calls: rounds * 2,
+      coverage: "exact",
+      started: 1,
+      ended: 2,
+    });
+    const scouts = [3, 4, 4, 2, 3, 2, 3].map((r, i) => mk(`s${i}`, r, []));
+    const scoutIds = scouts.map((s) => s.id);
+    const integ1 = mk("integ1", 2, scoutIds);
+    const arena = [5, 7, 6, 4, 8].map((r, i) => mk(`a${i}`, r, ["integ1"]));
+    const arenaIds = arena.map((a) => a.id);
+    const synth = mk("synth", 3, arenaIds);
+    const chain1 = [
+      mk("c1-1", 6, ["synth"]),
+      mk("c1-2", 3, ["c1-1"]),
+      mk("c1-3", 2, ["c1-2"]),
+    ];
+    const chain2 = [
+      mk("c2-1", 5, ["synth"]),
+      mk("c2-2", 4, ["c2-1"]),
+      mk("c2-3", 1, ["c2-2"]),
+    ];
+    const finalInteg = mk("final", 2, ["c1-3", "c2-3"]);
+
+    const res = computeRealizedCpm([...scouts, integ1, ...arena, synth, ...chain1, ...chain2, finalInteg]);
+    expect(res.criticalSteps).toBe(30);
+    expect(res.totalWork).toBe(79);
+    expect(res.parallelism).toBe(2.63);
+  });
+
+  test("diamond graph detects tied critical paths, and mixed coverage falls back homogeneously to turns or lower-bound", () => {
+    const diamond: RealizedSegmentInput[] = [
+      { id: "start", node: "n0", member: "a", predecessors: [], rounds: 2, turns: 1, calls: 2, coverage: "exact", started: 1, ended: 2 },
+      { id: "left", node: "n1", member: "b", predecessors: ["start"], rounds: 3, turns: 2, calls: 5, coverage: "exact", started: 2, ended: 3 },
+      { id: "right", node: "n2", member: "c", predecessors: ["start"], rounds: 3, turns: 2, calls: 4, coverage: "exact", started: 2, ended: 3 },
+      { id: "join", node: "n3", member: "a", predecessors: ["left", "right"], rounds: 1, turns: 1, calls: 1, coverage: "exact", started: 3, ended: 4 },
+    ];
+    const exact = computeRealizedCpm(diamond);
+    expect(exact.criticalSteps).toBe(6);
+    expect(exact.tiedPaths).toHaveLength(2);
+
+    // One branch lacks round boundaries -> ENTIRE comparison recomputes in turns!
+    const mixed = diamond.map((s) => (s.id === "right" ? { ...s, coverage: "turn-only" as const } : s));
+    const fallback = computeRealizedCpm(mixed);
+    expect(fallback.unit).toBe("turns");
+    expect(fallback.coverage).toBe("turn-fallback");
+    expect(fallback.criticalSteps).toBe(4); // 1 + 2 + 1 turns
+    expect(fallback.totalWork).toBe(6); // 1 + 2 + 2 + 1 turns
+
+    // Missing turn coverage -> lower-bound with null parallelism (never divide by missing data!)
+    const missing = diamond.map((s) => (s.id === "left" ? { ...s, coverage: "none" as const } : s));
+    const lb = computeRealizedCpm(missing);
+    expect(lb.unit).toBe("lower-bound");
+    expect(lb.coverage).toBe("lower-bound");
+    expect(lb.parallelism).toBeNull();
+  });
+
+  test("versioned DAG enforces cycles, retroactive deps, independent cross-review, rejection unrolling, and finish gates", async () => {
+    const home = await tempHome();
+    const host = createNiwa({ home: home.path, clock: testClock(START) });
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "graph-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const { mission } = await host.call(swarmLaunch, {
+        rootPin: { id: "root_g", rev: 1 },
+        profile: "standard",
+        goal: "Build verified kernel",
+        key: "launch-g",
+      });
+
+      await host.call(swarmAdd, { mission, key: "add-w1", name: "writer-a", brief: "Write kernel" });
+      await host.call(swarmAdd, { mission, key: "add-r1", name: "reviewer-b", brief: "Review kernel", role: "verifier" });
+
+      // Patch plan: phases, thread, 2 nodes + edge
+      const p1 = await host.call(swarmPlanPatch, {
+        mission,
+        key: "patch-1",
+        baseRev: 0,
+        reason: "Initial DAG",
+        ops: [
+          { op: "phase", id: "p1", title: "Implementation", ordinal: 0 },
+          { op: "phase", id: "p2", title: "Integration", ordinal: 1 },
+          { op: "thread", id: "t1", phase: "p1", ordinal: 0, title: "Core", goal: "Implement core" },
+          { op: "addNode", id: "n1", thread: "t1", title: "Write core", estimate: 4, owner: "writer-a" },
+          { op: "addNode", id: "n2", thread: "t1", title: "Integrate core", estimate: 2, owner: "writer-a" },
+          { op: "link", pred: "n1", succ: "n2" },
+        ],
+      });
+      expect(p1.planRev).toBe(1);
+
+      // Cycle detection rejects n2 -> n1
+      await expect(
+        host.call(swarmPlanPatch, {
+          mission,
+          key: "patch-cycle",
+          baseRev: 1,
+          reason: "Bad cycle",
+          ops: [{ op: "link", pred: "n2", succ: "n1" }],
+        }),
+      ).rejects.toThrow(/cycle/i);
+
+      // Start n1 -> retroactive dependency insertion into started node n1 must fail!
+      await host.call(swarmWorkReport, {
+        mission,
+        key: "rep-start",
+        node: "n1",
+        state: "running",
+        creditedRounds: 2,
+      });
+      await expect(
+        host.call(swarmPlanPatch, {
+          mission,
+          key: "patch-retro",
+          baseRev: 1,
+          reason: "Retroactive edge",
+          ops: [
+            { op: "addNode", id: "n0", thread: "t1", title: "Pre", estimate: 1 },
+            { op: "link", pred: "n0", succ: "n1" },
+          ],
+        }),
+      ).rejects.toThrow(/retroactive|already started/i);
+
+      // Submit n1 with candidate digest
+      await host.call(swarmWorkReport, {
+        mission,
+        key: "rep-submit",
+        node: "n1",
+        state: "submitted",
+        digest: "sha256-cand-1",
+        refs: ["art_patch_1"],
+      });
+
+      // Self-approval (writer-a trying to accept own node n1) MUST be blocked!
+      await expect(
+        host.call(swarmWorkReport, {
+          mission,
+          key: "rep-self-ok",
+          node: "n1",
+          state: "accepted",
+          digest: "sha256-cand-1",
+          reviewer: "writer-a",
+          refs: ["art_review_1"],
+        }),
+      ).rejects.toThrow(/cannot approve their own node/i);
+
+      // Digest mismatch MUST conflict!
+      await expect(
+        host.call(swarmWorkReport, {
+          mission,
+          key: "rep-bad-digest",
+          node: "n1",
+          state: "accepted",
+          digest: "sha256-stale",
+          reviewer: "reviewer-b",
+          refs: ["art_review_1"],
+        }),
+      ).rejects.toThrow(/digest/i);
+
+      // Rejecting n1 unrolls forward fix + re-review nodes assigned to original writer without back edges!
+      const rejected = await host.call(swarmWorkReport, {
+        mission,
+        key: "rep-reject",
+        node: "n1",
+        state: "rejected",
+        reviewer: "reviewer-b",
+        refs: ["art_fail_1"],
+      });
+      expect(rejected.planRev).toBe(2);
+      const planAfterReject = await host.call(swarmPlanGet, { mission });
+      const fixNode = planAfterReject.nodes.find((n) => n.id.startsWith("n1-fix-"));
+      const reviewNode = planAfterReject.nodes.find((n) => n.id.startsWith("n1-review-"));
+      expect(fixNode?.owner).toBe("writer-a");
+      expect(reviewNode?.kind).toBe("review");
+      expect(planAfterReject.agyPlanJson.planRev).toBe(2);
+
+      // Operation wait duration does NOT inflate critical steps!
+      host.db.client
+        .update(swarmMembersTable)
+        .set({
+          state: "operation-wait",
+          wait: JSON.stringify({
+            waiting: true,
+            kind: "operation-wait",
+            since: START - 45 * 60 * 1000,
+            label: "Waiting on host operation",
+          }),
+        })
+        .where(eq(swarmMembersTable.name, "writer-a"))
+        .run();
+      host.db.client
+        .insert(swarmSegmentsTable)
+        .values({
+          m: mission,
+          id: "seg-1",
+          node: "n1",
+          op: "op-1",
+          attempt: 1,
+          member: "writer-a",
+          gen: 1,
+          predecessors: "[]",
+          started: START - 60_000,
+          ended: START - 30_000,
+          rounds: 2,
+          calls: 5,
+          turns: 1,
+          coverage: "exact",
+        })
+        .run();
+
+      const metrics = await host.call(swarmMetrics, { mission });
+      expect(metrics.criticalSteps).toBe(2);
+      expect(metrics.timeBreakdown.operationWaitMs).toBeGreaterThanOrEqual(45 * 60 * 1000);
+      expect(metrics.forecastFraction).not.toBeNull();
+      expect(metrics.forecastFraction!).toBeLessThan(1);
+
+      // swarm.finish blocks while required nodes are not accepted
+      const blockedFinish = await host.call(swarmFinish, {
+        mission,
+        key: "fin-1",
+        summaryRef: "art_sum",
+        evidence: ["art_ev"],
+        planRev: 2,
+      });
+      expect(blockedFinish.status).toBe("blocked");
+      expect((blockedFinish.missingGates ?? []).length).toBeGreaterThan(0);
+
+      // Accept all required nodes -> swarm.finish succeeds!
+      for (const reqNode of planAfterReject.nodes.filter((n) => n.required && n.state !== "accepted")) {
+        await host.call(swarmWorkReport, {
+          mission,
+          key: `acc-${reqNode.id}`,
+          node: reqNode.id,
+          state: "accepted",
+          digest: `sha-${reqNode.id}`,
+          reviewer: reqNode.owner === "reviewer-b" ? "coordinator" : "reviewer-b",
+          refs: [`art_ok_${reqNode.id}`],
+        });
+      }
+      const doneFinish = await host.call(swarmFinish, {
+        mission,
+        key: "fin-2",
+        summaryRef: "art_sum",
+        evidence: ["art_ev"],
+        planRev: 2,
+      });
+      expect(doneFinish.status).toBe("completed");
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("projector maps SessionAdmissionChanged -> opaque operation-wait, deduplicates SessionToolDelta into K/C/W, and settles member cleanly", async () => {
+    const home = await tempHome();
+    const host = createNiwa({ home: home.path, clock: testClock(START) });
+    host.use(
+      plugin("sessions", (api) => {
+        api.declare(SessionAdmissionChanged, SessionToolDelta, SessionTurnSettled);
+      }),
+    );
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "proj-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const { mission } = await host.call(swarmLaunch, {
+        rootPin: { id: "root_proj", rev: 1 },
+        profile: "standard",
+        goal: "Test projector telemetry",
+        key: "l-proj",
+      });
+      const added = await host.call(swarmAdd, {
+        mission,
+        key: "add-p",
+        name: "scout",
+        brief: "Inspect codebase",
+      });
+      const d = await host.call(swarmDrain, { mission, epoch: 1, limit: 8 });
+      const cmd = d.commands.find((c) => c.id === added.commands[0])!;
+      await host.call(swarmAck, {
+        mission,
+        epoch: 1,
+        id: cmd.id,
+        fence: cmd.fence,
+        status: "acknowledged",
+        result: {
+          session: "s-scout-1",
+          mark: "mark-scout-1",
+          handle: { session: "s-scout-1", operation: "op-scout-1" },
+        },
+      });
+
+      // Emit SessionAdmissionChanged(queued) -> member shows opaque operation-wait (no pool info!)
+      await host.emit(SessionAdmissionChanged, {
+        v: 1,
+        id: "adm-1",
+        at: START + 100,
+        rev: 1,
+        op: "op-scout-1",
+        attempt: 1,
+        state: "queued",
+        scopeIds: ["pool:secret-account"],
+        fence: 1,
+      });
+      const stWait = await host.call(swarmStatus, { mission, member: "scout" });
+      const scoutWait = stWait.roster.items[0]!;
+      expect(scoutWait.state).toBe("operation-wait");
+      expect(scoutWait.wait?.kind).toBe("operation-wait");
+      expect(JSON.stringify(scoutWait)).not.toContain("secret-account");
+
+      // Emit SessionAdmissionChanged(running) so scout is working, then pending tool delta!
+      await host.emit(SessionAdmissionChanged, {
+        v: 1,
+        id: "adm-2",
+        at: START + 150,
+        rev: 2,
+        op: "op-scout-1",
+        attempt: 1,
+        state: "running",
+        scopeIds: ["pool:secret-account"],
+        fence: 1,
+      });
+
+      const pendingDelta = {
+        v: 1 as const,
+        id: "td-0",
+        at: START + 180,
+        rev: 1,
+        session: "s-scout-1" as never,
+        op: "op-scout-1",
+        attempt: 1,
+        coverage: "full" as const,
+        rounds: [{ roundId: "r-1", at: START + 180, ordinal: 1, final: false }],
+        entries: [
+          { callId: "c-1", roundId: "r-1", tool: "read_file", started: START + 181, status: "pending" as const },
+        ],
+      };
+      await host.emit(SessionToolDelta, pendingDelta);
+
+      const stActiveTool = await host.call(swarmStatus, { mission, member: "scout" });
+      expect(stActiveTool.roster.items[0]?.activeTool).toEqual({
+        tool: "read_file",
+        status: "pending",
+        started: START + 181,
+      });
+      expect(stActiveTool.roster.items[0]?.recentTools).toEqual([
+        { tool: "read_file", status: "pending", at: START + 181 },
+      ]);
+
+      // Emit completion + additional tools (5 total -> recentTools capped at 4; c-1 deduped in K!)
+      const deltaPayload = {
+        v: 1 as const,
+        id: "td-1",
+        at: START + 200,
+        rev: 2,
+        session: "s-scout-1" as never,
+        op: "op-scout-1",
+        attempt: 1,
+        coverage: "full" as const,
+        rounds: [{ roundId: "r-1", at: START + 200, ordinal: 1, final: false }],
+        entries: [
+          { callId: "c-1", roundId: "r-1", tool: "read_file", started: START + 181, ended: START + 195, status: "done" as const },
+          { callId: "c-2", roundId: "r-1", tool: "swarm_post", started: START + 202, ended: START + 205, status: "done" as const },
+          { callId: "c-3", roundId: "r-1", tool: "grep", started: START + 210, ended: START + 215, status: "done" as const },
+          { callId: "c-4", roundId: "r-1", tool: "edit_file", started: START + 220, ended: START + 225, status: "failed" as const },
+          { callId: "c-5", roundId: "r-1", tool: "run_tests", started: START + 230, status: "pending" as const },
+        ],
+      };
+      await host.emit(SessionToolDelta, deltaPayload);
+      await host.emit(SessionToolDelta, { ...deltaPayload, id: "td-2", rev: 3 });
+
+      const stCapped = await host.call(swarmStatus, { mission, member: "scout" });
+      expect(stCapped.roster.items[0]?.activeTool).toEqual({
+        tool: "run_tests",
+        status: "pending",
+        started: START + 230,
+      });
+      expect(stCapped.roster.items[0]?.recentTools).toEqual([
+        { tool: "run_tests", status: "pending", at: START + 230 },
+        { tool: "edit_file", status: "failed", at: START + 225 },
+        { tool: "grep", status: "done", at: START + 215 },
+        { tool: "swarm_post", status: "done", at: START + 205 },
+      ]);
+
+      const m = await host.call(swarmMetrics, { mission });
+      expect(m.toolCalls).toBe(5);
+      expect(m.coordinationCalls).toBe(1);
+
+      // Foreign unbound session delta is strictly ignored!
+      await host.emit(SessionToolDelta, {
+        ...deltaPayload,
+        id: "td-foreign",
+        rev: 4,
+        session: "s-other-999" as never,
+        op: "op-foreign-999",
+        entries: [{ callId: "c-foreign", tool: "read_file", started: START + 300, status: "done" as const }],
+      });
+      expect((await host.call(swarmMetrics, { mission })).toolCalls).toBe(5);
+
+      // Settlement returns member cleanly to waiting and clears activeTool
+      await host.emit(SessionTurnSettled, {
+        session: "s-scout-1" as never,
+        operation: "op-scout-1",
+        result: { status: "completed", value: { done: true } },
+      });
+      const stDone = await host.call(swarmStatus, { mission, member: "scout" });
+      expect(stDone.roster.items[0]?.state).toBe("waiting");
+      expect(stDone.roster.items[0]?.activeTool).toBeNull();
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+});

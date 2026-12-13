@@ -207,6 +207,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/history": RECORDS,
     "@niwa-labs/memory": RECORDS,
     "@niwa-labs/sessions": RECORDS,
+    "@niwa-labs/swarm": RECORDS,
     "@niwa-labs/timer": RECORDS,
   }),
   "@niwa-labs/forge": extraPlugin({}, PLUGIN_FLOW),
@@ -240,6 +241,17 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/workflow": RECORDS,
     ...SCRIPT_TYPES,
   }),
+  "@niwa-labs/swarm": extraPlugin(
+    {
+      "@niwa-labs/sessions": RECORDS,
+      "@niwa-labs/workflow": RECORDS,
+      "@niwa-labs/git": RECORDS,
+      "@niwa-labs/requests": RECORDS,
+      "@niwa-labs/script": "*",
+      "@niwa-labs/flow": "*",
+    },
+    PLUGIN_FLOW,
+  ),
 
   // Compositions assemble their modules, so they import factories directly.
   // Rin also reads the records of the base plugins her attention follows, arms her timer, and offers
