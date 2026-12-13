@@ -55,6 +55,7 @@ import {
   countLiveNotes,
   decodeNoteRow,
   deleteFts,
+  memoryBatchReceiptsTable,
   memoryDigestsTable,
   memoryMetaTable,
   memoryNoteSourcesTable,
@@ -83,6 +84,7 @@ import { dataAs, sourceKey } from "./fold.ts";
 import type { TakenDigest } from "./fold.ts";
 import {
   MEMORY_TYPES,
+  BatchCommitted,
   Consolidated,
   ConsolidationStarted,
   DigestTaken,
@@ -91,6 +93,7 @@ import {
   NoteCorrected,
   NoteDropped,
   NoteErased,
+  NoteId as NoteIdSchema,
   NoteLifted,
   NoteRetracted,
   NoteWritten,
@@ -98,6 +101,7 @@ import {
   PageWritten,
   ShareAnswered,
   ShareWanted,
+  memoryBatchCommit,
   memoryBrief,
   memoryConfirm,
   memoryConsolidate,
@@ -120,7 +124,7 @@ import {
   memoryTop,
   canonicalDirectory,
 } from "./records.ts";
-import type { MemoryName, NoteAbout, NoteId, NoteSource, NoteSummary, NoteView, PageName, PageSummary, PageView, SearchHit, Withheld } from "./records.ts";
+import type { BatchCommitReceipt, MemoryName, NoteAbout, NoteId, NoteSource, NoteSummary, NoteView, PageName, PageSummary, PageView, SearchHit, Withheld } from "./records.ts";
 import { holds, holdsFor } from "./holds.ts";
 import { rank } from "./search.ts";
 import { SHARE_QUESTION, shareDetail } from "./share-question.ts";
@@ -129,6 +133,7 @@ import { topLayer } from "./top.ts";
 
 export * from "./records.ts";
 export {
+  memoryBatchReceiptsTable,
   memoryDigestsTable,
   memoryMetaTable,
   memoryNoteRevisionsTable,
@@ -175,11 +180,27 @@ export const DEFAULT_LIMITS: MemoryLimits = { top: 4_000, sessions: 200, consoli
 /** A refusal of the memory module: a memory the caller may not reach, a note it may not change. */
 export class MemoryRefusal extends Error {
   override name = "MemoryRefusal";
+  readonly staleIds?: readonly string[];
   constructor(
-    readonly code: "not-yours" | "no-memory" | "not-owner" | "no-note" | "no-page" | "no-page-item" | "stale-page" | "erased" | "unbound" | "no-addressee",
+    readonly code:
+      | "not-yours"
+      | "no-memory"
+      | "not-owner"
+      | "no-note"
+      | "no-page"
+      | "no-page-item"
+      | "stale-page"
+      | "stale-batch"
+      | "idempotency-conflict"
+      | "invalid-batch"
+      | "erased"
+      | "unbound"
+      | "no-addressee",
     message: string,
+    opts?: { readonly staleIds?: readonly string[] },
   ) {
     super(message);
+    if (opts?.staleIds !== undefined) this.staleIds = opts.staleIds;
   }
 }
 
@@ -1143,6 +1164,522 @@ export function memory(options: MemoryOptions = {}): Plugin {
         effect: "record",
         world: "niwa",
         run: (input, ctx) => changePageItem(ctx, { ...input, kind: "remove" }),
+      }),
+    );
+
+    api.action(
+      action(memoryBatchCommit, {
+        recovery: "repeat-with-key",
+        effect: "record",
+        world: "niwa",
+        run: (input, ctx) => {
+          const bound = bind(ctx.caller);
+          if (bound?.kind !== "owner") {
+            throw new MemoryRefusal("not-owner", "only the owner may commit a memory batch");
+          }
+          const principal =
+            ctx.caller.kind === "client" && ctx.caller.principal !== undefined
+              ? ctx.caller.principal.kind === "owner"
+                ? "owner"
+                : stableJson(ctx.caller.principal)
+              : addressText(bound);
+          const memory = input.memory;
+          const by: TurnAuthor = owner;
+
+          return ctx.db.transaction((tx) => {
+            // 1. Idempotency receipt lookup by (principal, memory, operation).
+            const existingReceipt = tx
+              .select()
+              .from(memoryBatchReceiptsTable)
+              .where(
+                and(
+                  eq(memoryBatchReceiptsTable.principal, principal),
+                  eq(memoryBatchReceiptsTable.memory, memory),
+                  eq(memoryBatchReceiptsTable.operation, input.operation),
+                ),
+              )
+              .get();
+            if (existingReceipt !== undefined) {
+              if (existingReceipt.payloadHash === input.payloadHash) {
+                return JSON.parse(existingReceipt.receiptJson) as BatchCommitReceipt;
+              }
+              throw new MemoryRefusal(
+                "idempotency-conflict",
+                `operation ${input.operation} was already committed with a different payloadHash`,
+              );
+            }
+
+            // 2. Atomic CAS check across all expected note and page revisions.
+            const staleIds: string[] = [];
+            for (const exp of input.expected) {
+              if (exp.kind === "note") {
+                const row = tx
+                  .select({ status: memoryNotesTable.status, revision: memoryNotesTable.revision })
+                  .from(memoryNotesTable)
+                  .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, exp.id)))
+                  .get();
+                if (exp.rev === null) {
+                  if (row !== undefined) staleIds.push(exp.id);
+                } else if (row === undefined || row.status !== "live" || row.revision !== exp.rev) {
+                  staleIds.push(exp.id);
+                }
+              } else {
+                const row = tx
+                  .select({ revision: memoryPagesTable.revision })
+                  .from(memoryPagesTable)
+                  .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, exp.id)))
+                  .get();
+                if (exp.rev === null) {
+                  if (row !== undefined) staleIds.push(exp.id);
+                } else if (row === undefined || row.revision !== exp.rev) {
+                  staleIds.push(exp.id);
+                }
+              }
+            }
+            if (staleIds.length > 0) {
+              const uniqueStale = [...new Set(staleIds)];
+              throw new MemoryRefusal(
+                "stale-batch",
+                `stale expected revisions: ${uniqueStale.join(", ")}`,
+                { staleIds: uniqueStale },
+              );
+            }
+
+            // 3. Apply all mutations atomically in order using memory's domain logic.
+            const tempToNote = new Map<string, NoteId>();
+            const created: Array<{ temp: string; note: NoteId }> = [];
+            const versions = new Map<string, { kind: "note" | "page"; id: string; rev: number }>();
+
+            for (let idx = 0; idx < input.mutations.length; idx++) {
+              const mut = input.mutations[idx]!;
+              if (mut.kind === "note.create") {
+                if (tempToNote.has(mut.temp)) {
+                  throw new MemoryRefusal("invalid-batch", `duplicate temp note id "${mut.temp}" in batch`);
+                }
+                const liveNotes = tx
+                  .select({ note: memoryNotesTable.note, text: memoryNotesTable.text, project: memoryNotesTable.project })
+                  .from(memoryNotesTable)
+                  .where(
+                    and(
+                      eq(memoryNotesTable.memory, memory),
+                      eq(memoryNotesTable.status, "live"),
+                      eq(memoryNotesTable.about, mut.about),
+                    ),
+                  )
+                  .all();
+                const duplicate = liveNotes.find(
+                  (one) => (one.project ?? undefined) === input.project && same(one.text, mut.text),
+                );
+                if (duplicate !== undefined) {
+                  throw new MemoryRefusal(
+                    "stale-batch",
+                    `matching live note ${duplicate.note} already exists in ${memory}`,
+                    { staleIds: [duplicate.note] },
+                  );
+                }
+                let candidateNote = noteIdOf(`${input.operation}:batch:${mut.temp}`);
+                let salt = 0;
+                while (
+                  tx
+                    .select({ note: memoryNotesTable.note })
+                    .from(memoryNotesTable)
+                    .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, candidateNote)))
+                    .get() !== undefined
+                ) {
+                  salt += 1;
+                  candidateNote = noteIdOf(`${input.operation}:batch:${mut.temp}:${salt}`);
+                }
+                const source: NoteSource = { kind: "record", record: mut.sourceRecord };
+                const stored = tx.emit(NoteWritten, {
+                  memory,
+                  note: candidateNote,
+                  about: mut.about,
+                  ...(input.project === undefined ? {} : { project: input.project }),
+                  source,
+                  by,
+                });
+                const atSeq = Number(stored.seq);
+                const atMs = Number(stored.at);
+                const row = {
+                  memory,
+                  note: candidateNote,
+                  text: mut.text,
+                  detail: null,
+                  about: mut.about,
+                  project: input.project ?? null,
+                  sourceJson: JSON.stringify(source),
+                  byJson: JSON.stringify(by),
+                  status: "live",
+                  confirmed: 0,
+                  sources: 1,
+                  top: 0,
+                  pinned: 0,
+                  revision: 1,
+                  changed: atMs,
+                  written: atSeq,
+                  seq: atSeq,
+                  mergedInto: null,
+                };
+                tx.insert(memoryNotesTable).values(row).run();
+                tx.insert(memoryNoteSourcesTable)
+                  .values({ memory, note: candidateNote, sourceKey: sourceKey(source, by) })
+                  .onConflictDoNothing()
+                  .run();
+                snapshotNoteRevision(tx.client, row);
+                upsertFts(tx.sqlite, memory, "note", candidateNote, input.project, mut.text);
+                bumpChanges(tx.client, memory);
+                tempToNote.set(mut.temp, candidateNote);
+                created.push({ temp: mut.temp, note: candidateNote });
+                versions.set(`note:${candidateNote}`, { kind: "note", id: candidateNote, rev: 1 });
+              } else if (mut.kind === "note.correct") {
+                const existing = tx
+                  .select()
+                  .from(memoryNotesTable)
+                  .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, mut.note)))
+                  .get();
+                if (existing === undefined) {
+                  throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${mut.note}`);
+                }
+                if (existing.status === "erased") {
+                  throw new MemoryRefusal("erased", `the note ${mut.note} was erased`);
+                }
+                if (existing.status !== "live") {
+                  throw new MemoryRefusal("stale-batch", `the note ${mut.note} is no longer live`, {
+                    staleIds: [mut.note],
+                  });
+                }
+                if (input.project !== undefined && existing.project !== null && existing.project !== input.project) {
+                  throw new MemoryRefusal(
+                    "invalid-batch",
+                    `note ${mut.note} belongs to project ${existing.project}, not ${input.project}`,
+                  );
+                }
+                const source: NoteSource = { kind: "record", record: mut.sourceRecord };
+                const stored = tx.emit(NoteCorrected, {
+                  memory,
+                  note: mut.note,
+                  by,
+                });
+                const revision = existing.revision + 1;
+                const updated = {
+                  ...existing,
+                  text: mut.text,
+                  // Preserve existing private detail across batch revisions.
+                  detail: existing.detail,
+                  sourceJson: JSON.stringify(source),
+                  byJson: JSON.stringify(by),
+                  sources: 1,
+                  top: existing.pinned !== 0 && existing.top !== 0 ? 1 : 0,
+                  revision,
+                  confirmed: 0,
+                  seq: Number(stored.seq),
+                  changed: Number(stored.at),
+                };
+                tx.update(memoryNotesTable)
+                  .set({
+                    text: updated.text,
+                    detail: updated.detail,
+                    sourceJson: updated.sourceJson,
+                    byJson: updated.byJson,
+                    sources: updated.sources,
+                    top: updated.top,
+                    revision: updated.revision,
+                    confirmed: updated.confirmed,
+                    seq: updated.seq,
+                    changed: updated.changed,
+                  })
+                  .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, mut.note)))
+                  .run();
+                tx.delete(memoryNoteSourcesTable)
+                  .where(and(eq(memoryNoteSourcesTable.memory, memory), eq(memoryNoteSourcesTable.note, mut.note)))
+                  .run();
+                tx.insert(memoryNoteSourcesTable)
+                  .values({ memory, note: mut.note, sourceKey: sourceKey(source, by) })
+                  .run();
+                snapshotNoteRevision(tx.client, updated);
+                upsertFts(tx.sqlite, memory, "note", mut.note, updated.project, `${updated.text}\n${updated.detail ?? ""}`);
+                reindexPagesReferencingNote(tx.client, tx.sqlite, memory, mut.note);
+                bumpChanges(tx.client, memory);
+                versions.set(`note:${mut.note}`, { kind: "note", id: mut.note, rev: revision });
+              } else if (mut.kind === "note.retract") {
+                const existing = tx
+                  .select()
+                  .from(memoryNotesTable)
+                  .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, mut.note)))
+                  .get();
+                if (existing === undefined) {
+                  throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${mut.note}`);
+                }
+                if (existing.status === "erased") {
+                  throw new MemoryRefusal("erased", `the note ${mut.note} was erased`);
+                }
+                if (existing.status !== "live") {
+                  throw new MemoryRefusal("stale-batch", `the note ${mut.note} is no longer live`, {
+                    staleIds: [mut.note],
+                  });
+                }
+                if (input.project !== undefined && existing.project !== null && existing.project !== input.project) {
+                  throw new MemoryRefusal(
+                    "invalid-batch",
+                    `note ${mut.note} belongs to project ${existing.project}, not ${input.project}`,
+                  );
+                }
+                const stored = tx.emit(NoteRetracted, {
+                  memory,
+                  note: mut.note,
+                  reason: mut.reason,
+                  by,
+                });
+                const updated = {
+                  ...existing,
+                  status: "retracted",
+                  top: 0,
+                  seq: Number(stored.seq),
+                  changed: Number(stored.at),
+                };
+                tx.update(memoryNotesTable)
+                  .set({ status: "retracted", top: 0, seq: updated.seq, changed: updated.changed })
+                  .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, mut.note)))
+                  .run();
+                snapshotNoteRevision(tx.client, updated);
+                deleteFts(tx.sqlite, memory, "note", mut.note);
+                reindexPagesReferencingNote(tx.client, tx.sqlite, memory, mut.note);
+                bumpChanges(tx.client, memory);
+                versions.set(`note:${mut.note}`, { kind: "note", id: mut.note, rev: existing.revision });
+              } else if (mut.kind === "page.create") {
+                const existing = tx
+                  .select({ page: memoryPagesTable.page })
+                  .from(memoryPagesTable)
+                  .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, mut.page)))
+                  .get();
+                if (existing !== undefined) {
+                  throw new MemoryRefusal("stale-batch", `the page ${mut.page} already exists`, {
+                    staleIds: [mut.page],
+                  });
+                }
+                const stored = tx.emit(PageWritten, {
+                  basedOn: 0,
+                  memory,
+                  page: mut.page,
+                  title: mut.title,
+                  ...(input.project === undefined ? {} : { project: input.project }),
+                  revision: 1,
+                  by,
+                });
+                const atSeq = Number(stored.seq);
+                tx.insert(memoryPagesTable)
+                  .values({
+                    memory,
+                    page: mut.page,
+                    title: mut.title,
+                    project: input.project ?? null,
+                    revision: 1,
+                    byJson: JSON.stringify(by),
+                    seq: atSeq,
+                  })
+                  .run();
+                snapshotPageRevision(tx.client, memory, mut.page, atSeq);
+                reindexPageFts(tx.client, tx.sqlite, memory, mut.page);
+                bumpChanges(tx.client, memory);
+                versions.set(`page:${mut.page}`, { kind: "page", id: mut.page, rev: 1 });
+              } else if (mut.kind === "item.put") {
+                const currentPage = tx
+                  .select()
+                  .from(memoryPagesTable)
+                  .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, mut.page)))
+                  .get();
+                if (currentPage === undefined) {
+                  throw new MemoryRefusal("no-page", `the memory of ${memory} has no page ${mut.page}`);
+                }
+                if (
+                  input.project !== undefined &&
+                  currentPage.project !== null &&
+                  currentPage.project !== input.project
+                ) {
+                  throw new MemoryRefusal(
+                    "invalid-batch",
+                    `page ${mut.page} belongs to project ${currentPage.project}, not ${input.project}`,
+                  );
+                }
+                let resolvedNote: NoteId;
+                const mapped = tempToNote.get(mut.noteOrTemp);
+                if (mapped !== undefined) {
+                  resolvedNote = mapped;
+                } else {
+                  const parsedNote = NoteIdSchema.safeParse(mut.noteOrTemp);
+                  if (!parsedNote.success) {
+                    throw new MemoryRefusal(
+                      "invalid-batch",
+                      `unknown temp id or invalid note id "${mut.noteOrTemp}" in item.put`,
+                    );
+                  }
+                  resolvedNote = parsedNote.data;
+                }
+                const noteRow = tx
+                  .select({ status: memoryNotesTable.status, project: memoryNotesTable.project })
+                  .from(memoryNotesTable)
+                  .where(and(eq(memoryNotesTable.memory, memory), eq(memoryNotesTable.note, resolvedNote)))
+                  .get();
+                if (noteRow === undefined) {
+                  throw new MemoryRefusal("no-note", `the memory of ${memory} has no note ${resolvedNote}`);
+                }
+                if (noteRow.status === "erased") {
+                  throw new MemoryRefusal("erased", `the note ${resolvedNote} was erased`);
+                }
+                if (noteRow.status !== "live") {
+                  throw new MemoryRefusal("stale-batch", `the note ${resolvedNote} no longer holds`, {
+                    staleIds: [resolvedNote],
+                  });
+                }
+                if (input.project !== undefined && noteRow.project !== null && noteRow.project !== input.project) {
+                  throw new MemoryRefusal(
+                    "invalid-batch",
+                    `note ${resolvedNote} belongs to project ${noteRow.project}, not ${input.project}`,
+                  );
+                }
+                const basedOn = currentPage.revision;
+                const revision = basedOn + 1;
+                const stored = tx.emit(PageItemChanged, {
+                  kind: "put",
+                  memory,
+                  page: mut.page,
+                  item: mut.item,
+                  note: resolvedNote,
+                  position: mut.position,
+                  ...(mut.context === undefined ? {} : { context: mut.context }),
+                  basedOn,
+                  revision,
+                  by,
+                });
+                const atSeq = Number(stored.seq);
+                tx.insert(memoryPageItemsTable)
+                  .values({
+                    memory,
+                    page: mut.page,
+                    item: mut.item,
+                    note: resolvedNote,
+                    position: mut.position,
+                    context: mut.context ?? null,
+                  })
+                  .onConflictDoUpdate({
+                    target: [memoryPageItemsTable.memory, memoryPageItemsTable.page, memoryPageItemsTable.item],
+                    set: {
+                      note: resolvedNote,
+                      position: mut.position,
+                      context: mut.context ?? null,
+                    },
+                  })
+                  .run();
+                tx.update(memoryPagesTable)
+                  .set({ revision, byJson: JSON.stringify(by), seq: atSeq })
+                  .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, mut.page)))
+                  .run();
+                snapshotPageRevision(tx.client, memory, mut.page, atSeq);
+                reindexPageFts(tx.client, tx.sqlite, memory, mut.page);
+                bumpChanges(tx.client, memory);
+                versions.set(`page:${mut.page}`, { kind: "page", id: mut.page, rev: revision });
+              } else {
+                const currentPage = tx
+                  .select()
+                  .from(memoryPagesTable)
+                  .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, mut.page)))
+                  .get();
+                if (currentPage === undefined) {
+                  throw new MemoryRefusal("no-page", `the memory of ${memory} has no page ${mut.page}`);
+                }
+                if (
+                  input.project !== undefined &&
+                  currentPage.project !== null &&
+                  currentPage.project !== input.project
+                ) {
+                  throw new MemoryRefusal(
+                    "invalid-batch",
+                    `page ${mut.page} belongs to project ${currentPage.project}, not ${input.project}`,
+                  );
+                }
+                const itemRow = tx
+                  .select({ item: memoryPageItemsTable.item })
+                  .from(memoryPageItemsTable)
+                  .where(
+                    and(
+                      eq(memoryPageItemsTable.memory, memory),
+                      eq(memoryPageItemsTable.page, mut.page),
+                      eq(memoryPageItemsTable.item, mut.item),
+                    ),
+                  )
+                  .get();
+                if (itemRow === undefined) {
+                  throw new MemoryRefusal("no-page-item", `the page ${mut.page} has no item ${mut.item}`);
+                }
+                const basedOn = currentPage.revision;
+                const revision = basedOn + 1;
+                const stored = tx.emit(PageItemChanged, {
+                  kind: "remove",
+                  memory,
+                  page: mut.page,
+                  item: mut.item,
+                  basedOn,
+                  revision,
+                  by,
+                });
+                const atSeq = Number(stored.seq);
+                tx.delete(memoryPageItemsTable)
+                  .where(
+                    and(
+                      eq(memoryPageItemsTable.memory, memory),
+                      eq(memoryPageItemsTable.page, mut.page),
+                      eq(memoryPageItemsTable.item, mut.item),
+                    ),
+                  )
+                  .run();
+                tx.update(memoryPagesTable)
+                  .set({ revision, byJson: JSON.stringify(by), seq: atSeq })
+                  .where(and(eq(memoryPagesTable.memory, memory), eq(memoryPagesTable.page, mut.page)))
+                  .run();
+                snapshotPageRevision(tx.client, memory, mut.page, atSeq);
+                reindexPageFts(tx.client, tx.sqlite, memory, mut.page);
+                bumpChanges(tx.client, memory);
+                versions.set(`page:${mut.page}`, { kind: "page", id: mut.page, rev: revision });
+              }
+            }
+
+            // 4. Emit commit marker and store durable idempotent receipt in the same transaction.
+            const receiptId = `rcpt-${createHash("sha256")
+              .update(`${principal}:${memory}:${input.operation}:${input.payloadHash}`)
+              .digest("hex")
+              .slice(0, 16)}`;
+            const marker = tx.emit(BatchCommitted, {
+              memory,
+              operation: input.operation,
+              payloadHash: input.payloadHash,
+              receiptId,
+              ...(input.project === undefined ? {} : { project: input.project }),
+              createdCount: created.length,
+              mutationCount: input.mutations.length,
+              by,
+            });
+            const receipt: BatchCommitReceipt = {
+              operation: input.operation,
+              payloadHash: input.payloadHash,
+              receiptId,
+              seq: Number(marker.seq),
+              created,
+              versions: [...versions.values()],
+            };
+            tx.insert(memoryBatchReceiptsTable)
+              .values({
+                principal,
+                memory,
+                operation: input.operation,
+                payloadHash: input.payloadHash,
+                receiptJson: JSON.stringify(receipt),
+                seq: receipt.seq,
+                createdAt: Number(marker.at),
+              })
+              .run();
+            return receipt;
+          });
+        },
       }),
     );
 

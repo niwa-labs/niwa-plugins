@@ -223,6 +223,21 @@ export const memoryPendingSharesTable = sqliteTable("memory_pending_shares", {
   purpose: text("purpose"),
 });
 
+/** Idempotent receipts for atomic `memory.batch.commit` transactions keyed by `(principal, memory, operation)`. */
+export const memoryBatchReceiptsTable = sqliteTable(
+  "memory_batch_receipts",
+  {
+    principal: text("principal").notNull(),
+    memory: text("memory").notNull(),
+    operation: text("operation").notNull(),
+    payloadHash: text("payload_hash").notNull(),
+    receiptJson: text("receipt_json").notNull(),
+    seq: integer("seq").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.principal, table.memory, table.operation] })],
+);
+
 export const MEMORY_MIGRATIONS: readonly PluginMigration[] = [
   {
     version: 1,
@@ -385,6 +400,22 @@ CREATE TABLE IF NOT EXISTS memory_pending_shares (
 );
 CREATE INDEX IF NOT EXISTS memory_pending_shares_note_idx
   ON memory_pending_shares (memory, note);
+`,
+  },
+  {
+    version: 3,
+    name: "create_memory_batch_receipts",
+    sql: `
+CREATE TABLE IF NOT EXISTS memory_batch_receipts (
+  principal    TEXT    NOT NULL,
+  memory       TEXT    NOT NULL,
+  operation    TEXT    NOT NULL,
+  payload_hash TEXT    NOT NULL,
+  receipt_json TEXT    NOT NULL,
+  seq          INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL,
+  PRIMARY KEY (principal, memory, operation)
+);
 `,
   },
 ];

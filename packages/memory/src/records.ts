@@ -14,6 +14,10 @@ import { RequestId } from "@niwa-labs/requests/records";
 import { BriefingSectionInput, BriefingSectionOutput, SessionRefText, TurnAuthor } from "@niwa-labs/agent/records";
 
 import {
+  BatchCommitInput,
+  BatchCommitReceipt,
+  BatchExpected,
+  BatchMutation,
   ConsolidationCounts,
   ContextItem,
   Directory,
@@ -43,6 +47,7 @@ import {
   SourceRef,
   Withheld,
   canonicalDirectory,
+  memoryBatchCommit,
   memoryConfirm,
   memoryConsolidate,
   memoryContext,
@@ -64,6 +69,10 @@ import {
   memoryTop,
 } from "./actions.ts";
 export {
+  BatchCommitInput,
+  BatchCommitReceipt,
+  BatchExpected,
+  BatchMutation,
   ConsolidationCounts,
   ContextItem,
   MAX_NOTES,
@@ -86,6 +95,7 @@ export {
   SourceRef,
   Withheld,
   canonicalDirectory,
+  memoryBatchCommit,
   memoryConfirm,
   memoryConsolidate,
   memoryContext,
@@ -257,8 +267,25 @@ export const Consolidated = record(
   }),
 );
 
+/** Commit marker for an atomic `memory.batch.commit` transaction. */
+export const BatchCommitted = record(
+  "memory.batch.committed",
+  z
+    .object({
+      memory: MemoryName,
+      operation: z.string().uuid(),
+      payloadHash: z.string().regex(/^[a-f0-9]{64}$/),
+      receiptId: z.string().min(1),
+      project: Project.optional(),
+      createdCount: z.number().int().nonnegative(),
+      mutationCount: z.number().int().positive(),
+      by: TurnAuthor,
+    })
+    .strict(),
+);
+
 /** The record types the module declares. */
-export const MEMORY_TYPES = [NoteWritten, NoteCorroborated, NoteConfirmed, NoteCorrected, NoteRetracted, NoteErased, NoteLifted, NoteDropped, PageWritten, PageItemChanged, DigestTaken, ShareWanted, ShareAnswered, ConsolidationStarted, Consolidated] as const;
+export const MEMORY_TYPES = [NoteWritten, NoteCorroborated, NoteConfirmed, NoteCorrected, NoteRetracted, NoteErased, NoteLifted, NoteDropped, PageWritten, PageItemChanged, DigestTaken, ShareWanted, ShareAnswered, ConsolidationStarted, Consolidated, BatchCommitted] as const;
 
 /** The section of an agent's briefing the module writes: the top layer of its memory, for its project. */
 export const memoryBrief = actionRef("memory.brief", {

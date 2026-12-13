@@ -521,3 +521,101 @@ export const memoryConsolidate = actionRef("memory.consolidate", {
     hasMore: z.literal(true).optional(),
   }),
 });
+
+/** Precondition on a note or page revision checked atomically inside `memory.batch.commit`. */
+export const BatchExpected = z
+  .object({
+    kind: z.enum(["note", "page"]),
+    id: z.string().min(1).max(256),
+    rev: z.number().int().positive().nullable(),
+  })
+  .strict();
+export type BatchExpected = z.output<typeof BatchExpected>;
+
+/** One atomic mutation applied inside `memory.batch.commit`. */
+export const BatchMutation = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("note.create"),
+      temp: z.string().min(1).max(128),
+      text: NoteText,
+      about: NoteAbout,
+      sourceRecord: z.string().min(1).max(256),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("note.correct"),
+      note: NoteId,
+      text: NoteText,
+      sourceRecord: z.string().min(1).max(256),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("note.retract"),
+      note: NoteId,
+      reason: z.string().trim().min(1).max(500),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("page.create"),
+      page: PageName,
+      title: PageTitle,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("item.put"),
+      page: PageName,
+      item: PageItemId,
+      noteOrTemp: z.string().min(1).max(128),
+      position: z.number().int().nonnegative(),
+      context: z.string().trim().min(1).max(NOTE_TEXT_MAX).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("item.remove"),
+      page: PageName,
+      item: PageItemId,
+    })
+    .strict(),
+]);
+export type BatchMutation = z.output<typeof BatchMutation>;
+
+const Sha256Hex = z.string().regex(/^[a-f0-9]{64}$/);
+
+export const BatchCommitInput = z
+  .object({
+    memory: MemoryName,
+    project: Project.optional(),
+    operation: z.string().uuid(),
+    payloadHash: Sha256Hex,
+    expected: z.array(BatchExpected).max(128),
+    mutations: z.array(BatchMutation).min(1).max(256),
+  })
+  .strict();
+export type BatchCommitInput = z.output<typeof BatchCommitInput>;
+
+export const BatchCommitReceipt = z
+  .object({
+    operation: z.string().uuid(),
+    payloadHash: Sha256Hex,
+    receiptId: z.string().min(1),
+    seq: z.number().int().nonnegative(),
+    created: z.array(z.object({ temp: z.string().min(1), note: NoteId }).strict()),
+    versions: z.array(
+      z.object({ kind: z.enum(["note", "page"]), id: z.string().min(1), rev: z.number().int().positive() }).strict(),
+    ),
+  })
+  .strict();
+export type BatchCommitReceipt = z.output<typeof BatchCommitReceipt>;
+
+export const memoryBatchCommit = actionRef("memory.batch.commit", {
+  description:
+    "Atomically commit a batch of note and page mutations with revision CAS checks and idempotent receipt (owner only).",
+  input: BatchCommitInput,
+  output: BatchCommitReceipt,
+});
