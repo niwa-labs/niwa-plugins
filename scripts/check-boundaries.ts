@@ -202,6 +202,13 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/workflow": RECORDS,
   }),
   "@niwa-labs/cass": extraPlugin(),
+  "@niwa-labs/continuity": extraPlugin({
+    "@niwa-labs/commitments": RECORDS,
+    "@niwa-labs/history": RECORDS,
+    "@niwa-labs/memory": RECORDS,
+    "@niwa-labs/sessions": RECORDS,
+    "@niwa-labs/timer": RECORDS,
+  }),
   "@niwa-labs/forge": extraPlugin({}, PLUGIN_FLOW),
   "@niwa-labs/watch": extraPlugin(),
   "@niwa-labs/triage": extraPlugin({

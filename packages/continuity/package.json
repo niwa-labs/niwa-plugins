@@ -1,0 +1,24 @@
+{
+  "name": "@niwa-labs/continuity",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./records": "./src/records.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/commitments": "workspace:*",
+    "@niwa-labs/core": "*",
+    "@niwa-labs/history": "*",
+    "@niwa-labs/memory": "workspace:*",
+    "@niwa-labs/plugin": "*",
+    "@niwa-labs/sessions": "*",
+    "@niwa-labs/timer": "*",
+    "drizzle-orm": "^0.45.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@niwa-labs/testing": "*"
+  }
+}

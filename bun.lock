@@ -79,6 +79,24 @@
         "react-dom": "^19.3.1",
       },
     },
+    "packages/continuity": {
+      "name": "@niwa-labs/continuity",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/commitments": "workspace:*",
+        "@niwa-labs/core": "*",
+        "@niwa-labs/history": "*",
+        "@niwa-labs/memory": "workspace:*",
+        "@niwa-labs/plugin": "*",
+        "@niwa-labs/sessions": "*",
+        "@niwa-labs/timer": "*",
+        "drizzle-orm": "^0.45.4",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "*",
+      },
+    },
     "packages/delegate": {
       "name": "@niwa-labs/delegate",
       "version": "0.4.0",
@@ -289,6 +307,8 @@
 
     "@niwa-labs/commitments": ["@niwa-labs/commitments@workspace:packages/commitments"],
 
+    "@niwa-labs/continuity": ["@niwa-labs/continuity@workspace:packages/continuity"],
+
     "@niwa-labs/core": ["@niwa-labs/core@link:../niwa/packages/core", {}],
 
     "@niwa-labs/delegate": ["@niwa-labs/delegate@workspace:packages/delegate"],
@@ -296,6 +316,8 @@
     "@niwa-labs/evidence": ["@niwa-labs/evidence@workspace:packages/evidence"],
 
     "@niwa-labs/forge": ["@niwa-labs/forge@workspace:packages/forge"],
+
+    "@niwa-labs/history": ["@niwa-labs/history@link:../niwa/packages/history", {}],
 
     "@niwa-labs/kv": ["@niwa-labs/kv@link:../niwa/packages/kv", {}],
 

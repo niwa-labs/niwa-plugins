@@ -12,6 +12,7 @@ version from the first.
 | Package | What it adds |
 | --- | --- |
 | [`@niwa-labs/apps`](packages/apps/README.md) | Publishes and hosts versioned interactive web apps on Niwa with an injected `window.niwa` bridge, persistent state and file storage, sandboxed app workflows and a Cockpit gallery and frame. |
+| [`@niwa-labs/continuity`](packages/continuity/README.md) | Observes sessions without attach, runs dual-clock idle distillation with byte-anchored evidence, projects Living Blackboard workstreams, evaluates conditional return triggers and attention detectors, and runs 3-stage sleep consolidation with owner-reviewed memory commits. |
 | [`@niwa-labs/forge`](packages/forge/README.md) | Watches GitLab repositories and records merge requests, pipelines, jobs and checks. With a configured server token it can act on requests and comments. GitHub servers are configured the same way to read checks and releases for release workflows. |
 | [`@niwa-labs/watch`](packages/watch/README.md) | Reads the journal to track active sessions and workflow runs, recording when they get stuck or recover so workflows can respond. |
 | [`@niwa-labs/triage`](packages/triage/README.md) | Diagnoses stuck sessions and paused workflow runs in shadow mode: deterministic journal triage first, then a read-only diagnostic agent with read-only Niwa MCP tools for ambiguous cases. |
