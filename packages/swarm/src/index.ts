@@ -328,7 +328,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         api.offer(BUILTIN_WORKFLOW, {
           name: SWARM_BUILTIN_WORKFLOW_NAME,
           file: fileURLToPath(new URL("./workflows/swarm-supervisor.ts", import.meta.url)),
-          description: "Deterministic mission supervisor for one independent Niwa Swarm conversation",
+          description: "Deterministic supervisor for one independent Swarm mission",
         });
       }
 
