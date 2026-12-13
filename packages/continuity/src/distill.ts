@@ -905,6 +905,7 @@ export const defaultDeterministicExtractor: DistillExtractor = {
     const totalBytes = entries.reduce((sum, e) => sum + Buffer.byteLength(e.text, "utf8"), 0);
     const inputTokens = Math.max(1, Math.ceil(totalBytes / 4));
     let explicitGoalDirectiveCount = 0;
+    let seenImplicitIntent = false;
 
     for (const entry of entries) {
       if (points.length >= MAX_CAPSULE_POINTS) break;
@@ -1083,12 +1084,13 @@ export const defaultDeterministicExtractor: DistillExtractor = {
       const goalMatch = cleanedText.match(/(?:GOAL|ЦЕЛЬ)\s*:\s*([^\n]+)/i);
       if (goalMatch) explicitGoalDirectiveCount += 1;
 
-      const cleanGoalHint =
-        goalMatch?.[1] !== undefined
-          ? sanitizeDisplayLine(goalMatch[1], 240)
-          : kind === "intent" && entry.role !== "tool"
-            ? sanitizeDisplayLine(cleanedText, 240)
-            : "";
+      let cleanGoalHint = "";
+      if (goalMatch?.[1] !== undefined) {
+        cleanGoalHint = sanitizeDisplayLine(goalMatch[1], 240);
+      } else if (kind === "intent" && entry.role !== "tool" && !seenImplicitIntent) {
+        seenImplicitIntent = true;
+        cleanGoalHint = sanitizeDisplayLine(cleanedText, 240);
+      }
 
       points.push({
         kind,
