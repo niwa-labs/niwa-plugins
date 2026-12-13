@@ -601,10 +601,10 @@ export function projectCapsuleIntoWorkstreams(
       }
     }
 
-    // If this unified capsule (with explicit `streamTitle`) already established a primary stream,
-    // keep subsequent points of the same episode attached to it instead of splintering into duplicates.
+    // If this episode already established a primary stream and this follow-up point has no explicit distinct goal
+    // or distinct entity anchor, keep it attached to the capsule's primary stream instead of splintering per turn.
     if (
-      explicitStreamTitle.length > 0 &&
+      (explicitStreamTitle.length > 0 || (draft.goalHint === undefined && entityAnchors.length === 0)) &&
       capsulePrimaryStreamId !== null &&
       exactStreamScores.size === 0 &&
       !excludedStreams.has(capsulePrimaryStreamId)
