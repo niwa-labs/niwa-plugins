@@ -50,7 +50,7 @@ interface DrainBatch {
 export default workflow(
   {
     name: "swarm-supervisor",
-    description: "Deterministic mission supervisor for one independent Niwa Swarm conversation",
+    description: "Deterministic supervisor for one independent Swarm mission",
     input: SupervisorInput,
     output: z.object({
       mission: z.string(),
