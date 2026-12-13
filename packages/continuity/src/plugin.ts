@@ -14,6 +14,7 @@ import type { ActionContext, Caller, Principal, StoredRecord, SyncResult } from 
 import { plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginApi, ServiceContext } from "@niwa-labs/plugin";
 import { sleepKey, timerSleepRequest } from "@niwa-labs/timer/records";
+import { SwarmRollup } from "@niwa-labs/swarm/records";
 
 import {
   assertRequestBodyLimit,
@@ -176,6 +177,7 @@ import {
   projectCapsuleIntoWorkstreams,
   unlinkPointFromWorkstream,
   updateWorkstream,
+  upsertSwarmMissionAnchor,
 } from "./workstreams.ts";
 
 export interface DreamScheduleConfig {
@@ -840,6 +842,16 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
             if (data.memory && data.note) {
               api.db.transaction((tx) => {
                 handleMemoryNoteErased(tx, { memoryId: data.memory!, noteId: data.note!, now });
+              });
+            }
+          } else if (rec.type === SwarmRollup.name) {
+            const parsed = SwarmRollup.schema.safeParse(rec.data);
+            if (parsed.success) {
+              api.db.transaction((tx) => {
+                upsertSwarmMissionAnchor(tx, parsed.data, {
+                  now,
+                  defaultScope: options.defaultScope ?? "default",
+                });
               });
             }
           } else if (rec.type === "timer.slept") {

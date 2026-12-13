@@ -285,6 +285,34 @@ export function normalizeScopeFromCwd(cwd: string | null | undefined, defaultSco
   return slug;
 }
 
+/**
+ * Resolve Continuity scope strictly from a verified Git root identity (`rootId` / `rootLabel`),
+ * NEVER deriving scope from a linked worktree basename such as `wt-...` (Section 3.5).
+ */
+export function resolveScopeFromVerifiedRoot(
+  rootId: string | null | undefined,
+  rootLabel?: string | null,
+  defaultScope = "default",
+): string {
+  const candidate =
+    typeof rootLabel === "string" && rootLabel.trim().length > 0 && !/^wt-[a-z0-9_-]+$/i.test(rootLabel.trim())
+      ? rootLabel.trim()
+      : typeof rootId === "string" && rootId.trim().length > 0
+        ? rootId.trim()
+        : "";
+  if (candidate.length === 0) return defaultScope;
+  const slug = candidate
+    .replace(/[^A-Za-z0-9._:-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 120);
+  if (slug.length === 0 || /^wt-[a-z0-9_-]+$/i.test(slug)) {
+    return typeof rootId === "string" && rootId.trim().length > 0
+      ? rootId.trim().slice(0, 120)
+      : defaultScope;
+  }
+  return slug;
+}
+
 /** Default scope resolver maps canonical cwd (normalized to project slug) or scopeHint to a scope, enforcing exclude/private/incognito flags. */
 export function defaultScopeResolver(defaultScope = "default"): ScopeResolver {
   return (meta) => {

@@ -14,6 +14,7 @@
     "@niwa-labs/memory": "workspace:*",
     "@niwa-labs/plugin": "*",
     "@niwa-labs/sessions": "*",
+    "@niwa-labs/swarm": "workspace:*",
     "@niwa-labs/timer": "*",
     "drizzle-orm": "^0.45.4",
     "zod": "^4.6.7"

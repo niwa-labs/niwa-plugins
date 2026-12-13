@@ -59,7 +59,9 @@ import {
   continuityWorkstreamLinksTable,
   continuityWorkstreamsTable,
 } from "./schema.ts";
-import { toSourceView } from "./sources.ts";
+import { toSourceView, resolveScopeFromVerifiedRoot } from "./sources.ts";
+import type { z } from "zod";
+import type { SwarmRollup } from "@niwa-labs/swarm/records";
 
 export interface StoredWorkstreamSummary {
   readonly delta: Line | null;
@@ -1746,4 +1748,162 @@ export function buildOverviewBoard(params: {
     dreams,
     health,
   };
+}
+
+type SwarmRollupData = z.output<typeof SwarmRollup.schema>;
+
+function mapSwarmStateToWsState(state: SwarmRollupData["state"]): WsState {
+  switch (state) {
+    case "completed":
+      return "done";
+    case "cancelled":
+    case "failed":
+      return "archived";
+    case "paused":
+      return "waiting";
+    case "creating":
+    case "running":
+    case "draining":
+    case "closing":
+      return "active";
+  }
+}
+
+/**
+ * Upsert ONE Continuity workstream anchor per Swarm mission from a verified `SwarmRollup` record
+ * (Section 3.5 & 5: 2F).
+ *
+ * Resolves scope strictly from the verified `rootId` (never `basename(wt-...)`), stores zero
+ * private board bodies, and never alters classification of unrelated sessions.
+ */
+export function upsertSwarmMissionAnchor(
+  tx: ContinuityTx,
+  rollup: SwarmRollupData,
+  opts: { readonly now: number; readonly defaultScope?: string },
+): Ws {
+  const scope = resolveScopeFromVerifiedRoot(
+    rollup.rootId,
+    rollup.rootLabel,
+    opts.defaultScope ?? "default",
+  );
+  const id = `ws_swarm_${canonicalSha256(rollup.mission).slice(0, 16)}`;
+  const state = mapSwarmStateToWsState(rollup.state);
+  const title = rollup.title.trim().slice(0, 240) || `Swarm ${rollup.mission}`;
+  const goal = rollup.goal.trim().slice(0, 1000) || title;
+
+  const refs = [
+    rollup.anchor,
+    ...(rollup.summaryRef ? [rollup.summaryRef] : []),
+    ...(rollup.parentRef ? [rollup.parentRef] : []),
+    ...(rollup.evidenceRefs ?? []),
+  ].slice(0, 64);
+
+  const deltaText = `Swarm ${rollup.state}${rollup.attentionCount > 0 ? ` (${rollup.attentionCount} attention)` : ""}: ${title}`.slice(
+    0,
+    1000,
+  );
+
+  const summary: StoredWorkstreamSummary = {
+    delta: { text: deltaText, refs },
+    understanding: [{ text: goal, refs: [rollup.anchor] }],
+    openLoops: rollup.attentionCount,
+    sessionCount: 0,
+    disputed: false,
+  };
+
+  const existing = tx
+    .select()
+    .from(continuityWorkstreamsTable)
+    .where(eq(continuityWorkstreamsTable.id, id))
+    .get();
+
+  if (existing === undefined) {
+    const pub = publishEvent(tx, {
+      type: "continuity.workstream.changed",
+      scope,
+      entityId: id,
+      rev: 1,
+      at: opts.now,
+      data: { change: "created" },
+    });
+    const row = {
+      id,
+      scope,
+      title,
+      goal,
+      state,
+      summaryJson: JSON.stringify(summary),
+      rev: 1,
+      changedAt: opts.now,
+      seq: pub.seq,
+    };
+    tx.insert(continuityWorkstreamsTable).values(row).run();
+    recordChange(tx, {
+      scope,
+      seq: pub.seq,
+      streamId: id,
+      at: opts.now,
+      text: deltaText.slice(0, 240),
+      refs,
+      kind: "status",
+    });
+    publishEvent(tx, {
+      type: "continuity.view.changed",
+      scope,
+      entityId: id,
+      rev: 1,
+      at: opts.now,
+      data: { sections: ["streams", "changes"], streamId: id },
+    });
+    return toWsView(row);
+  }
+
+  const nextRev = existing.rev + 1;
+  const change = existing.state !== state ? "status" : "projection";
+  const pub = publishEvent(tx, {
+    type: "continuity.workstream.changed",
+    scope: existing.scope,
+    entityId: id,
+    rev: nextRev,
+    at: opts.now,
+    data: { change },
+  });
+
+  tx.update(continuityWorkstreamsTable)
+    .set({
+      title,
+      goal,
+      state,
+      summaryJson: JSON.stringify(summary),
+      rev: nextRev,
+      changedAt: opts.now,
+      seq: pub.seq,
+    })
+    .where(eq(continuityWorkstreamsTable.id, id))
+    .run();
+
+  recordChange(tx, {
+    scope: existing.scope,
+    seq: pub.seq,
+    streamId: id,
+    at: opts.now,
+    text: deltaText.slice(0, 240),
+    refs,
+    kind: "status",
+  });
+  publishEvent(tx, {
+    type: "continuity.view.changed",
+    scope: existing.scope,
+    entityId: id,
+    rev: nextRev,
+    at: opts.now,
+    data: { sections: ["streams", "changes"], streamId: id },
+  });
+
+  const updated = tx
+    .select()
+    .from(continuityWorkstreamsTable)
+    .where(eq(continuityWorkstreamsTable.id, id))
+    .get()!;
+  return toWsView(updated);
 }
