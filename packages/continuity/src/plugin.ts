@@ -65,6 +65,7 @@ import {
   createHostMemoryPort,
   getDreamDecision,
   getDreamDiff,
+  getMemoryBinding,
   handleMemoryNoteErased,
   listDreamRuns,
   reconcilePendingDecision,
@@ -177,13 +178,70 @@ import {
   updateWorkstream,
 } from "./workstreams.ts";
 
+export interface DreamScheduleConfig {
+  /** Local wall-clock hour (0–23), e.g. 3 for 03:30. */
+  readonly hour: number;
+  /** Local wall-clock minute (0–59), e.g. 30 for 03:30. */
+  readonly minute: number;
+  /** Optional IANA time zone (defaults to host local time zone). */
+  readonly timeZone?: string;
+}
+
+/** Format `YYYY-MM-DD` and current local hour/minute in `timeZone`. */
+export function localWallClock(atMs: number, timeZone?: string): {
+  readonly localDate: string;
+  readonly hour: number;
+  readonly minute: number;
+} {
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    ...(timeZone ? { timeZone } : {}),
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = fmt.formatToParts(new Date(atMs));
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  const hourNum = Number(get("hour")) % 24;
+  return {
+    localDate: `${get("year")}-${get("month")}-${get("day")}`,
+    hour: hourNum,
+    minute: Number(get("minute")),
+  };
+}
+
+/** Compute the next UTC epoch ms >= `nowMs + 1000` when local wall clock reaches `hour:minute`. */
+export function nextDreamWallClockMs(nowMs: number, schedule: DreamScheduleConfig): number {
+  const targetH = Math.max(0, Math.min(23, Math.floor(schedule.hour)));
+  const targetM = Math.max(0, Math.min(59, Math.floor(schedule.minute)));
+  const cur = localWallClock(nowMs, schedule.timeZone);
+  const curMins = cur.hour * 60 + cur.minute;
+  const targetMins = targetH * 60 + targetM;
+  const deltaMins = targetMins > curMins ? targetMins - curMins : 24 * 60 - curMins + targetMins;
+  let candidate = Math.floor(nowMs / 60_000) * 60_000 + deltaMins * 60_000;
+  // Adjust up to +/- 120 min for DST transitions so local wall clock matches exactly.
+  for (let i = 0; i < 6; i++) {
+    const check = localWallClock(candidate, schedule.timeZone);
+    const diff = targetMins - (check.hour * 60 + check.minute);
+    if (diff === 0) break;
+    const wrapped = diff > 720 ? diff - 1440 : diff < -720 ? diff + 1440 : diff;
+    candidate += wrapped * 60_000;
+  }
+  if (candidate <= nowMs) candidate += 24 * 60 * 60_000;
+  return candidate;
+}
+
 export interface ContinuityOptions {
   /** Default single scope when caller omits `scope` (only used if unambiguous). */
   readonly defaultScope?: string;
   /** Authorized scopes for a caller (defaults to all known scopes for owner). */
   readonly allowedScopes?: readonly string[] | ((caller: Caller) => readonly string[]);
-  /** Initial explicit scope -> (memoryId, project) bindings for sleep consolidation. */
+  /** Initial explicit scope -> (memoryId, project) bindings for sleep consolidation (use `@host` for default across all scopes). */
   readonly memoryBindings?: readonly MemoryBindingConfig[];
+  /** Optional nightly sleep schedule (e.g. `{ hour: 3, minute: 30, timeZone: "Europe/Moscow" }`). */
+  readonly dreamSchedule?: DreamScheduleConfig;
   /** Optional base `@host` config overrides (still defaults to `enabled: false, warmHuman: false, warmAi: false`). */
   readonly defaultConfig?: Partial<Config>;
   /** Scope/ACL resolver for observed sessions. */
@@ -273,6 +331,7 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
       let stopped = false;
       let cancelWakeup: (() => void) | null = null;
       let cancelReconcile: (() => void) | null = null;
+      let cancelDream: (() => void) | null = null;
       let serviceCtx: ServiceContext | null = null;
       const observedCommitments = new Map<string, ObservedCommitment>();
 
@@ -879,6 +938,42 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
           });
         }
 
+        // Schedule optional nightly sleep consolidation across active scopes with a memory binding.
+        const armNightlyDream = () => {
+          if (stopped || !options.dreamSchedule || serviceCtx === null) return;
+          const nextAt = nextDreamWallClockMs(clock(), options.dreamSchedule);
+          cancelDream = serviceCtx.schedule(nextAt, async () => {
+            cancelDream = null;
+            if (stopped || !api.db.open || !options.dreamSchedule) return;
+            const { localDate } = localWallClock(clock(), options.dreamSchedule.timeZone);
+            try {
+              const scopes = [
+                ...new Set(
+                  api.db.client
+                    .select({ scope: continuitySourcesTable.scope })
+                    .from(continuitySourcesTable)
+                    .where(eq(continuitySourcesTable.state, "active"))
+                    .all()
+                    .map((r) => r.scope),
+                ),
+              ];
+              for (const scope of scopes) {
+                if (stopped) break;
+                if (getMemoryBinding(api.db, scope) === undefined) continue;
+                try {
+                  await controller.runScheduledDream(scope, localDate);
+                } catch {
+                  // Non-fatal per scope (e.g. already running or no new capsules).
+                }
+              }
+            } catch {
+              // Non-fatal; retry next night.
+            }
+            armNightlyDream();
+          });
+        };
+        armNightlyDream();
+
         options.onReady?.(controller);
 
         return () => {
@@ -891,6 +986,10 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
           if (cancelReconcile !== null) {
             cancelReconcile();
             cancelReconcile = null;
+          }
+          if (cancelDream !== null) {
+            cancelDream();
+            cancelDream = null;
           }
           // Release active Continuity leases cleanly on shutdown/disable without deleting primary sources!
           if (api.db.open) {

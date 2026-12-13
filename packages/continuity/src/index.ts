@@ -3,8 +3,8 @@
  */
 
 export * from "./records.ts";
-export { continuityPlugin, continuityPlugin as continuity } from "./plugin.ts";
-export type { ContinuityController, ContinuityOptions } from "./plugin.ts";
+export { continuityPlugin, continuityPlugin as continuity, localWallClock, nextDreamWallClockMs } from "./plugin.ts";
+export type { ContinuityController, ContinuityOptions, DreamScheduleConfig } from "./plugin.ts";
 export { CONTINUITY_MIGRATIONS } from "./migrations.ts";
 export * from "./schema.ts";
 export { classifySource } from "./classifier.ts";

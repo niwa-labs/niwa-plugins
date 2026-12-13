@@ -7,6 +7,8 @@ import {
   continuityActions,
   continuityFactVersionsTable,
   defaultDreamVerifier,
+  localWallClock,
+  nextDreamWallClockMs,
   queryFactAsOf,
   scoreDreamFeatures,
   startDreamRun,
@@ -873,4 +875,44 @@ test("standalone isolation: full Continuity lifecycle with ZERO rin plugin and Z
   const board = await host.ownerCall<Board>("continuity.overview", { scope: "solo" });
   expect(board.streams.items.length).toBeGreaterThanOrEqual(1);
   expect(board.attention.items.some((s) => s.detector === "return")).toBe(true);
+});
+
+test("@host memory binding fallback enables dream across arbitrary project scopes and nextDreamWallClockMs schedules 03:30 local time", async () => {
+  const host = await createContinuityHost({
+    withMemory: true,
+    continuity: {
+      defaultConfig: { enabled: true },
+      memoryBindings: [{ scope: "@host", memoryId: "main", grantRef: "host:default" }],
+    },
+  });
+  const t0 = host.clock.now();
+  host.port.putSession(
+    {
+      installation: "claude",
+      nativeId: "proj-s1",
+      harness: "claude-code",
+      scopeHint: "niwa-labs",
+      lastMeaningfulAt: t0,
+      head: 1,
+      terminal: true,
+      classification: { origin: "external" },
+    },
+    [{ stableId: "p-1", ord: 0, role: "owner", at: t0, text: "Remember: always verify schema before commit.", complete: true }],
+  );
+  host.controller.ingestSource(host.port.sessions.get("claude:proj-s1:inc-1")!.metadata);
+  await host.controller.tick();
+
+  // Scope "niwa-labs" has no direct binding; @host fallback lets dream run cleanly!
+  const run = await host.ownerCall<Run>("continuity.dream.run", {
+    scope: "niwa-labs",
+    key: randomUUID(),
+  });
+  expect(["review", "complete"]).toContain(run.state);
+
+  // Nightly wall-clock scheduling at 03:30 Europe/Moscow:
+  // 2026-12-13T20:15:00Z is 2026-12-13 23:15 MSK -> next 03:30 MSK is 2026-12-14 00:30Z.
+  const nowMs = Date.parse("2026-12-13T20:15:00Z");
+  const nextMs = nextDreamWallClockMs(nowMs, { hour: 3, minute: 30, timeZone: "Europe/Moscow" });
+  expect(nextMs).toBeGreaterThan(nowMs);
+  expect(localWallClock(nextMs, "Europe/Moscow")).toEqual({ localDate: "2026-12-14", hour: 3, minute: 30 });
 });

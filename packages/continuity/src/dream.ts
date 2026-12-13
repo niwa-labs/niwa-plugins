@@ -372,11 +372,24 @@ export function setMemoryBinding(
 
 export function getMemoryBinding(db: PluginDb, scope: string) {
   if (!db.open) return undefined;
-  return db.client
+  const direct = db.client
     .select()
     .from(continuityMemoryBindingsTable)
     .where(eq(continuityMemoryBindingsTable.scope, scope))
     .get();
+  if (direct !== undefined) return direct;
+  if (scope === "@host") return undefined;
+  const fallback = db.client
+    .select()
+    .from(continuityMemoryBindingsTable)
+    .where(eq(continuityMemoryBindingsTable.scope, "@host"))
+    .get();
+  if (fallback === undefined) return undefined;
+  return {
+    ...fallback,
+    scope,
+    project: fallback.project ?? (scope.startsWith("/") ? scope : null),
+  };
 }
 
 interface StoredOpPatch {
