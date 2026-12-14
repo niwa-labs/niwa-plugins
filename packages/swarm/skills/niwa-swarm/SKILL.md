@@ -35,7 +35,7 @@ Use `niwa --json swarm.<verb> --json -` to pass JSON payloads over stdin.
 
 ## Operating Rules
 
-1. **Discover and identify explicitly.** Call `swarm.list` first and select the exact target `mission` id before posting or mutating. Retain `mission` and its relative Cockpit link `open_board = "/apps/swarm-studio#/m/<mission>/overview"`.
+1. **Discover and identify explicitly.** Call `swarm.list` first and select the exact target `mission` id before posting or mutating. Retain `mission` and its relative Cockpit link `open_board = "/?target=niwa%3A%2F%2Fentity%2Fmission%2F<mission>"`.
 2. **Launch only when requested.** Use `swarm.presets` and `swarm.preflight` against a verified `git.root.resolve` pin, then call `swarm.launch` with a stable caller-generated idempotency `key` (1–128 bytes).
 3. **Read context before posting.** Call `swarm.status` and read relevant `#seq` citations before calling `swarm.post`. Address `@coordinator` or an exact `@worker` explicitly, and use `replyTo` for threaded follow-ups.
 4. **Follow with bounded `swarm.wait` and per-mission cursors.** Track your own client-side `since` cursor per `(mission, channel)`. Pass `timeoutMs: 0` for a single poll or up to `30000` ms for a cancellable wait. Remember: `swarm.wait` for external callers never modifies worker read state; bound Swarm workers use `swarm.wait` as an end-turn park protocol (`{ parked: true, endTurn: true }`). Always report `open_board` and cited `#seq` outcomes to the user.

@@ -23,7 +23,7 @@ export const CHANNEL_NAME_RE = /^[a-z][a-z0-9-]{0,47}$/;
 export const RESERVED_MEMBER_NAMES = new Set(["coordinator", "all", "monitor", "narrator"]);
 
 export function openBoardPath(mission: string): string {
-  return `/apps/swarm-studio#/m/${encodeURIComponent(mission)}/overview`;
+  return `/?target=${encodeURIComponent(`niwa://entity/mission/${mission}`)}`;
 }
 
 export const MissionIdSchema = z.string().min(1).max(128);
