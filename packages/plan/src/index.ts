@@ -13,7 +13,6 @@
  * `plan_operations`) alongside emitted `plan.revised` / `plan.unchanged` journal records.
  */
 
-import { fileURLToPath } from "node:url";
 import { and, asc, desc, eq, gt, lt, or, sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
@@ -29,11 +28,13 @@ import {
   previewText,
   stableJson,
 } from "@niwa-labs/core";
-import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
+import { plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 
 import { PLAN_TYPES, PlanRevised, PlanUnchanged, planGet, planList, planSet } from "./records.ts";
 import type { PlanItem, PlanRevisedData, PlanSummary, PlanView, PlanViewItem } from "./records.ts";
+import { createPlanSurfaces } from "./surface.ts";
 
 export * from "./records.ts";
 
@@ -155,6 +156,7 @@ function projectPlanItem(item: PlanItem, detail: "summary" | "full"): PlanViewIt
       text: item.text,
       state: item.state,
       ...(cleanedNote === undefined ? {} : { note: cleanedNote }),
+      ...(item.expectedCalls === undefined ? {} : { expectedCalls: item.expectedCalls }),
     };
   }
   const textPreview = previewText(item.text, 240);
@@ -170,6 +172,7 @@ function projectPlanItem(item: PlanItem, detail: "summary" | "full"): PlanViewIt
           note: notePreview.text,
           ...(notePreview.truncated ? { noteTruncated: true as const } : {}),
         }),
+    ...(item.expectedCalls === undefined ? {} : { expectedCalls: item.expectedCalls }),
   };
 }
 
@@ -194,8 +197,11 @@ export function plan(): Plugin {
   return plugin("plan", (api) => {
     api.db.migrate(PLAN_MIGRATIONS);
     api.declare(...PLAN_TYPES);
-    // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "plan", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
+
+    const surfaces = createPlanSurfaces({ db: api.db });
+    api.offer(SURFACE_SOURCE, surfaces.source);
+    api.offer(GLANCE_SLICE, surfaces.slice);
+    api.offer(UI_MODULE, surfaces.uiModule);
 
     let clock: () => number = Date.now;
     api.service((ctx) => {

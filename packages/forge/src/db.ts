@@ -153,6 +153,41 @@ export const forgeMergeOperationsTable = sqliteTable("forge_merge_operations", {
   outcomeJson: text("outcome_json"),
 });
 
+/** Per-PR latest review states per reviewer, keyed by `(host, project_id, pr_number, reviewer)`. */
+export const forgePrReviewsTable = sqliteTable(
+  "forge_pr_reviews",
+  {
+    host: text("host").notNull(),
+    projectId: integer("project_id").notNull(),
+    prNumber: integer("pr_number").notNull(),
+    reviewer: text("reviewer").notNull(),
+    state: text("state").notNull(),
+    seq: integer("seq").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.host, table.projectId, table.prNumber, table.reviewer] }),
+    index("forge_pr_reviews_pr_idx").on(table.host, table.projectId, table.prNumber),
+  ],
+);
+
+/** Observed comments on pull requests, keyed by `(host, project_id, pr_number, comment_id)`. */
+export const forgePrCommentsTable = sqliteTable(
+  "forge_pr_comments",
+  {
+    host: text("host").notNull(),
+    projectId: integer("project_id").notNull(),
+    prNumber: integer("pr_number").notNull(),
+    commentId: integer("comment_id").notNull(),
+    discussion: text("discussion"),
+    author: text("author").notNull(),
+    seq: integer("seq").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.host, table.projectId, table.prNumber, table.commentId] }),
+    index("forge_pr_comments_pr_idx").on(table.host, table.projectId, table.prNumber),
+  ],
+);
+
 export const FORGE_MIGRATIONS: readonly PluginMigration[] = [
   {
     version: 1,
@@ -250,6 +285,37 @@ CREATE TABLE IF NOT EXISTS forge_merge_operations (
 );
 `,
   },
+  {
+    version: 2,
+    name: "create_forge_pr_activity_and_lookup_indexes",
+    sql: `
+CREATE TABLE IF NOT EXISTS forge_pr_reviews (
+  host       TEXT    NOT NULL,
+  project_id INTEGER NOT NULL,
+  pr_number  INTEGER NOT NULL,
+  reviewer   TEXT    NOT NULL,
+  state      TEXT    NOT NULL,
+  seq        INTEGER NOT NULL,
+  PRIMARY KEY (host, project_id, pr_number, reviewer)
+);
+CREATE INDEX IF NOT EXISTS forge_pr_reviews_pr_idx ON forge_pr_reviews (host, project_id, pr_number);
+
+CREATE TABLE IF NOT EXISTS forge_pr_comments (
+  host       TEXT    NOT NULL,
+  project_id INTEGER NOT NULL,
+  pr_number  INTEGER NOT NULL,
+  comment_id INTEGER NOT NULL,
+  discussion TEXT,
+  author     TEXT    NOT NULL,
+  seq        INTEGER NOT NULL,
+  PRIMARY KEY (host, project_id, pr_number, comment_id)
+);
+CREATE INDEX IF NOT EXISTS forge_pr_comments_pr_idx ON forge_pr_comments (host, project_id, pr_number);
+
+CREATE INDEX IF NOT EXISTS forge_prs_host_path_number_idx ON forge_prs (host, path, number);
+CREATE INDEX IF NOT EXISTS forge_merges_host_path_pr_idx ON forge_merges (host, path, pr_number);
+`,
+  },
 ];
 
 function updateLastEvent(client: DrizzleDb, repo: Repo, source: Source): void {
@@ -298,12 +364,59 @@ export function projectObservedRecord(client: DrizzleDb, stored: StoredRecord): 
     }
     case PrReview.name: {
       const parsed = PrReview.schema.safeParse(stored.data);
-      if (parsed.success) updateLastEvent(client, parsed.data.pr.repo, parsed.data.source);
+      if (parsed.success) {
+        const { pr, reviewer, state, source } = parsed.data;
+        updateLastEvent(client, pr.repo, source);
+        client
+          .insert(forgePrReviewsTable)
+          .values({
+            host: pr.repo.host,
+            projectId: pr.repo.projectId,
+            prNumber: pr.number,
+            reviewer,
+            state,
+            seq: atSeq,
+          })
+          .onConflictDoUpdate({
+            target: [
+              forgePrReviewsTable.host,
+              forgePrReviewsTable.projectId,
+              forgePrReviewsTable.prNumber,
+              forgePrReviewsTable.reviewer,
+            ],
+            set: { state, seq: atSeq },
+          })
+          .run();
+      }
       return;
     }
     case PrComment.name: {
       const parsed = PrComment.schema.safeParse(stored.data);
-      if (parsed.success) updateLastEvent(client, parsed.data.pr.repo, parsed.data.source);
+      if (parsed.success) {
+        const { pr, comment, discussion, author, source } = parsed.data;
+        updateLastEvent(client, pr.repo, source);
+        client
+          .insert(forgePrCommentsTable)
+          .values({
+            host: pr.repo.host,
+            projectId: pr.repo.projectId,
+            prNumber: pr.number,
+            commentId: comment,
+            discussion: discussion ?? null,
+            author,
+            seq: atSeq,
+          })
+          .onConflictDoUpdate({
+            target: [
+              forgePrCommentsTable.host,
+              forgePrCommentsTable.projectId,
+              forgePrCommentsTable.prNumber,
+              forgePrCommentsTable.commentId,
+            ],
+            set: { discussion: discussion ?? null, author, seq: atSeq },
+          })
+          .run();
+      }
       return;
     }
     case PrOpened.name: {

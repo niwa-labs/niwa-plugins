@@ -1,17 +1,24 @@
 /**
- * Workflow discovery, atomic pre-publish validation, registration (`workflow.register`),
- * and trigger subscription management (`workflow.install` / `workflow.uninstall`) for Niwa Apps.
+ * Workflow discovery, atomic pre-publish validation (`workflow.check`),
+ * and immutable prepared registrations (`workflow.register` without mutating live bindings)
+ * for generation-atomic Niwa App releases (Astra §2.7).
  */
 
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { and, eq } from "drizzle-orm";
 
 import { EntityDescription, DESCRIPTION_MAX, DESCRIPTION_MIN } from "@niwa-labs/core";
 import type { ActionContext } from "@niwa-labs/core";
-import { workflowCheck, workflowInstall, workflowRegister, workflowUninstall } from "@niwa-labs/workflow/records";
+import type { PluginDb } from "@niwa-labs/plugin";
+import { workflowCheck, workflowGet, workflowRegister } from "@niwa-labs/workflow/records";
 
+import { appWorkflowArtifactsTable } from "./db.ts";
 import { AppRefusal, AppWorkflowCheckError } from "./errors.ts";
 import type { AppWorkflowCheckReport, AppWorkflowDiagnosticItem } from "./errors.ts";
-import type { AppId, AppTriggerSpec } from "./records.ts";
+import type { AppId, AppTriggerSpec, AppWorkflowBinding } from "./records.ts";
 
 /** One workflow script discovered under `workflows/*.ts` inside a bundle. */
 export interface DiscoveredWorkflow {
@@ -19,49 +26,86 @@ export interface DiscoveredWorkflow {
   readonly name: string;
   /** Relative bundle path (`workflows/review.ts`). */
   readonly relPath: string;
-}
-
-/** Existing workflow binding stored in SQLite `app_workflows`. */
-export interface ExistingWorkflowBinding {
-  readonly workflowId: string;
-  readonly installationId: string | null;
-}
-
-/** Registered workflow binding returned after publish registration. */
-export interface RegisteredWorkflowBinding {
-  readonly name: string;
-  readonly workflowId: string;
-  readonly installationId?: string;
+  /** Content sha256 hex of this workflow script. */
+  readonly scriptHash: string;
 }
 
 const WORKFLOW_FILE_RE = /^workflows\/([^/]+)\.ts$/;
+const HELPER_CODE_EXTS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"]);
 
 /**
  * Discover top-level `workflows/*.ts` scripts inside a bundle.
  * Excludes type declarations (`*.d.ts`), tests (`*.test.ts`, `*.spec.ts`), and private helpers (`_*.ts`).
+ *
+ * Computes a transitive `scriptHash` incorporating the entry script plus all local code helper files
+ * (e.g. `workflows/_*.ts`, `workflows/lib/*.ts`, shared non-manifest `.ts`/`.js`/`.json` helpers), so
+ * modifying a helper always produces a distinct immutable workflow artifact while HTML-only edits reuse
+ * the existing immutable workflow registration.
  */
 export function discoverBundleWorkflows(files: ReadonlyMap<string, Buffer>): DiscoveredWorkflow[] {
-  const found: DiscoveredWorkflow[] = [];
+  const topLevelWorkflows = new Set<string>();
   for (const relPath of files.keys()) {
     if (relPath.endsWith(".d.ts") || relPath.endsWith(".test.ts") || relPath.endsWith(".spec.ts")) continue;
     const match = WORKFLOW_FILE_RE.exec(relPath);
     if (match === null) continue;
     const name = match[1] ?? "";
-    if (name.length === 0 || name.startsWith("_")) continue;
-    found.push({ name, relPath });
+    if (name.length > 0 && !name.startsWith("_")) {
+      topLevelWorkflows.add(relPath);
+    }
+  }
+
+  // Collect sorted helper code files that any workflow script may import locally.
+  const helperPaths: string[] = [];
+  for (const relPath of files.keys()) {
+    if (relPath === "app.json" || topLevelWorkflows.has(relPath)) continue;
+    if (relPath.endsWith(".d.ts") || relPath.endsWith(".test.ts") || relPath.endsWith(".spec.ts")) continue;
+    const dot = relPath.lastIndexOf(".");
+    const ext = dot >= 0 ? relPath.slice(dot).toLowerCase() : "";
+    if (HELPER_CODE_EXTS.has(ext)) {
+      helperPaths.push(relPath);
+    }
+  }
+  helperPaths.sort();
+
+  const found: DiscoveredWorkflow[] = [];
+  for (const relPath of [...topLevelWorkflows].sort()) {
+    const match = WORKFLOW_FILE_RE.exec(relPath)!;
+    const name = match[1]!;
+    const bytes = files.get(relPath)!;
+    const hasher = createHash("sha256");
+    hasher.update(`entry:${relPath}\0`);
+    hasher.update(bytes);
+    for (const helperPath of helperPaths) {
+      hasher.update(`\0helper:${helperPath}\0`);
+      hasher.update(files.get(helperPath)!);
+    }
+    found.push({ name, relPath, scriptHash: hasher.digest("hex") });
   }
   found.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return found;
+}
+
+/** Assign canonical stable trigger IDs to triggers that omit `id`. */
+export function normalizeTriggers(triggers: readonly AppTriggerSpec[] | undefined): AppTriggerSpec[] {
+  if (triggers === undefined || triggers.length === 0) return [];
+  const usedIds = new Set<string>();
+  return triggers.map((spec, idx) => {
+    const baseId = spec.id ?? `${spec.workflow}:${spec.every !== undefined ? `every-${String(spec.every)}` : `on-${String(idx)}`}`;
+    if (usedIds.has(baseId)) {
+      throw new AppRefusal("invalid-trigger", `duplicate trigger id "${baseId}" in app.json`);
+    }
+    usedIds.add(baseId);
+    return { ...spec, id: baseId };
+  });
 }
 
 /** Validate `app.json` trigger declarations against the discovered bundle workflows. */
 export function validateTriggers(
   workflows: readonly DiscoveredWorkflow[],
   triggers: readonly AppTriggerSpec[] | undefined,
-): void {
-  if (triggers === undefined || triggers.length === 0) return;
+): AppTriggerSpec[] {
+  if (triggers === undefined || triggers.length === 0) return [];
   const known = new Set(workflows.map((wf) => wf.name));
-  const seen = new Set<string>();
   for (const trigger of triggers) {
     if (!known.has(trigger.workflow)) {
       throw new AppRefusal(
@@ -69,25 +113,21 @@ export function validateTriggers(
         `app.json trigger references unknown workflow "${trigger.workflow}" (expected workflows/${trigger.workflow}.ts)`,
       );
     }
-    if (seen.has(trigger.workflow)) {
-      throw new AppRefusal("invalid-trigger", `app.json declares duplicate trigger entry for workflow "${trigger.workflow}"`);
-    }
-    seen.add(trigger.workflow);
   }
+  return normalizeTriggers(triggers);
 }
 
 /**
- * Atomically check EVERY workflow script via `workflow.check` before moving the active head pointer
- * or registering any workflow. Throws `AppWorkflowCheckError` with full diagnostics if any fails.
+ * Atomically check EVERY workflow script via `workflow.check` before committing or moving head.
  */
 export async function checkBundleWorkflows(
   ctx: ActionContext,
   stageDir: string,
   workflows: readonly DiscoveredWorkflow[],
   triggers: readonly AppTriggerSpec[] | undefined,
-): Promise<AppWorkflowCheckReport[]> {
-  validateTriggers(workflows, triggers);
-  if (workflows.length === 0) return [];
+): Promise<{ readonly reports: AppWorkflowCheckReport[]; readonly normalizedTriggers: AppTriggerSpec[] }> {
+  const normalizedTriggers = validateTriggers(workflows, triggers);
+  if (workflows.length === 0) return { reports: [], normalizedTriggers };
 
   const reports: AppWorkflowCheckReport[] = [];
 
@@ -109,7 +149,6 @@ export async function checkBundleWorkflows(
       if (first.warnings !== undefined) warnings.push(...first.warnings);
       warningsTotal = first.warningsTotal ?? warnings.length;
 
-      // Paginate any remaining error diagnostics so nothing is silently dropped.
       let cursor = first.hasMore && !ok ? first.nextCursor : undefined;
       while (cursor !== undefined) {
         const next = await ctx.step(workflowCheck, { file: filePath, section: "errors", limit: 100, cursor });
@@ -118,7 +157,6 @@ export async function checkBundleWorkflows(
         cursor = next.hasMore ? next.nextCursor : undefined;
       }
 
-      // `workflow.register` requires a valid single-line EntityDescription (3..60 chars).
       if (ok && !EntityDescription.safeParse(description).success) {
         ok = false;
         errors.push({
@@ -157,96 +195,154 @@ export async function checkBundleWorkflows(
     throw new AppWorkflowCheckError(reports);
   }
 
-  return reports;
+  return { reports, normalizedTriggers };
 }
 
 /**
- * Register every checked workflow script from the committed bundle directory, preserving existing
- * `wf-...` ids per `(app_id, name)`, and sync optional `app.json` trigger installations.
+ * Prepare IMMUTABLE workflow registrations for a release BEFORE the atomic generation commit.
+ *
+ * Key safety guarantee (Astra §2.7 item 3):
+ * - NEVER mutates an existing live `wf-...` id before commit!
+ * - Each distinct `(appId, scriptHash)` is registered once as its own immutable `(workflowId, workflowVersion)`.
+ * - Prepared registrations do NOT install triggers or run by themselves; only the committed
+ *   generation pointer activates them atomically.
+ * - Rolling back to an earlier release via `app.activate` automatically re-binds the exact prior
+ *   immutable `(workflowId, workflowVersion)` without code drift.
  */
-export async function registerBundleWorkflows(
+export async function prepareReleaseWorkflows(
   ctx: ActionContext,
+  db: PluginDb,
   args: {
     readonly appId: AppId;
     readonly versionDir: string;
     readonly workflows: readonly DiscoveredWorkflow[];
-    readonly triggers?: readonly AppTriggerSpec[];
-    readonly existing: ReadonlyMap<string, ExistingWorkflowBinding>;
+    readonly now: number;
   },
 ): Promise<{
   readonly workflowsMap: Record<string, string>;
-  readonly bindings: RegisteredWorkflowBinding[];
+  readonly workflowBindings: Record<string, AppWorkflowBinding>;
 }> {
-  const { versionDir, workflows, triggers, existing } = args;
-  const triggerByWorkflow = new Map((triggers ?? []).map((spec) => [spec.workflow, spec] as const));
+  const { appId, versionDir, workflows, now } = args;
   const workflowsMap: Record<string, string> = {};
-  const bindings: RegisteredWorkflowBinding[] = [];
-  const nextNames = new Set(workflows.map((wf) => wf.name));
+  const workflowBindings: Record<string, AppWorkflowBinding> = {};
 
   for (const wf of workflows) {
-    const prev = existing.get(wf.name);
-    const scriptPath = join(versionDir, wf.relPath);
-    const registered = await ctx.step(workflowRegister, {
-      file: scriptPath,
-      ...(prev === undefined ? {} : { id: prev.workflowId as never }),
-    });
+    const cached = db.client
+      .select()
+      .from(appWorkflowArtifactsTable)
+      .where(
+        and(
+          eq(appWorkflowArtifactsTable.appId, String(appId)),
+          eq(appWorkflowArtifactsTable.scriptHash, wf.scriptHash),
+        ),
+      )
+      .get();
 
-    const wfId = String(registered.id);
-    workflowsMap[wf.name] = wfId;
+    let workflowId: string;
+    let workflowVersion: string;
 
-    let installationId: string | undefined;
-    const triggerSpec = triggerByWorkflow.get(wf.name);
-
-    if (triggerSpec !== undefined) {
-      if (prev?.installationId && !registered.added) {
-        installationId = prev.installationId;
-      } else {
-        if (prev?.installationId) {
-          await tryUninstall(ctx, prev.installationId);
-        }
-        const installed = await ctx.step(workflowInstall, {
-          id: wfId as never,
-          description: registered.description,
-        });
-        installationId = String(installed.id);
-      }
-    } else if (prev?.installationId) {
-      await tryUninstall(ctx, prev.installationId);
+    let reusable = false;
+    if (cached !== undefined) {
+      const checkOutcome = await ctx.step.outcome(workflowGet, {
+        id: cached.workflowId as never,
+        version: cached.workflowVersion as never,
+      });
+      reusable = checkOutcome.status === "completed";
     }
 
-    bindings.push({
-      name: wf.name,
-      workflowId: wfId,
-      ...(installationId === undefined ? {} : { installationId }),
-    });
-  }
+    if (reusable && cached !== undefined) {
+      workflowId = cached.workflowId;
+      workflowVersion = cached.workflowVersion;
+    } else {
+      const scriptPath = join(versionDir, wf.relPath);
+      const registered = await ctx.step(workflowRegister, { file: scriptPath });
+      workflowId = String(registered.id);
+      workflowVersion = String(registered.version);
 
-  // Uninstall any stale trigger installations for workflows removed from this bundle.
-  for (const [oldName, oldBinding] of existing) {
-    if (!nextNames.has(oldName) && oldBinding.installationId !== null) {
-      await tryUninstall(ctx, oldBinding.installationId);
+      db.client
+        .insert(appWorkflowArtifactsTable)
+        .values({
+          appId: String(appId),
+          scriptHash: wf.scriptHash,
+          workflowId,
+          workflowVersion,
+          createdAt: now,
+        })
+        .onConflictDoUpdate({
+          target: [appWorkflowArtifactsTable.appId, appWorkflowArtifactsTable.scriptHash],
+          set: { workflowId, workflowVersion },
+        })
+        .run();
     }
+
+    workflowsMap[wf.name] = workflowId;
+    workflowBindings[wf.name] = {
+      workflowId,
+      workflowVersion,
+      relPath: wf.relPath,
+      scriptHash: wf.scriptHash,
+    };
   }
 
-  return { workflowsMap, bindings };
+  return { workflowsMap, workflowBindings };
 }
 
-/** Uninstall all recorded workflow trigger installations owned by an app. */
-export async function uninstallAppTriggers(
+/**
+ * Verify that every workflow binding of a target release is still available in the host workflow registry
+ * before `app.activate` switches to it, re-registering from the immutable stored bundle if needed.
+ */
+export async function ensureReleaseWorkflowsReady(
   ctx: ActionContext,
-  existing: Iterable<ExistingWorkflowBinding>,
-): Promise<number> {
-  let count = 0;
-  for (const binding of existing) {
-    if (binding.installationId === null) continue;
-    if (await tryUninstall(ctx, binding.installationId)) {
-      count += 1;
-    }
-  }
-  return count;
-}
+  db: PluginDb,
+  args: {
+    readonly appId: AppId;
+    readonly versionDir: string;
+    readonly bindings: Readonly<Record<string, AppWorkflowBinding>>;
+    readonly now: number;
+  },
+): Promise<Record<string, AppWorkflowBinding>> {
+  const { appId, versionDir, bindings, now } = args;
+  const verified: Record<string, AppWorkflowBinding> = {};
 
-async function tryUninstall(ctx: ActionContext, installationId: string): Promise<boolean> {
-  const outcome = await ctx.step.outcome(workflowUninstall, { id: installationId as never });
-  return outcome.status === "completed";
+  for (const [name, binding] of Object.entries(bindings)) {
+    const check = await ctx.step.outcome(workflowGet, {
+      id: binding.workflowId as never,
+      ...(binding.workflowVersion === undefined ? {} : { version: binding.workflowVersion as never }),
+    });
+    if (check.status === "completed") {
+      verified[name] = binding;
+      continue;
+    }
+    const relPath = binding.relPath ?? `workflows/${name}.ts`;
+    const scriptPath = join(versionDir, relPath);
+    if (!existsSync(scriptPath)) {
+      throw new AppRefusal(
+        "corrupt-version",
+        `workflow file "${relPath}" is missing for app "${String(appId)}"; cannot activate this release`,
+      );
+    }
+    const scriptHash = createHash("sha256").update(readFileSync(scriptPath)).digest("hex");
+    const registered = await ctx.step(workflowRegister, { file: scriptPath });
+    const workflowId = String(registered.id);
+    const workflowVersion = String(registered.version);
+
+    db.client
+      .insert(appWorkflowArtifactsTable)
+      .values({
+        appId: String(appId),
+        scriptHash,
+        workflowId,
+        workflowVersion,
+        createdAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [appWorkflowArtifactsTable.appId, appWorkflowArtifactsTable.scriptHash],
+        set: { workflowId, workflowVersion },
+      })
+      .run();
+
+    verified[name] = { workflowId, workflowVersion, relPath, scriptHash };
+  }
+
+  return verified;
 }

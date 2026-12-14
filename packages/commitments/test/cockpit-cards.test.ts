@@ -2,10 +2,8 @@
 
 import { expect, test } from "bun:test";
 
-import { createViewer } from "@niwa-labs/cockpit-sdk";
-
 import { CommitmentStatus } from "../src/actions.ts";
-import { RING, canCancel, cancellable, commitmentsByStatus } from "../src/cockpit/cards.ts";
+import { RING, canCancel, cancellable, commitmentsByStatus } from "../src/ui/cards.ts";
 
 test("a commitment can be cancelled until it ends", () => {
   expect(CommitmentStatus.options.filter(cancellable)).toEqual(["proposed", "open", "due"]);
@@ -31,9 +29,9 @@ test("every status has a ring, and an ended one is not drawn as still going", ()
 });
 
 test("a card offers a cancel to the viewer who may call it and could be let", () => {
-  const owner = createViewer({ id: "owner", owner: true, actions: ["commitment.cancel"] });
-  const agent = createViewer({ id: "session:rin", owner: false, actions: ["commitment.cancel"] });
-  const reader = createViewer({ id: "reader", owner: false, actions: ["commitment.list"] });
+  const owner = { isOwner: true, allowedActions: ["commitment.cancel"] };
+  const agent = { isOwner: false, allowedActions: ["commitment.cancel"] };
+  const reader = { isOwner: false, allowedActions: ["commitment.list"] };
   expect(canCancel({ canCancel: true }, owner)).toBe(true);
   expect(canCancel({ canCancel: false }, agent)).toBe(false);
   expect(canCancel({ canCancel: undefined }, agent)).toBe(false);

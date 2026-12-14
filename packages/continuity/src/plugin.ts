@@ -13,8 +13,10 @@ import { action, stableJson } from "@niwa-labs/core";
 import type { ActionContext, Caller, Principal, StoredRecord, SyncResult } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginApi, ServiceContext } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { sleepKey, timerSleepRequest } from "@niwa-labs/timer/records";
 import { SwarmRollup } from "@niwa-labs/swarm/records";
+import { createContinuitySurfaces } from "./surface.ts";
 
 import {
   assertRequestBodyLimit,
@@ -2341,6 +2343,20 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
           },
         }),
       );
+
+      const surfaces = createContinuitySurfaces({
+        db: api.db,
+        scopesForCaller,
+        canCommitMemory: () => memoryPort.canCommit,
+        clock: () => clock(),
+      });
+      for (const source of Object.values(surfaces.sources)) {
+        api.offer(SURFACE_SOURCE, source);
+      }
+      for (const slice of surfaces.slices) {
+        api.offer(GLANCE_SLICE, slice);
+      }
+      api.offer(UI_MODULE, surfaces.uiModule);
 
       api.summarize(() => {
         if (!api.db.open) return { streams: 0, signals: 0, jobs: 0 };

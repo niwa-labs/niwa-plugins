@@ -13,23 +13,36 @@ export type AppRefusalCode =
   | "invalid-source"
   | "empty-bundle"
   | "symlink-escape"
+  | "duplicate-normalized-path"
+  | "bundle-too-large"
+  | "build-failed"
+  | "build-timeout"
+  | "network-import"
+  | "unsafe-inline-handler"
   | "invalid-app-json"
   | "missing-entry"
   | "invalid-entry"
   | "invalid-external"
   | "invalid-path"
   | "invalid-trigger"
-  | "corrupt-version";
+  | "corrupt-version"
+  | "head-conflict"
+  | "incompatible-schema"
+  | "not-approved"
+  | "unknown-workflow"
+  | "policy-denied";
 
 /** A domain refusal from an app action; nothing was published or moved. */
 export class AppRefusal extends CatchableError {
   override name = "AppRefusal";
   override readonly code: AppRefusalCode;
   readonly effectPossible = false;
+  readonly details?: Readonly<Record<string, unknown>>;
 
-  constructor(code: AppRefusalCode, message: string) {
+  constructor(code: AppRefusalCode, message: string, details?: Readonly<Record<string, unknown>>) {
     super(message);
     this.code = code;
+    if (details !== undefined) this.details = details;
   }
 }
 

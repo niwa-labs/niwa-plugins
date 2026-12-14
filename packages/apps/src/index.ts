@@ -1,71 +1,144 @@
 /**
- * `@niwa-labs/apps` — published interactive web apps hosted on Niwa.
+ * `@niwa-labs/apps` — published sandboxed interactive web apps hosted on Niwa.
  *
- * Apps are versioned, content-addressed static bundles stored under `<home>/apps/<id>/<version>/`
- * with an atomic `<version>.json` manifest written last. Server-side logic lives in standard
- * Niwa workflows under `workflows/*.ts`, checked and registered atomically during `app.publish`.
+ * Key properties (Astra §2.7 + Owner Override #1):
+ * - Zero-ceremony single plain HTML file (`app.publish({ id, html, expectedHead })`, own KV by default)
+ *   AND directory/TSX/React bundles compiled ONCE at publish time (never on view).
+ * - Owner Override #1: `apps({ fullAccessPlugins?: readonly string[] })` in `host.ts` grants Niwa Apps
+ *   automatic full access to selected plugins without per-release approval prompts; unlisted plugins
+ *   require explicit owner approval (`pendingApproval` -> `app.approve`).
+ * - Generation-atomic `app.publish` + `app.activate`: each release pins
+ *   `(appId, generation, digest, workflowBindings, triggerSet, dataSchema)` in one atomic DB transaction,
+ *   restores exact prior workflow code + triggers on rollback, blocks incompatible schema switches unless
+ *   explicit, and deduplicates trigger occurrences by `(appId, generation, triggerId, occurrence)`.
+ * - Works cleanly WITHOUT `surface`, Cockpit, React, or `workflow` installed (optional capabilities checked on demand).
  */
 
-import { fileURLToPath } from "node:url";
 import { isNotNull, isNull, sql } from "drizzle-orm";
 
 import type { Caller, JournalReader } from "@niwa-labs/core";
-import { kvDelete, kvList } from "@niwa-labs/kv/records";
-import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
+import { plugin } from "@niwa-labs/plugin";
 import type { Plugin } from "@niwa-labs/plugin";
-import { workflowCheck, workflowRegister } from "@niwa-labs/workflow/records";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 
 import { buildAppsActions, resolveSessionAuthor } from "./actions.ts";
-import { APPS_MIGRATIONS, appReportsTable, appVersionsTable, appWorkflowsTable, appsTable } from "./db.ts";
+import { APP_SDK_VERSION, BUILT_DOCUMENT_REL_PATH, buildReleaseDocument, validateAssembledAppHtml } from "./builder.ts";
+import {
+  APPS_MIGRATIONS,
+  appGenerationsTable,
+  appReconcileJobsTable,
+  appReportsTable,
+  appTriggerOccurrencesTable,
+  appVersionsTable,
+  appWorkflowArtifactsTable,
+  appWorkflowsTable,
+  appsTable,
+} from "./db.ts";
 import { APP_TYPES } from "./records.ts";
+import {
+  checkDataSchemaCompatibility,
+  evaluateReleasePolicy,
+  isHardBlockedAppAction,
+  pluginCoversPermission,
+} from "./policy.ts";
+import { appsErrorsSlice, appsPinnedSlice, appsUiModule, createAppsSource } from "./surface.ts";
+import { AppTriggerEngine } from "./triggers.ts";
 
 export * from "./records.ts";
 export { AppRefusal, AppWorkflowCheckError } from "./errors.ts";
 export type { AppRefusalCode, AppWorkflowCheckReport, AppWorkflowDiagnosticItem } from "./errors.ts";
-export { appsTable, appVersionsTable, appWorkflowsTable, appReportsTable, APPS_MIGRATIONS } from "./db.ts";
+export {
+  appsTable,
+  appVersionsTable,
+  appGenerationsTable,
+  appTriggerOccurrencesTable,
+  appReconcileJobsTable,
+  appWorkflowArtifactsTable,
+  appWorkflowsTable,
+  appReportsTable,
+  APPS_MIGRATIONS,
+} from "./db.ts";
 export {
   APPS_DIR,
+  DEFAULT_MAX_BUNDLE_BYTES,
+  MAX_BUNDLE_FILES,
   appDir,
   appFilesDir,
   appManifestPath,
   appVersionDir,
   appsRootDir,
+  collectBundle,
   extractHtmlTitle,
   hashBundleFiles,
   listStoredAppFiles,
   readVersionManifest,
   verifyStoredVersion,
 } from "./store.ts";
-export { discoverBundleWorkflows } from "./workflows.ts";
+export { APP_SDK_VERSION, BUILT_DOCUMENT_REL_PATH, buildReleaseDocument, validateAssembledAppHtml };
+export {
+  checkDataSchemaCompatibility,
+  evaluateReleasePolicy,
+  isHardBlockedAppAction,
+  pluginCoversPermission,
+};
+export { discoverBundleWorkflows, normalizeTriggers } from "./workflows.ts";
+export { AppTriggerEngine, type TriggerDispatchOutcome } from "./triggers.ts";
+export { appsErrorsSlice, appsPinnedSlice, appsUiModule, createAppsSource } from "./surface.ts";
 export { resolveSessionAuthor };
 
-/** Optional configuration for the `@niwa-labs/apps` plugin. */
+/** Optional configuration for the `@niwa-labs/apps` plugin (`host.ts`). */
 export interface AppsOptions {
   /** Override host home directory for bundle storage (defaults to `api.home()`). */
   readonly home?: string;
   /** Optional custom author resolver (defaults to mapping session callers to their `s-...` id). */
   readonly resolveAuthor?: (caller: Caller, journal: JournalReader | undefined) => string | undefined;
+  /**
+   * Owner Override #1: Plugins that Niwa Apps receive full automatic access to without
+   * per-release approval prompts (e.g. `["forge", "memory", "commitments", "sessions"]`).
+   * Unlisted plugins remain closed / require explicit approval (`pendingApproval` -> `app.approve`).
+   */
+  readonly fullAccessPlugins?: readonly string[];
+  /** Optional custom mapping from plugin name to extra action prefixes. */
+  readonly pluginActionPrefixes?: Readonly<Record<string, readonly string[]>>;
+  /** Maximum unpacked bundle size in bytes (default 25 MiB). */
+  readonly maxBundleBytes?: number;
+  /** Maximum publish-time build duration in ms (default 30_000). */
+  readonly buildTimeoutMs?: number;
+  /** Optional hook receiving the internal `AppTriggerEngine` instance (primarily for tests). */
+  readonly onTriggerEngine?: (engine: AppTriggerEngine) => void;
 }
 
 /** The `@niwa-labs/apps` plugin. */
 export function apps(options: AppsOptions = {}): Plugin {
+  const fullAccessPlugins = [...(options.fullAccessPlugins ?? [])];
+
   return plugin(
     "apps",
     (api) => {
       api.db.migrate(APPS_MIGRATIONS);
       api.declare(...APP_TYPES);
-      api.needs({
-        actions: [kvList, kvDelete, workflowCheck, workflowRegister],
-      });
-      api.offer(COCKPIT_MODULE, {
-        id: "apps",
-        entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)),
-      });
+
+      // Surface integration (all keys are optional offers: apps works cleanly without `surface` or Cockpit!).
+      const source = createAppsSource(api);
+      api.offer(SURFACE_SOURCE, source);
+      api.offer(GLANCE_SLICE, appsPinnedSlice);
+      api.offer(GLANCE_SLICE, appsErrorsSlice);
+      api.offer(UI_MODULE, appsUiModule);
+
+      const triggerEngine = new AppTriggerEngine(api);
+      options.onTriggerEngine?.(triggerEngine);
 
       let clock: () => number = Date.now;
       api.service((ctx) => {
         clock = () => ctx.now();
-        return () => {};
+        const stopTriggers = triggerEngine.startService(ctx);
+        const stopCommit = api.onCommit((records) => {
+          triggerEngine.onCommit(records);
+        });
+        return () => {
+          stopCommit();
+          stopTriggers();
+        };
       });
 
       const home = (): string => options.home ?? api.home();
@@ -75,6 +148,11 @@ export function apps(options: AppsOptions = {}): Plugin {
         api,
         home,
         now,
+        triggerEngine,
+        fullAccessPlugins,
+        ...(options.pluginActionPrefixes === undefined ? {} : { pluginActionPrefixes: options.pluginActionPrefixes }),
+        ...(options.maxBundleBytes === undefined ? {} : { maxBundleBytes: options.maxBundleBytes }),
+        ...(options.buildTimeoutMs === undefined ? {} : { buildTimeoutMs: options.buildTimeoutMs }),
         ...(options.resolveAuthor === undefined ? {} : { resolveAuthor: options.resolveAuthor }),
       })) {
         api.action(act);
@@ -112,7 +190,7 @@ export function apps(options: AppsOptions = {}): Plugin {
       });
     },
     {
-      summary: "Published interactive web apps hosted on Niwa",
+      summary: "Published sandboxed interactive web apps hosted on Niwa",
       skill: "niwa-apps",
     },
   );

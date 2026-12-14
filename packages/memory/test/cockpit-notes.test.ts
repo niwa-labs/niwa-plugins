@@ -2,8 +2,8 @@
 
 import { expect, test } from "bun:test";
 
-import type { Note } from "../src/cockpit/notes.ts";
-import { memoryChoice, newestFirst, shareQuestions, shownText, sourceText, standingText, topParts, type Open } from "../src/cockpit/notes.ts";
+import type { Note } from "../src/ui/notes.ts";
+import { memoryChoice, newestFirst, shareQuestions, shownText, sourceText, standingText, topParts, type Open } from "../src/ui/notes.ts";
 import { shareDetail, shareReferenceOf } from "../src/share-question.ts";
 
 let counter = 0;

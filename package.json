@@ -18,9 +18,9 @@
     "typescript": "~5.9.3"
   },
   "overrides": {
+    "@niwa-labs/adapters": "link:../niwa/packages/adapters",
     "@niwa-labs/agent": "link:../niwa/packages/agent",
     "@niwa-labs/client": "link:../niwa/packages/client",
-    "@niwa-labs/cockpit-sdk": "link:../niwa/packages/cockpit-sdk",
     "@niwa-labs/core": "link:../niwa/packages/core",
     "@niwa-labs/digest": "link:../niwa/packages/digest",
     "@niwa-labs/flow": "link:../niwa/packages/flow",
@@ -36,9 +36,12 @@
     "@niwa-labs/script": "link:../niwa/packages/script",
     "@niwa-labs/sessions": "link:../niwa/packages/sessions",
     "@niwa-labs/signal": "link:../niwa/packages/signal",
+    "@niwa-labs/surface": "link:../niwa/packages/surface",
     "@niwa-labs/tasks": "link:../niwa/packages/tasks",
     "@niwa-labs/testing": "link:../niwa/packages/testing",
     "@niwa-labs/timer": "link:../niwa/packages/timer",
+    "@niwa-labs/tui": "link:../niwa/packages/tui",
+    "@niwa-labs/ui": "link:../niwa/packages/ui",
     "@niwa-labs/ui-kit": "link:../niwa/packages/ui-kit",
     "@niwa-labs/workflow": "link:../niwa/packages/workflow",
     "drizzle-orm": "link:../niwa/packages/plugin/node_modules/drizzle-orm"

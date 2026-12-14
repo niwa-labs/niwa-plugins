@@ -36,10 +36,17 @@ export type PackageSpec = {
 const ZONE_RANK: Record<Zone, number> = { independent: 0, foundation: 1, built: 2, leaf: 3 };
 
 const ROOT = ["."] as const;
-/** The client module a plugin may export for the cockpit. */
+/** The client module entries a plugin may export for the browser UI, plus optional surface rows. */
 const COCKPIT_ENTRY = "./cockpit";
-/** What a cockpit module is built on; only the files of the cockpit entry may import them. */
-const COCKPIT_LIBS = { "@niwa-labs/cockpit-sdk": ROOT, "@niwa-labs/ui-kit": ROOT } as const;
+const UI_ENTRY = "./ui";
+const SURFACE_ENTRY = "./surface";
+const SURFACE_CONTRACT_ENTRY = "./contract";
+const SURFACE_CONTRACT = { "@niwa-labs/surface": [SURFACE_CONTRACT_ENTRY] } as const;
+/** What a browser UI module is built on; only the files of the ui entry may import them. */
+const COCKPIT_LIBS = {
+  "@niwa-labs/ui": ROOT,
+  "@niwa-labs/ui-kit": ROOT,
+} as const;
 const PLUGIN = [".", "./records"] as const;
 const PLUGIN_FLOW = [".", "./records", "./flow"] as const;
 const CONTRACTS = { "@niwa-labs/core": ROOT } as const;
@@ -56,11 +63,25 @@ function lib(deps: PackageSpec["deps"] = {}): PackageSpec {
 }
 
 function basePlugin(deps: PackageSpec["deps"] = {}, entries: readonly string[] = PLUGIN): PackageSpec {
-  return { repo: "niwa", zone: "built", kind: "plugin", entries, optionalEntries: [COCKPIT_ENTRY], deps: { ...ON_HOST, ...COCKPIT_LIBS, ...deps } };
+  return {
+    repo: "niwa",
+    zone: "built",
+    kind: "plugin",
+    entries,
+    optionalEntries: [COCKPIT_ENTRY, UI_ENTRY, SURFACE_ENTRY],
+    deps: { ...ON_HOST, ...COCKPIT_LIBS, ...SURFACE_CONTRACT, ...deps },
+  };
 }
 
 function extraPlugin(deps: PackageSpec["deps"] = {}, entries: readonly string[] = PLUGIN): PackageSpec {
-  return { repo: "plugins", zone: "built", kind: "plugin", entries, optionalEntries: [COCKPIT_ENTRY], deps: { ...ON_HOST, ...COCKPIT_LIBS, ...deps } };
+  return {
+    repo: "plugins",
+    zone: "built",
+    kind: "plugin",
+    entries,
+    optionalEntries: [COCKPIT_ENTRY, UI_ENTRY, SURFACE_ENTRY],
+    deps: { ...ON_HOST, ...COCKPIT_LIBS, ...SURFACE_CONTRACT, ...deps },
+  };
 }
 
 function leaf(kind: Kind, deps: PackageSpec["deps"], repo: Repo = "niwa"): PackageSpec {
@@ -146,7 +167,30 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/sandbox": "*",
   }),
 
-  // Zone III: script libraries and the cockpit SDK.
+  // Zone III: surface engine, browser UI SDK, harness adapters, script libraries, and legacy cockpit SDK.
+  "@niwa-labs/surface": {
+    repo: "niwa",
+    zone: "built",
+    kind: "plugin",
+    entries: [".", "./contract", "./encoders"],
+    optionalEntries: [UI_ENTRY],
+    deps: { ...ON_HOST, ...COCKPIT_LIBS },
+  },
+  "@niwa-labs/ui": {
+    repo: "niwa",
+    zone: "built",
+    kind: "library",
+    entries: ROOT,
+    deps: { ...CONTRACTS, "@niwa-labs/client": "*", "@niwa-labs/ui-kit": "*", ...SURFACE_CONTRACT },
+  },
+  "@niwa-labs/adapters": {
+    repo: "niwa",
+    zone: "built",
+    kind: "library",
+    entries: ROOT,
+    optionalEntries: ["./lite", "./claude", "./codex", "./shell", "./hooks"],
+    deps: { ...CONTRACTS, "@niwa-labs/client": "*", "@niwa-labs/surface": "*" },
+  },
   "@niwa-labs/flow-code": {
     repo: "niwa",
     zone: "built",
@@ -155,19 +199,39 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
     deps: { "@niwa-labs/flow": "*", "@niwa-labs/git": "*", "@niwa-labs/proc": "*" },
   },
   "@niwa-labs/flow-eval": { repo: "niwa", zone: "built", kind: "script-library", entries: ROOT, deps: { "@niwa-labs/flow": "*" } },
-  "@niwa-labs/cockpit-sdk": {
-    repo: "niwa",
-    zone: "built",
-    kind: "library",
-    entries: ROOT,
-    deps: { "@niwa-labs/client": "*", "@niwa-labs/ui-kit": "*" },
-  },
 
   // Leaves: the cockpit app, surfaces, testing.
-  "@niwa-labs/cockpit": leaf("app", { "@niwa-labs/cockpit-sdk": "*", "@niwa-labs/ui-kit": "*", "@niwa-labs/client": "*" }),
-  "@niwa-labs/cli": leaf("surface", { "@niwa-labs/client": "*", ...CONTRACTS }),
-  "@niwa-labs/mcp": leaf("surface", { "@niwa-labs/client": "*", ...CONTRACTS }),
-  "@niwa-labs/web": leaf("surface", { "@niwa-labs/client": "*", ...CONTRACTS }),
+  "@niwa-labs/cockpit": leaf("app", {
+    ...CONTRACTS,
+    "@niwa-labs/ui": "*",
+    "@niwa-labs/ui-kit": "*",
+    "@niwa-labs/client": "*",
+    ...SURFACE_CONTRACT,
+  }),
+  "@niwa-labs/cli": leaf("surface", {
+    "@niwa-labs/client": "*",
+    "@niwa-labs/surface": "*",
+    "@niwa-labs/adapters": "*",
+    ...CONTRACTS,
+  }),
+  "@niwa-labs/mcp": leaf("surface", {
+    "@niwa-labs/client": "*",
+    "@niwa-labs/surface": "*",
+    "@niwa-labs/adapters": "*",
+    ...CONTRACTS,
+  }),
+  "@niwa-labs/tui": leaf("surface", {
+    "@niwa-labs/client": "*",
+    "@niwa-labs/surface": "*",
+    "@niwa-labs/adapters": "*",
+    ...CONTRACTS,
+  }),
+  "@niwa-labs/web": leaf("surface", {
+    "@niwa-labs/client": "*",
+    "@niwa-labs/surface": "*",
+    "@niwa-labs/ui": "*",
+    ...CONTRACTS,
+  }),
   "@niwa-labs/telegram": leaf("surface", {
     "@niwa-labs/agent": RECORDS,
     "@niwa-labs/client": "*",
@@ -191,6 +255,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/messages": "*",
     "@niwa-labs/sessions": "*",
     "@niwa-labs/plugin": "*",
+    "@niwa-labs/surface": "*",
     ...CONTRACTS,
   }),
 };
@@ -269,39 +334,54 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
         "@niwa-labs/requests": "*",
         "@niwa-labs/workflow": RECORDS,
         "@niwa-labs/timer": "*",
+        "@niwa-labs/surface": "*",
         ...SCRIPT_TYPES,
         ...ON_HOST,
         ...COCKPIT_LIBS,
       },
       "rin",
     ),
-    optionalEntries: [COCKPIT_ENTRY],
+    optionalEntries: [COCKPIT_ENTRY, UI_ENTRY, SURFACE_ENTRY],
   },
   // pstack's playbooks use the workflow session SDK and flow libraries. Its fixtures use session record contracts.
   // The composition installs forge, watch, evidence and plan.
-  "@niwa-labs/pstack": leaf(
-    "composition",
-    {
-      "@niwa-labs/sessions": RECORDS,
-      "@niwa-labs/workflow": RECORDS,
-      "@niwa-labs/flow": "*",
-      "@niwa-labs/flow-eval": "*",
-      "@niwa-labs/forge": "*",
-      "@niwa-labs/watch": "*",
-      "@niwa-labs/evidence": "*",
-      "@niwa-labs/plan": "*",
-      "@niwa-labs/flow-code": "*",
-      "@niwa-labs/upstream-map": "*",
-      ...SCRIPT_TYPES,
-      ...ON_HOST,
-    },
-    "pstack",
-  ),
-  "@niwa-labs/mcode-stack": leaf(
-    "composition",
-    { "@niwa-labs/upstream-map": "*", ...SCRIPT_TYPES, ...ON_HOST },
-    "mcode-stack",
-  ),
+  "@niwa-labs/pstack": {
+    ...leaf(
+      "composition",
+      {
+        "@niwa-labs/sessions": RECORDS,
+        "@niwa-labs/workflow": RECORDS,
+        "@niwa-labs/flow": "*",
+        "@niwa-labs/flow-eval": "*",
+        "@niwa-labs/forge": "*",
+        "@niwa-labs/watch": "*",
+        "@niwa-labs/evidence": "*",
+        "@niwa-labs/plan": "*",
+        "@niwa-labs/flow-code": "*",
+        "@niwa-labs/upstream-map": "*",
+        "@niwa-labs/surface": "*",
+        ...SCRIPT_TYPES,
+        ...ON_HOST,
+        ...COCKPIT_LIBS,
+      },
+      "pstack",
+    ),
+    optionalEntries: [COCKPIT_ENTRY, UI_ENTRY, SURFACE_ENTRY],
+  },
+  "@niwa-labs/mcode-stack": {
+    ...leaf(
+      "composition",
+      {
+        "@niwa-labs/upstream-map": "*",
+        "@niwa-labs/surface": "*",
+        ...SCRIPT_TYPES,
+        ...ON_HOST,
+        ...COCKPIT_LIBS,
+      },
+      "mcode-stack",
+    ),
+    optionalEntries: [COCKPIT_ENTRY, UI_ENTRY, SURFACE_ENTRY],
+  },
 };
 
 const UMBRELLA_DEPS: Record<string, EntryAllowance> = Object.fromEntries(
@@ -370,10 +450,14 @@ function isFlowFile(pkgDir: string, path: string): boolean {
   return inside === "src/flow.ts" || inside.startsWith("src/flow/");
 }
 
-/** The files of a plugin's cockpit module: the entry file, or the folder behind it. */
+/** The files of a plugin's browser UI module (`src/ui/` or legacy `src/cockpit/`). */
 function isCockpitFile(pkgDir: string, path: string): boolean {
   const inside = relative(pkgDir, path).split(sep).join("/");
-  return /^src\/cockpit(\.tsx?)?$/.test(inside) || inside.startsWith("src/cockpit/");
+  return (
+    /^src\/(?:cockpit|ui)(\.tsx?)?$/.test(inside) ||
+    inside.startsWith("src/cockpit/") ||
+    inside.startsWith("src/ui/")
+  );
 }
 
 /** Standalone example bundles (such as reference Niwa Apps) live outside a package's host source tree. */
@@ -382,10 +466,11 @@ function isExampleFile(pkgDir: string, path: string): boolean {
   return inside.startsWith("examples/");
 }
 
-/** What only a cockpit module may import: the cockpit's own libraries and React. */
+/** What only a browser UI module may import: the UI SDK, ui-kit, and React. */
 function isCockpitLibrary(specifier: string): boolean {
   return (
-    specifier === "@niwa-labs/cockpit-sdk" ||
+    specifier === "@niwa-labs/ui" ||
+    specifier.startsWith("@niwa-labs/ui/") ||
     specifier === "@niwa-labs/ui-kit" ||
     specifier.startsWith("@niwa-labs/ui-kit/") ||
     /^react(-dom)?(\/|$)/.test(specifier) ||
@@ -477,7 +562,8 @@ export function checkPackages(
           report(file.path, "unknown-package", `${parsed.name} is not in the package graph`);
           continue;
         }
-        if (!target.entries.includes(parsed.entry)) {
+        const allEntries = [...target.entries, ...(target.optionalEntries ?? [])];
+        if (!allEntries.includes(parsed.entry)) {
           report(file.path, "internal-file", `${specifier} is not an exported entry of ${parsed.name}`);
           continue;
         }
@@ -499,7 +585,12 @@ export function checkPackages(
         if (target.kind === "plugin" && (spec.kind === "plugin" || spec.kind === "script-library")) {
           const scripted = spec.kind === "script-library" || isFlowFile(pkg.dir, file.path);
           const reads = parsed.entry === "." && (ROOT_READERS[parsed.name] ?? []).includes(name);
-          const ok = parsed.entry === "./records" || reads || (scripted && parsed.entry === "./flow");
+          const surfaceContract = parsed.name === "@niwa-labs/surface" && parsed.entry === SURFACE_CONTRACT_ENTRY;
+          const ok =
+            parsed.entry === "./records" ||
+            surfaceContract ||
+            reads ||
+            (scripted && parsed.entry === "./flow");
           if (!ok) {
             const allowed = scripted ? "/records or /flow" : "/records";
             report(file.path, "plugin-entry", `${name} must import plugin ${parsed.name} only through ${allowed}`);
@@ -524,9 +615,10 @@ export function checkGraph(graph: Readonly<Record<string, PackageSpec>> = GRAPH)
         problems.push(`${name} -> ${dep}: unknown package`);
         continue;
       }
+      const targetEntries = [...target.entries, ...(target.optionalEntries ?? [])];
       if (allowance !== "*") {
         for (const entry of allowance) {
-          if (!target.entries.includes(entry)) problems.push(`${name} -> ${dep}: ${entry} is not exported`);
+          if (!targetEntries.includes(entry)) problems.push(`${name} -> ${dep}: ${entry} is not exported`);
         }
       }
       const entries = allowance === "*" ? target.entries : allowance;

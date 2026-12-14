@@ -27,11 +27,11 @@ import {
 } from "@niwa-labs/core";
 import type { ActionContext, Address, HandlerContext, RecordId, StoredRecord } from "@niwa-labs/core";
 import { AGENT_BRIEFING, agentNotify } from "@niwa-labs/agent/records";
-import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
+import { bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/requests/records";
 import { TimerSlept, timerSleepRequest } from "@niwa-labs/timer/records";
-import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
@@ -55,6 +55,7 @@ import {
   commitmentMake,
 } from "./records.ts";
 import type { CommitmentBasis, CommitmentEntity, CommitmentId, CommitmentParty, CommitmentStatus } from "./records.ts";
+import { createCommitmentsSurfaces } from "./surface.ts";
 
 export * from "./records.ts";
 
@@ -297,8 +298,11 @@ export function commitments(opts: CommitmentsOptions = {}): Plugin {
   return plugin("commitments", (api) => {
     api.db.migrate(COMMITMENTS_MIGRATIONS);
     api.declare(...COMMITMENT_TYPES);
-    // The cards of the commitments in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "commitments", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
+
+    const surfaces = createCommitmentsSurfaces({ db: api.db, graceMs: grace });
+    api.offer(SURFACE_SOURCE, surfaces.source);
+    api.offer(GLANCE_SLICE, surfaces.slice);
+    api.offer(UI_MODULE, surfaces.uiModule);
 
     const journal = () => api.journal?.();
 

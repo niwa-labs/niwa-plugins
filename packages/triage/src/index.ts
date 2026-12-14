@@ -13,7 +13,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { and, desc, eq, gte, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
@@ -21,6 +21,7 @@ import { action, decodeCursor, encodeCursor, hashCursorFilter, previewText } fro
 import type { StoredRecord } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { WatchStuck, runSubject } from "@niwa-labs/watch/records";
 import type { Subject } from "@niwa-labs/watch/records";
 import { RunPaused } from "@niwa-labs/workflow/records";
@@ -44,6 +45,7 @@ import {
   triageList,
 } from "./records.ts";
 import type { TriageAnalyzeOutput, TriageId, TriageListItem, TriageReport } from "./records.ts";
+import { createTriageSurface, type TriageDiagnosisRow } from "./surface.ts";
 
 export * from "./records.ts";
 export { DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_MAX_TOOL_CALLS, DiagnosticAgentError, UnsafeTriageActions } from "./agent.ts";
@@ -221,6 +223,46 @@ function insertReport(client: DrizzleDb, report: TriageReport, atSeq: number): v
   }
 }
 
+function readReportsForSurface(db: PluginDb, ids?: readonly TriageId[]): TriageDiagnosisRow[] {
+  if (!db.open) return [];
+  if (ids !== undefined && ids.length === 0) return [];
+  const baseQuery = db.client.select().from(triageReportsTable);
+  const rows = (
+    ids === undefined
+      ? baseQuery
+      : baseQuery.where(inArray(triageReportsTable.id, [...ids]))
+  )
+    .orderBy(desc(triageReportsTable.at), desc(triageReportsTable.seq), desc(triageReportsTable.id))
+    .all();
+
+  const latestBySubject = new Map<string, string>();
+  if (ids === undefined) {
+    for (const row of rows) {
+      if (!latestBySubject.has(row.subject)) {
+        latestBySubject.set(row.subject, row.id);
+      }
+    }
+  } else {
+    const subjects = new Set(rows.map((r) => r.subject));
+    for (const subject of subjects) {
+      const top = db.client
+        .select({ id: triageReportsTable.id })
+        .from(triageReportsTable)
+        .where(eq(triageReportsTable.subject, subject))
+        .orderBy(desc(triageReportsTable.at), desc(triageReportsTable.seq), desc(triageReportsTable.id))
+        .limit(1)
+        .get();
+      if (top !== undefined) latestBySubject.set(subject, top.id);
+    }
+  }
+
+  return rows.map((row) => ({
+    report: sanitizeReport(JSON.parse(row.reportJson) as TriageReport),
+    seq: row.seq,
+    isLatestForSubject: latestBySubject.get(row.subject) === row.id,
+  }));
+}
+
 /** The shadow triage plugin. */
 export function triage(options: TriageOptions = {}): Plugin {
   const configuredActions = validateReadOnlyActions(options.readOnlyActions);
@@ -236,6 +278,12 @@ export function triage(options: TriageOptions = {}): Plugin {
   return plugin("triage", (api) => {
     api.db.migrate(TRIAGE_MIGRATIONS);
     api.declare(...TRIAGE_TYPES);
+    const surface = createTriageSurface({
+      readReports: (ids) => readReportsForSurface(api.db, ids),
+    });
+    for (const src of surface.sources) api.offer(SURFACE_SOURCE, src);
+    for (const slice of surface.slices) api.offer(GLANCE_SLICE, slice);
+    api.offer(UI_MODULE, surface.uiModule);
 
     let clock: (() => number) | undefined;
     const now = (): number => clock?.() ?? Date.now();

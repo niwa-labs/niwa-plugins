@@ -2,16 +2,20 @@
  * Content-addressed bundle store for `@niwa-labs/apps` under `<home>/apps/`.
  *
  * Layout:
- *   <home>/apps/<id>/<version>/...      immutable bundle files
- *   <home>/apps/<id>/<version>.json     manifest written atomically LAST (temp + rename)
- *   <home>/apps/<id>/files/...          persistent user files served via `/api/apps/<id>/files`
+ *   <home>/apps/<id>/<version>/...                immutable original sources (preserved for next iteration + workflows/*.ts)
+ *   <home>/apps/<id>/<version>/_built/document.html  compiled self-contained sandbox HTML built at publish time
+ *   <home>/apps/<id>/<version>.json               manifest written atomically LAST (temp + fsync + rename)
+ *   <home>/apps/<id>/files/...                    persistent user files served via `/api/apps/<id>/files`
  */
 
 import { createHash, randomBytes } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -23,14 +27,34 @@ import {
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { AppConfigSchema, AppId, AppManifestSchema, AppVersion } from "./records.ts";
-import type { AppConfig, AppManifest, AppStoredFile } from "./records.ts";
+import type { AppConfig, AppDataSchema, AppManifest, AppPermissions, AppStoredFile } from "./records.ts";
 import { AppRefusal } from "./errors.ts";
 
 /** Subdirectory under host home holding all app bundles, manifests, and persistent files. */
 export const APPS_DIR = "apps";
 
+/** Default maximum unpacked bundle size (25 MiB). */
+export const DEFAULT_MAX_BUNDLE_BYTES = 25 * 1024 * 1024;
+
+/** Maximum files allowed inside one app bundle. */
+export const MAX_BUNDLE_FILES = 500;
+
 /** Directory/file names skipped when copying a directory bundle. */
 const EXCLUDED_NAMES = new Set(["node_modules", ".git", ".DS_Store"]);
+
+/** Author build plugin/config files that are never executed and rejected if attempting build hooks. */
+const FORBIDDEN_BUILD_CONFIGS = new Set([
+  "bunfig.toml",
+  "vite.config.ts",
+  "vite.config.js",
+  "vite.config.mjs",
+  "webpack.config.js",
+  "webpack.config.ts",
+  "rollup.config.js",
+  "rollup.config.mjs",
+  "esbuild.config.js",
+  "esbuild.config.mjs",
+]);
 
 /** Default entry candidates inspected in order when `entry` is omitted. */
 const ENTRY_CANDIDATES = ["index.html", "index.tsx", "app.tsx", "index.ts", "app.ts"] as const;
@@ -103,12 +127,6 @@ function isWithinRoot(root: string, candidate: string): boolean {
   return rel !== "" && !isAbsolute(rel) && rel.split(sep)[0] !== "..";
 }
 
-function isWithinOrEqualRoot(root: string, candidate: string): boolean {
-  const rel = relative(root, candidate);
-  return rel === "" || (!isAbsolute(rel) && rel.split(sep)[0] !== "..");
-}
-
-/** Validate a persistent uploaded filename under `<home>/apps/<id>/files/`. */
 function isSafeStoredFilename(name: string): boolean {
   if (name.length === 0 || name.length > 255) return false;
   if (name === "." || name === ".." || name.startsWith(".")) return false;
@@ -116,23 +134,32 @@ function isSafeStoredFilename(name: string): boolean {
   return basename(name) === name;
 }
 
-/** Normalize a relative bundle entry path and reject traversal, absolute paths, or control chars. */
+function writeFileDurable(filePath: string, data: Buffer | string): void {
+  const fd = openSync(filePath, "w", 0o644);
+  try {
+    writeFileSync(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Normalize a relative bundle path and reject traversal, absolute paths, reserved `_built`, or control chars. */
 export function normalizeBundlePath(raw: string): string {
   if (raw.includes("\0") || raw.includes("\\")) {
-    throw new AppRefusal("invalid-entry", `invalid bundle entry path "${raw}"`);
+    throw new AppRefusal("invalid-entry", `invalid bundle path "${raw}"`);
   }
   const stripped = raw.replace(/^\.\//, "").replace(/^\/+/, "");
   if (stripped.length === 0) {
-    throw new AppRefusal("invalid-entry", "bundle entry path must not be empty");
+    throw new AppRefusal("invalid-entry", "bundle path must not be empty");
   }
   const segments = stripped.split("/");
-  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
-    throw new AppRefusal("invalid-entry", `bundle entry path "${raw}" must be a clean relative path`);
+  if (segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg === "_built")) {
+    throw new AppRefusal("invalid-entry", `bundle path "${raw}" must be a clean relative path`);
   }
   return segments.join("/");
 }
 
-/** Decode common HTML entities inside a `<title>` element. */
 function decodeHtmlEntities(text: string): string {
   return text
     .replaceAll("&amp;", "&")
@@ -184,23 +211,43 @@ export function validateExternalOrigins(external: readonly string[] | undefined)
   return out;
 }
 
-/** Source specification for collecting an app bundle. */
 export type BundleSource =
   | { readonly kind: "html"; readonly html: string }
   | { readonly kind: "file"; readonly file: string }
   | { readonly kind: "dir"; readonly dir: string };
 
-/** Collected in-memory bundle prior to hashing, validation, and staging. */
 export interface CollectedBundle {
   readonly files: ReadonlyMap<string, Buffer>;
   readonly defaultEntry?: string;
 }
 
-/** Collect all regular files of a bundle from inline HTML, a single file, or a directory tree. */
-export function collectBundle(source: BundleSource): CollectedBundle {
+export interface CollectBundleOptions {
+  readonly maxBundleBytes?: number;
+  readonly maxFiles?: number;
+}
+
+/**
+ * Collect all regular files of a bundle from inline HTML, a single file, or a directory tree.
+ *
+ * Security controls (Astra §2.7 item 1):
+ * - Rejects ALL symlinks (even internal symlinks) in bundles.
+ * - Rejects path escapes, NUL bytes, reserved `_built/` collisions, and author build plugin configs.
+ * - Rejects duplicate paths after Unicode NFC + case-insensitive normalization.
+ * - Enforces unpacked byte size limit and max file count.
+ */
+export function collectBundle(source: BundleSource, opts: CollectBundleOptions = {}): CollectedBundle {
+  const maxBytes = opts.maxBundleBytes ?? DEFAULT_MAX_BUNDLE_BYTES;
+  const maxFiles = opts.maxFiles ?? MAX_BUNDLE_FILES;
+
   if (source.kind === "html") {
-    const files = new Map<string, Buffer>([["index.html", Buffer.from(source.html, "utf8")]]);
-    return { files, defaultEntry: "index.html" };
+    const buf = Buffer.from(source.html, "utf8");
+    if (buf.byteLength > maxBytes) {
+      throw new AppRefusal("bundle-too-large", `HTML bundle exceeds ${String(maxBytes)} byte limit`);
+    }
+    return {
+      files: new Map<string, Buffer>([["index.html", buf]]),
+      defaultEntry: "index.html",
+    };
   }
 
   if (source.kind === "file") {
@@ -208,93 +255,87 @@ export function collectBundle(source: BundleSource): CollectedBundle {
     if (!existsSync(absPath)) {
       throw new AppRefusal("missing-source", `source file "${source.file}" does not exist`);
     }
-    let info;
-    try {
-      info = statSync(absPath);
-    } catch (error) {
-      throw new AppRefusal(
-        "invalid-source",
-        `cannot read source file "${source.file}": ${error instanceof Error ? error.message : String(error)}`,
-      );
+    const linkInfo = lstatSync(absPath);
+    if (linkInfo.isSymbolicLink()) {
+      throw new AppRefusal("symlink-escape", `source file "${source.file}" must not be a symbolic link`);
     }
-    if (!info.isFile()) {
+    if (!linkInfo.isFile()) {
       throw new AppRefusal("invalid-source", `source path "${source.file}" is not a regular file`);
+    }
+    if (linkInfo.size > maxBytes) {
+      throw new AppRefusal("bundle-too-large", `source file "${source.file}" exceeds ${String(maxBytes)} byte limit`);
     }
     const ext = extname(absPath).toLowerCase();
     const rawName = basename(absPath);
     const targetName = ext === ".html" || ext === ".htm" ? "index.html" : normalizeBundlePath(rawName);
-    const bytes = readFileSync(absPath);
     return {
-      files: new Map<string, Buffer>([[targetName, bytes]]),
+      files: new Map<string, Buffer>([[targetName, readFileSync(absPath)]]),
       defaultEntry: targetName,
     };
   }
 
-  // Directory bundle: recursively read files excluding node_modules / .git / .DS_Store,
-  // rejecting any symlink whose resolved target escapes the directory root.
   const absDir = resolve(source.dir);
   if (!existsSync(absDir)) {
     throw new AppRefusal("missing-source", `source directory "${source.dir}" does not exist`);
   }
-  let rootReal: string;
-  try {
-    rootReal = realpathSync(absDir);
-  } catch (error) {
-    throw new AppRefusal(
-      "invalid-source",
-      `cannot resolve source directory "${source.dir}": ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  if (!statSync(rootReal).isDirectory()) {
+  const rootLink = lstatSync(absDir);
+  if (!rootLink.isDirectory()) {
     throw new AppRefusal("invalid-source", `source path "${source.dir}" is not a directory`);
   }
+  const rootReal = realpathSync(absDir);
 
   const files = new Map<string, Buffer>();
-  const visitedDirs = new Set<string>([rootReal]);
+  const normalizedKeys = new Map<string, string>();
+  let totalBytes = 0;
 
   const walk = (currentDir: string, relPrefix: string): void => {
     const entries = readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => compareStrings(a.name, b.name));
     for (const entry of entries) {
       if (EXCLUDED_NAMES.has(entry.name)) continue;
-      if (entry.name.includes("\0")) {
-        throw new AppRefusal("invalid-source", `invalid file name containing NUL byte inside "${source.dir}"`);
+      if (entry.name.includes("\0") || entry.name.includes("\\")) {
+        throw new AppRefusal("invalid-source", `invalid file name inside "${source.dir}"`);
       }
       const fullPath = join(currentDir, entry.name);
       const relPath = relPrefix === "" ? entry.name : `${relPrefix}/${entry.name}`;
-      const linkInfo = lstatSync(fullPath);
+      if (relPath === "_built" || relPath.startsWith("_built/")) {
+        throw new AppRefusal("invalid-source", `reserved path "${relPath}" is not allowed inside author bundle`);
+      }
+      if (FORBIDDEN_BUILD_CONFIGS.has(entry.name.toLowerCase())) {
+        throw new AppRefusal("invalid-source", `author build config/plugin file "${relPath}" is not permitted in app bundles`);
+      }
 
+      const linkInfo = lstatSync(fullPath);
       if (linkInfo.isSymbolicLink()) {
-        let targetReal: string;
-        try {
-          targetReal = realpathSync(fullPath);
-        } catch {
-          throw new AppRefusal("symlink-escape", `symlink "${relPath}" points to a missing target`);
-        }
-        if (!isWithinOrEqualRoot(rootReal, targetReal)) {
-          throw new AppRefusal("symlink-escape", `symlink "${relPath}" escapes the app bundle root`);
-        }
-        const targetInfo = statSync(targetReal);
-        if (targetInfo.isDirectory()) {
-          if (visitedDirs.has(targetReal)) continue;
-          visitedDirs.add(targetReal);
-          walk(targetReal, relPath);
-        } else if (targetInfo.isFile()) {
-          files.set(relPath, readFileSync(targetReal));
-        }
-        continue;
+        throw new AppRefusal("symlink-escape", `symbolic link "${relPath}" is forbidden inside app bundles`);
       }
 
       if (linkInfo.isDirectory()) {
-        const dirReal = realpathSync(fullPath);
-        if (!isWithinOrEqualRoot(rootReal, dirReal)) {
-          throw new AppRefusal("symlink-escape", `directory "${relPath}" escapes the app bundle root`);
-        }
-        if (visitedDirs.has(dirReal)) continue;
-        visitedDirs.add(dirReal);
-        walk(dirReal, relPath);
-      } else if (linkInfo.isFile()) {
-        files.set(relPath, readFileSync(fullPath));
+        walk(fullPath, relPath);
+        continue;
       }
+
+      if (!linkInfo.isFile()) continue;
+
+      const normKey = relPath.normalize("NFC").toLowerCase();
+      const collision = normalizedKeys.get(normKey);
+      if (collision !== undefined) {
+        throw new AppRefusal(
+          "duplicate-normalized-path",
+          `bundle contains duplicate paths after normalization: "${collision}" and "${relPath}"`,
+        );
+      }
+      normalizedKeys.set(normKey, relPath);
+
+      if (files.size >= maxFiles) {
+        throw new AppRefusal("bundle-too-large", `bundle exceeds maximum ${String(maxFiles)} files`);
+      }
+
+      const bytes = readFileSync(fullPath);
+      totalBytes += bytes.byteLength;
+      if (totalBytes > maxBytes) {
+        throw new AppRefusal("bundle-too-large", `bundle exceeds maximum ${String(maxBytes)} unpacked bytes`);
+      }
+      files.set(relPath, bytes);
     }
   };
 
@@ -328,7 +369,7 @@ export function parseAppConfig(files: ReadonlyMap<string, Buffer>): AppConfig | 
   return checked.data;
 }
 
-/** Resolve effective `entry`, `title`, `description`, `icon`, `external`, and `pinned` for a publish. */
+/** Resolve effective `entry`, `title`, `description`, `icon`, `external`, `permissions`, `dataSchema`, and `pinned`. */
 export function resolveBundleMetadata(args: {
   readonly id: AppId;
   readonly files: ReadonlyMap<string, Buffer>;
@@ -340,6 +381,8 @@ export function resolveBundleMetadata(args: {
     readonly icon?: string;
     readonly entry?: string;
     readonly external?: readonly string[];
+    readonly permissions?: AppPermissions;
+    readonly dataSchema?: AppDataSchema;
     readonly pinned?: boolean;
   };
   readonly existingPinned?: boolean;
@@ -349,6 +392,8 @@ export function resolveBundleMetadata(args: {
   readonly description?: string;
   readonly icon?: string;
   readonly external?: string[];
+  readonly permissions?: AppPermissions;
+  readonly dataSchema?: AppDataSchema;
   readonly pinned: boolean;
 } {
   const { id, files, defaultEntry, config, input, existingPinned } = args;
@@ -391,7 +436,9 @@ export function resolveBundleMetadata(args: {
   const title = input.title ?? config?.title ?? inferredTitle ?? String(id);
   const description = input.description ?? config?.description;
   const icon = input.icon ?? config?.icon;
-  const external = validateExternalOrigins(input.external ?? config?.external);
+  const external = validateExternalOrigins(input.external ?? config?.external ?? input.permissions?.external ?? config?.permissions?.external);
+  const mergedPermissions = mergePermissions(config?.permissions, input.permissions, external);
+  const dataSchema = input.dataSchema ?? config?.dataSchema;
   const pinned = input.pinned ?? config?.pinned ?? existingPinned ?? false;
 
   return {
@@ -400,13 +447,40 @@ export function resolveBundleMetadata(args: {
     ...(description === undefined ? {} : { description }),
     ...(icon === undefined ? {} : { icon }),
     ...(external === undefined ? {} : { external }),
+    ...(mergedPermissions === undefined ? {} : { permissions: mergedPermissions }),
+    ...(dataSchema === undefined ? {} : { dataSchema }),
     pinned,
   };
 }
 
+function mergePermissions(
+  fromConfig: AppPermissions | undefined,
+  fromInput: AppPermissions | undefined,
+  external: readonly string[] | undefined,
+): AppPermissions | undefined {
+  if (fromConfig === undefined && fromInput === undefined && (external === undefined || external.length === 0)) {
+    return undefined;
+  }
+  const plugins = [...new Set([...(fromConfig?.plugins ?? []), ...(fromInput?.plugins ?? [])])];
+  const actions = [...new Set([...(fromConfig?.actions ?? []), ...(fromInput?.actions ?? [])])];
+  const files = fromInput?.files ?? fromConfig?.files;
+  const sessions = fromInput?.sessions ?? fromConfig?.sessions;
+  const workflows = fromInput?.workflows ?? fromConfig?.workflows;
+  const requests = fromInput?.requests ?? fromConfig?.requests;
+  const ext = external !== undefined && external.length > 0 ? [...external] : undefined;
+  return {
+    ...(plugins.length === 0 ? {} : { plugins }),
+    ...(actions.length === 0 ? {} : { actions }),
+    ...(files === undefined ? {} : { files }),
+    ...(sessions === undefined ? {} : { sessions }),
+    ...(workflows === undefined ? {} : { workflows }),
+    ...(requests === undefined ? {} : { requests }),
+    ...(ext === undefined ? {} : { external: ext }),
+  };
+}
+
 /**
- * Compute deterministic content-addressed `version` hash (sha256 over sorted relative paths + bytes)
- * along with per-file sha256 map, file count, and total byte size.
+ * Compute deterministic content-addressed release digest (sha256 over sorted relative paths + bytes).
  */
 export function hashBundleFiles(files: ReadonlyMap<string, Buffer>): {
   readonly version: AppVersion;
@@ -439,7 +513,7 @@ export function hashBundleFiles(files: ReadonlyMap<string, Buffer>): {
   };
 }
 
-/** Write all bundle files into an isolated staging directory under `<home>/apps/<id>/`. */
+/** Write all bundle source files into an isolated staging directory under `<home>/apps/<id>/`. */
 export function stageBundleFiles(
   home: string,
   id: AppId,
@@ -458,7 +532,7 @@ export function stageBundleFiles(
     for (const [relPath, bytes] of files) {
       const target = join(stageDir, relPath);
       mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, bytes);
+      writeFileDurable(target, bytes);
     }
   } catch (error) {
     cleanup();
@@ -468,13 +542,30 @@ export function stageBundleFiles(
   return { stageDir, cleanup };
 }
 
-/**
- * Commit a staged bundle into its immutable `<home>/apps/<id>/<version>/` directory.
- * If that exact content-addressed version already exists on disk, removes the staging copy and reuses it.
- */
+/** Write the publish-time compiled document (`_built/document.html`) into the staging dir and remove temp helper files. */
+export function writeStagedBuiltDocument(stageDir: string, relPath: string, html: string): void {
+  // Clean up any temporary compiler wrapper files left in stageDir root.
+  for (const name of readdirSync(stageDir)) {
+    if (name.startsWith(".__niwa_")) {
+      rmSync(join(stageDir, name), { force: true });
+    }
+  }
+  const target = join(stageDir, relPath);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileDurable(target, html);
+}
+
+/** Commit a staged bundle durably into `<home>/apps/<id>/<version>/`. */
 export function commitStagedBundle(home: string, id: AppId, version: AppVersion, stageDir: string): string {
   const versionDir = appVersionDir(home, id, version);
   if (existsSync(versionDir)) {
+    // Ensure `_built/document.html` exists if upgrading an older stored directory.
+    const stagedBuilt = join(stageDir, "_built", "document.html");
+    const targetBuilt = join(versionDir, "_built", "document.html");
+    if (existsSync(stagedBuilt) && !existsSync(targetBuilt)) {
+      mkdirSync(dirname(targetBuilt), { recursive: true });
+      writeFileDurable(targetBuilt, readFileSync(stagedBuilt));
+    }
     rmSync(stageDir, { recursive: true, force: true });
     return versionDir;
   }
@@ -487,14 +578,14 @@ export function commitStagedBundle(home: string, id: AppId, version: AppVersion,
   return versionDir;
 }
 
-/** Atomically write `<home>/apps/<id>/<version>.json` manifest (temp file + rename). */
+/** Atomically and durably write `<home>/apps/<id>/<version>.json` manifest (write + fsync + rename). */
 export function writeVersionManifest(home: string, id: AppId, version: AppVersion, manifest: AppManifest): void {
   const validated = AppManifestSchema.parse(manifest);
   const target = appManifestPath(home, id, version);
   mkdirSync(dirname(target), { recursive: true });
   const aside = `${target}.tmp-${String(process.pid)}-${randomBytes(6).toString("hex")}`;
   try {
-    writeFileSync(aside, `${JSON.stringify(validated, null, 2)}\n`, "utf8");
+    writeFileDurable(aside, `${JSON.stringify(validated, null, 2)}\n`);
     renameSync(aside, target);
   } catch (error) {
     rmSync(aside, { force: true });
@@ -517,7 +608,7 @@ export function readVersionManifest(home: string, id: AppId, version: AppVersion
   }
 }
 
-/** Verify that a stored version's manifest, bundle directory, and entry file all exist on disk. */
+/** Verify that a stored version's manifest, bundle directory, entry file, and prebuilt document all exist on disk. */
 export function verifyStoredVersion(home: string, id: AppId, version: AppVersion): AppManifest | undefined {
   const manifest = readVersionManifest(home, id, version);
   if (manifest === undefined) return undefined;
@@ -526,8 +617,11 @@ export function verifyStoredVersion(home: string, id: AppId, version: AppVersion
   try {
     const rootReal = realpathSync(dir);
     const entryReal = realpathSync(join(rootReal, manifest.entry));
-    if (!isWithinRoot(rootReal, entryReal)) return undefined;
-    if (!statSync(entryReal).isFile()) return undefined;
+    if (!isWithinRoot(rootReal, entryReal) || !statSync(entryReal).isFile()) return undefined;
+    if (manifest.builtEntry !== undefined) {
+      const builtReal = realpathSync(join(rootReal, manifest.builtEntry));
+      if (!isWithinRoot(rootReal, builtReal) || !statSync(builtReal).isFile()) return undefined;
+    }
   } catch {
     return undefined;
   }

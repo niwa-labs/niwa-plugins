@@ -16,8 +16,7 @@
  * subject, and a list is paged.
  */
 
-import { fileURLToPath } from "node:url";
-import { and, asc, desc, eq, gt, lt, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, or } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
@@ -32,11 +31,13 @@ import {
   stableJson,
 } from "@niwa-labs/core";
 import type { Address, Caller, JournalReader, StoredRecord } from "@niwa-labs/core";
-import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
+import { bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 
 import { Attested, EVIDENCE_TYPES, evidenceAttest, evidenceCovers, evidenceList } from "./records.ts";
 import type { Attestation, Claim, ListedAttestation, Requirement, Uncovered } from "./records.ts";
+import { createEvidenceSurface } from "./surface.ts";
 
 export * from "./records.ts";
 
@@ -350,6 +351,39 @@ function queryAttestations(
   }
 }
 
+function readVerifiedForSurface(
+  db: PluginDb,
+  bind: CallerBinding,
+  subjects?: readonly string[],
+): Attestation[] {
+  if (!db.open) return [];
+  if (subjects !== undefined && subjects.length === 0) return [];
+  const baseQuery = db.client.select().from(evidenceAttestations);
+  const rows = (
+    subjects === undefined
+      ? baseQuery
+      : baseQuery.where(inArray(evidenceAttestations.subject, [...subjects]))
+  )
+    .orderBy(asc(evidenceAttestations.seq), asc(evidenceAttestations.id))
+    .all();
+
+  const items: Attestation[] = [];
+  for (const row of rows) {
+    const author = JSON.parse(row.authorJson) as Address;
+    const actor = JSON.parse(row.actorJson) as Caller;
+    if (!writtenBy(actor, author, bind)) continue;
+    items.push({
+      id: row.id,
+      seq: row.seq,
+      subject: row.subject,
+      claim: JSON.parse(row.claimJson) as Claim,
+      author,
+      at: row.at,
+    });
+  }
+  return items;
+}
+
 /** The evidence module. */
 export function evidence(options: EvidenceOptions = {}): Plugin {
   const bind = options.bind ?? principalBinding;
@@ -359,8 +393,12 @@ export function evidence(options: EvidenceOptions = {}): Plugin {
     (api) => {
       api.db.migrate(EVIDENCE_MIGRATIONS);
       api.declare(...EVIDENCE_TYPES);
-      // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-      api.offer(COCKPIT_MODULE, { id: "evidence", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
+      const surface = createEvidenceSurface({
+        readVerified: (subjects) => readVerifiedForSurface(api.db, bind, subjects),
+      });
+      for (const src of surface.sources) api.offer(SURFACE_SOURCE, src);
+      for (const slice of surface.slices) api.offer(GLANCE_SLICE, slice);
+      api.offer(UI_MODULE, surface.uiModule);
 
       // Index verified `evidence.attested` records written directly to the journal (skipping rows
       // already committed atomically by `evidence.attest`), with a durable subscription for crash recovery.

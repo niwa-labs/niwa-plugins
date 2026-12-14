@@ -1,12 +1,18 @@
-// The watch page: the order of the subjects, what a subject is called, and the incidents the flags make.
+// The watch UI helpers: the order of the subjects, what a subject is called, and the incidents the flags make.
 
 import { expect, test } from "bun:test";
 
-import { decisionText } from "../src/cockpit/decisions.ts";
-import { matchRecord } from "@niwa-labs/cockpit-sdk";
-
 import type { Reading, WatchState } from "../src/records.ts";
-import { REFRESH_ON, agoText, countByState, incidents, ordered, subjectName, subjectText } from "../src/cockpit/subjects.ts";
+import { decisionText } from "../src/ui/decisions.ts";
+import {
+  agoText,
+  countByState,
+  incidents,
+  matchesRefreshType,
+  ordered,
+  subjectName,
+  subjectText,
+} from "../src/ui/subjects.ts";
 
 function reading(subject: string, state: WatchState, since = 0): Reading {
   return { subject: subject as Reading["subject"], state, since, last: since };
@@ -72,11 +78,10 @@ test("a recovery whose flag is not held is no incident, and a record that is no 
 });
 
 test("the list is read again after a record that moves a session or a run between states, and not after its activity", () => {
-  const at = (type: string) => ({ id: "r", seq: 1, type, stream: "s", at: 0, data: {} }) as unknown as Parameters<typeof matchRecord>[1];
   for (const type of ["watch.stuck", "watch.recovered", "session.started", "session.turn-started", "session.turn-ended", "session.ended", "workflow.run.finished", "request.created", "request.answered", "timer.slept"]) {
-    expect([type, matchRecord(REFRESH_ON, at(type))]).toEqual([type, true]);
+    expect([type, matchesRefreshType(type)]).toEqual([type, true]);
   }
-  expect(matchRecord(REFRESH_ON, at("session.activity"))).toBe(false);
+  expect(matchesRefreshType("session.activity")).toBe(false);
 });
 
 test("a merge claim and a refused write identify the affected entity in the watch", () => {

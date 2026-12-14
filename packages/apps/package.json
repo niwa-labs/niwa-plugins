@@ -1,19 +1,21 @@
 {
   "name": "@niwa-labs/apps",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./records": "./src/records.ts",
-    "./cockpit": "./src/cockpit/index.tsx"
+    "./surface": "./src/surface.ts",
+    "./ui": "./src/ui/index.tsx"
   },
   "dependencies": {
-    "@niwa-labs/cockpit-sdk": "*",
     "@niwa-labs/core": "*",
     "@niwa-labs/kv": "*",
     "@niwa-labs/plugin": "*",
     "@niwa-labs/sessions": "*",
+    "@niwa-labs/surface": "*",
+    "@niwa-labs/ui": "*",
     "@niwa-labs/ui-kit": "*",
     "@niwa-labs/workflow": "*",
     "drizzle-orm": "^0.45.4",
@@ -21,14 +23,12 @@
   },
   "devDependencies": {
     "@niwa-labs/testing": "*",
-    "@tanstack/react-query": "^5.108.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "peerDependencies": {
-    "@tanstack/react-query": "^5.108.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   }

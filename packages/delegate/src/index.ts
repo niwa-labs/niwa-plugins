@@ -36,6 +36,7 @@ import {
 import type { Address, Answer, HandlerContext, JournalReader, OptionFlavor, Question, Seq, StoredRecord } from "@niwa-labs/core";
 import { bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import {
   REQUEST_TYPES,
   RequestAnswered,
@@ -66,6 +67,7 @@ import {
   delegateRevoke,
 } from "./records.ts";
 import type { ContextItem, ContextRequest, DecisionId, DecisionKind } from "./records.ts";
+import { createDelegateSurfaces } from "./surface.ts";
 
 export * from "./records.ts";
 
@@ -1071,6 +1073,11 @@ export function delegate(opts: DelegateOptions): Plugin {
         },
       }),
     );
+
+    const surfaces = createDelegateSurfaces({ db: api.db });
+    api.offer(SURFACE_SOURCE, surfaces.source);
+    api.offer(GLANCE_SLICE, surfaces.slice);
+    api.offer(UI_MODULE, surfaces.uiModule);
 
     api.summarize(() => {
       if (!api.db.open) return { decisions: 0, revoked: 0 };

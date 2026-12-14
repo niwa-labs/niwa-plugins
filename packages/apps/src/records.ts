@@ -1,5 +1,5 @@
 /**
- * Public contracts of `@niwa-labs/apps`: domain identifiers, manifest and view schemas,
+ * Public contracts of `@niwa-labs/apps`: domain identifiers, manifest/policy/schema/trigger types,
  * journal record types, query helpers, and typed action references.
  */
 
@@ -30,7 +30,7 @@ export function appId(value: string): AppId {
   return AppId.parse(value);
 }
 
-/** Content-addressed bundle version: 64-character lowercase hex sha256 digest. */
+/** Content-addressed bundle version digest: 64-character lowercase hex sha256. */
 export const APP_VERSION_PATTERN = /^[0-9a-f]{64}$/;
 
 export const AppVersion = z
@@ -44,16 +44,93 @@ export function appVersion(value: string): AppVersion {
   return AppVersion.parse(value);
 }
 
-/** Runtime report severity/source category emitted by the page bridge or app code. */
+/** Runtime report severity/source category emitted by the sandbox bootstrap or app code. */
 export const AppReportKind = z.enum(["error", "unhandledrejection", "custom"]);
 export type AppReportKind = z.infer<typeof AppReportKind>;
 
-/** Declarative event trigger binding inside optional `app.json`. */
-export const AppTriggerSpec = z.object({
-  workflow: z.string().trim().min(1),
-  on: z.array(z.string().trim().min(1)).min(1),
-});
+/** Release approval state under Owner Override #1 (`fullAccessPlugins` vs explicit approval). */
+export const AppApprovalStatus = z.enum(["approved", "pendingApproval", "rejected"]);
+export type AppApprovalStatus = z.infer<typeof AppApprovalStatus>;
+
+/** Explicit missed-schedule policy for periodic/scheduled triggers after downtime. */
+export const AppMissedPolicy = z.enum(["once", "skip"]);
+export type AppMissedPolicy = z.infer<typeof AppMissedPolicy>;
+
+/** Declarative event or schedule trigger binding inside optional `app.json`. */
+export const AppTriggerSpec = z
+  .object({
+    id: z.string().trim().min(1).max(64).optional(),
+    workflow: z.string().trim().min(1),
+    on: z.array(z.string().trim().min(1)).min(1).optional(),
+    filter: z.record(z.string(), z.unknown()).optional(),
+    every: z.number().int().positive().optional(),
+    missedPolicy: AppMissedPolicy.optional(),
+  })
+  .superRefine((spec, ctx) => {
+    const hasEvent = spec.on !== undefined && spec.on.length > 0;
+    const hasSchedule = spec.every !== undefined;
+    if (!hasEvent && !hasSchedule) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'trigger must specify either "on" record types or "every" interval ms',
+        path: ["on"],
+      });
+    }
+    if (hasEvent && hasSchedule) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'trigger cannot combine both "on" and "every"; declare separate triggers',
+        path: ["every"],
+      });
+    }
+  });
 export type AppTriggerSpec = z.infer<typeof AppTriggerSpec>;
+
+/** Optional permissions requested by an app release in `app.json` or `app.publish`. */
+export const AppPermissionsSchema = z.object({
+  plugins: z.array(z.string().trim().min(1)).optional(),
+  actions: z.array(z.string().trim().min(1)).optional(),
+  files: z.boolean().optional(),
+  sessions: z.boolean().optional(),
+  workflows: z.boolean().optional(),
+  requests: z.boolean().optional(),
+  external: z.array(z.string().trim().min(1)).optional(),
+});
+export type AppPermissions = z.infer<typeof AppPermissionsSchema>;
+
+/** Optional KV data schema version pinned to each release for safe rollback validation. */
+export const AppDataSchemaSchema = z.object({
+  version: z.number().int().min(1),
+  compatibleWith: z.array(z.number().int().min(1)).optional(),
+  fields: z.record(z.string().min(1), z.string().min(1)).optional(),
+});
+export type AppDataSchema = z.infer<typeof AppDataSchemaSchema>;
+
+/** Exact immutable workflow binding pinned in a release generation. */
+export const AppWorkflowBindingSchema = z.object({
+  workflowId: z.string().min(1),
+  workflowVersion: z.string().min(1).optional(),
+  relPath: z.string().min(1).optional(),
+  scriptHash: z.string().min(1).optional(),
+});
+export type AppWorkflowBinding = z.infer<typeof AppWorkflowBindingSchema>;
+
+/** Authoritative effective policy returned by `app.get` for `@niwa-labs/web`'s AppBroker. */
+export const AppEffectivePolicySchema = z.object({
+  fullAccessPlugins: z.array(z.string()),
+  approvedActions: z.array(z.string()),
+  capabilities: z.object({
+    state: z.boolean(),
+    files: z.boolean(),
+    workflows: z.boolean(),
+    sessions: z.boolean(),
+    requests: z.boolean(),
+  }),
+  workflowBindings: z.record(z.string(), AppWorkflowBindingSchema),
+  approvalStatus: AppApprovalStatus,
+  external: z.array(z.string()),
+});
+export type AppEffectivePolicy = z.infer<typeof AppEffectivePolicySchema>;
 
 /** Optional `app.json` configuration file inside a directory bundle. */
 export const AppConfigSchema = z.object({
@@ -64,23 +141,32 @@ export const AppConfigSchema = z.object({
   external: z.array(z.string().trim().min(1)).optional(),
   pinned: z.boolean().optional(),
   triggers: z.array(AppTriggerSpec).optional(),
+  permissions: AppPermissionsSchema.optional(),
+  dataSchema: AppDataSchemaSchema.optional(),
 });
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 
 /**
  * Immutable version manifest written atomically to `<home>/apps/<id>/<version>.json`
- * as the final step of storing a bundle. Read by `@niwa-labs/web` when serving `/a/<id>/<version>/...`.
+ * as the final step of storing a release. Read by `@niwa-labs/web` when serving `/a/<id>/`.
  */
 export const AppManifestSchema = z.object({
   id: AppId,
   version: AppVersion,
+  sdkVersion: z.string().min(1).optional(),
   entry: z.string().min(1),
+  builtEntry: z.string().min(1).optional(),
+  scriptHashes: z.array(z.string()).optional(),
   title: z.string().min(1),
   description: z.string().optional(),
   icon: z.string().optional(),
   external: z.array(z.string()).optional(),
   author: z.string().min(1).optional(),
   workflows: z.record(z.string(), z.string()),
+  workflowBindings: z.record(z.string(), AppWorkflowBindingSchema).optional(),
+  triggers: z.array(AppTriggerSpec).optional(),
+  dataSchema: AppDataSchemaSchema.optional(),
+  permissions: AppPermissionsSchema.optional(),
   files: z.record(z.string(), z.string()),
   createdAt: z.number().int().nonnegative(),
 });
@@ -99,13 +185,15 @@ export type AppStoredFile = z.infer<typeof AppStoredFileSchema>;
 // -----------------------------------------------------------------------------
 // Journal Record Types (all providerOnly: "apps")
 
-/** A version of an app was published and set as active head. */
+/** A version of an app was published (either immediately activated or stored as `pendingApproval`). */
 export const AppPublished = record(
   "app.published",
   z.object({
     id: AppId,
     version: AppVersion,
     previousVersion: AppVersion.optional(),
+    generation: z.number().int().nonnegative().optional(),
+    status: z.enum(["active", "pendingApproval"]).optional(),
     title: z.string().min(1),
     description: z.string().optional(),
     author: z.string().min(1).optional(),
@@ -119,17 +207,31 @@ export const AppPublished = record(
 );
 export type AppPublishedData = z.infer<typeof AppPublished.schema>;
 
-/** The active version pointer of an app was moved to an existing stored version (rollback/roll-forward). */
+/** The active generation pointer of an app moved to an existing approved release (rollback/roll-forward). */
 export const AppActivated = record(
   "app.activated",
   z.object({
     id: AppId,
     version: AppVersion,
     previousVersion: AppVersion.optional(),
+    generation: z.number().int().positive().optional(),
   }),
   { providerOnly: "apps" },
 );
 export type AppActivatedData = z.infer<typeof AppActivated.schema>;
+
+/** The owner approved or rejected a `pendingApproval` release's extra permissions. */
+export const AppApproved = record(
+  "app.approved",
+  z.object({
+    id: AppId,
+    version: AppVersion,
+    approved: z.boolean(),
+    generation: z.number().int().positive().optional(),
+  }),
+  { providerOnly: "apps" },
+);
+export type AppApprovedData = z.infer<typeof AppApproved.schema>;
 
 /** An app was soft-removed (head cleared) or purged (files and `app:<id>` KV namespace deleted). */
 export const AppRemoved = record(
@@ -153,27 +255,28 @@ export const AppOpened = record(
 );
 export type AppOpenedData = z.infer<typeof AppOpened.schema>;
 
-/** A runtime error, unhandled rejection, or custom diagnostic was reported by an app page. */
+/** A sanitized runtime error, unhandled rejection, or custom diagnostic was reported by a sandboxed app. */
 export const AppReported = record(
   "app.reported",
   z.object({
     id: AppId,
     version: AppVersion,
     kind: AppReportKind,
+    code: z.string().optional(),
     message: z.string().min(1),
     stack: z.string().optional(),
     source: z.string().optional(),
     line: z.number().int().nonnegative().optional(),
     col: z.number().int().nonnegative().optional(),
+    occurrences: z.number().int().positive().optional(),
   }),
   { providerOnly: "apps" },
 );
 export type AppReportedData = z.infer<typeof AppReported.schema>;
 
 /** All record types declared by `@niwa-labs/apps`. */
-export const APP_TYPES = [AppPublished, AppActivated, AppRemoved, AppOpened, AppReported] as const;
+export const APP_TYPES = [AppPublished, AppActivated, AppApproved, AppRemoved, AppOpened, AppReported] as const;
 
-/** Typed journal queries for app lifecycle records. */
 export function appPublished(id?: string): TypeQuery<AppPublishedData> {
   return queryOf(AppPublished, id === undefined ? undefined : { id: AppId.parse(id) });
 }
@@ -193,12 +296,10 @@ export function appReported(id?: string): TypeQuery<AppReportedData> {
 // -----------------------------------------------------------------------------
 // Grant target helper & KV namespace helper
 
-/** Grant `@target` segment for an app action (`app.publish@todo`). */
 export function appTarget(id: string): string {
   return AppId.parse(id);
 }
 
-/** KV namespace where an app keeps its persistent state (`app:<id>`). */
 export function appKvNamespace(id: AppId | string): string {
   return `app:${AppId.parse(id)}`;
 }
@@ -208,7 +309,6 @@ export function appKvNamespace(id: AppId | string): string {
 
 const CursorField = z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor");
 
-/** Summary card of one app as returned by `app.list`. */
 export const AppSummarySchema = z.object({
   id: AppId,
   title: z.string().min(1),
@@ -219,6 +319,7 @@ export const AppSummarySchema = z.object({
   entry: z.string().min(1),
   version: AppVersion.optional(),
   head: AppVersion.optional(),
+  generation: z.number().int().nonnegative(),
   url: z.string().min(1),
   cockpitPath: z.string().min(1),
   author: z.string().min(1).optional(),
@@ -228,12 +329,12 @@ export const AppSummarySchema = z.object({
   workflowsCount: z.number().int().nonnegative(),
   versionsCount: z.number().int().nonnegative(),
   reportsCount: z.number().int().nonnegative(),
+  pendingApprovalCount: z.number().int().nonnegative().optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type AppSummary = z.infer<typeof AppSummarySchema>;
 
-/** One version row as returned by `app.get({ versions: true })`. */
 export const AppVersionSummarySchema = z.object({
   version: AppVersion,
   title: z.string().min(1),
@@ -243,6 +344,10 @@ export const AppVersionSummarySchema = z.object({
   note: z.string().optional(),
   author: z.string().min(1).optional(),
   workflows: z.record(z.string(), z.string()),
+  workflowBindings: z.record(z.string(), AppWorkflowBindingSchema).optional(),
+  triggers: z.array(AppTriggerSpec).optional(),
+  dataSchema: AppDataSchemaSchema.optional(),
+  approvalStatus: AppApprovalStatus,
   external: z.array(z.string()).optional(),
   fileCount: z.number().int().nonnegative(),
   totalBytes: z.number().int().nonnegative(),
@@ -251,21 +356,21 @@ export const AppVersionSummarySchema = z.object({
 });
 export type AppVersionSummary = z.infer<typeof AppVersionSummarySchema>;
 
-/** One registered workflow binding owned by an app. */
 export const AppWorkflowEntrySchema = z.object({
   name: z.string().min(1),
   workflowId: z.string().min(1),
+  workflowVersion: z.string().min(1).optional(),
   installationId: z.string().min(1).optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type AppWorkflowEntry = z.infer<typeof AppWorkflowEntrySchema>;
 
-/** One persisted runtime error/diagnostic report as returned by `app.get({ includeReports: true })`. */
 export const AppReportEntrySchema = z.object({
   id: z.number().int().positive(),
   appId: AppId,
   version: AppVersion,
   kind: AppReportKind,
+  code: z.string().optional(),
   message: z.string().min(1),
   stack: z.string().optional(),
   stackTruncated: z.literal(true).optional(),
@@ -275,15 +380,17 @@ export const AppReportEntrySchema = z.object({
   source: z.string().optional(),
   line: z.number().int().nonnegative().optional(),
   col: z.number().int().nonnegative().optional(),
+  occurrences: z.number().int().positive(),
   createdAt: z.number().int().nonnegative(),
+  lastSeenAt: z.number().int().nonnegative(),
 });
 export type AppReportEntry = z.infer<typeof AppReportEntrySchema>;
 
-/** Full app card returned by `app.get`. */
 export const AppDetailSchema = z.object({
   id: AppId,
   version: AppVersion.optional(),
   head: AppVersion.optional(),
+  generation: z.number().int().nonnegative(),
   title: z.string().min(1),
   description: z.string().optional(),
   icon: z.string().optional(),
@@ -296,8 +403,12 @@ export const AppDetailSchema = z.object({
   pinned: z.boolean(),
   removed: z.boolean(),
   removedAt: z.number().int().nonnegative().optional(),
+  dataSchema: AppDataSchemaSchema.optional(),
+  policy: AppEffectivePolicySchema,
   workflows: z.record(z.string(), z.string()),
+  workflowBindings: z.record(z.string(), AppWorkflowBindingSchema),
   workflowEntries: z.array(AppWorkflowEntrySchema),
+  triggers: z.array(AppTriggerSpec),
   files: z.array(AppStoredFileSchema),
   filesTotal: z.number().int().nonnegative(),
   filesTruncated: z.literal(true).optional(),
@@ -322,11 +433,17 @@ export const AppPublishInput = z
     dir: z.string().trim().min(1).optional().describe("Local directory path containing the app bundle"),
     file: z.string().trim().min(1).optional().describe("Single HTML, TS, or TSX file path to publish"),
     html: z.string().min(1).optional().describe("Inline HTML document string to publish as index.html"),
-    title: z.string().trim().min(1).max(120).optional().describe("Display title (defaults to app.json title, HTML <title>, or id)"),
+    expectedHead: AppVersion.nullable()
+      .optional()
+      .describe("Compare-and-swap active digest guard (null = create only, 64-hex = require current head, omit = unconditional)"),
+    title: z.string().trim().min(1).max(120).optional().describe("Display title"),
     description: z.string().trim().min(1).max(500).optional().describe("Short description of the app"),
     icon: z.string().trim().min(1).max(64).optional().describe("Optional icon identifier or emoji"),
     entry: z.string().trim().min(1).max(256).optional().describe("Relative entry file inside the bundle"),
-    external: z.array(z.string().trim().min(1)).optional().describe("Allowed external http(s) origins"),
+    external: z.array(z.string().trim().min(1)).optional().describe("Requested external http(s) origins"),
+    permissions: AppPermissionsSchema.optional().describe("Additional plugin/action permissions requested by this release"),
+    dataSchema: AppDataSchemaSchema.optional().describe("Optional KV data schema version pinned to this release"),
+    allowIncompatibleSchema: z.boolean().optional().describe("Explicitly permit switching across incompatible data schemas"),
     pinned: z.boolean().optional().describe("Pin the app in Cockpit gallery/navigation"),
     note: z.string().trim().min(1).max(500).optional().describe("Release note for this version"),
   })
@@ -346,6 +463,9 @@ export const AppPublishOutput = z.object({
   id: AppId,
   version: AppVersion,
   previousVersion: AppVersion.optional(),
+  generation: z.number().int().nonnegative(),
+  status: z.enum(["active", "pendingApproval"]),
+  pendingPermissions: z.array(z.string()).optional(),
   title: z.string().min(1),
   description: z.string().optional(),
   icon: z.string().optional(),
@@ -357,6 +477,7 @@ export const AppPublishOutput = z.object({
   external: z.array(z.string()).optional(),
   pinned: z.boolean(),
   workflows: z.record(z.string(), z.string()),
+  workflowBindings: z.record(z.string(), AppWorkflowBindingSchema),
   fileCount: z.number().int().nonnegative(),
   totalBytes: z.number().int().nonnegative(),
   changed: z.boolean(),
@@ -382,28 +503,69 @@ export type AppListOutput = z.infer<typeof AppListOutput>;
 export const AppGetInput = z.object({
   id: AppId.describe("App identifier"),
   versions: z.boolean().optional().describe("Include version history list (default false)"),
-  versionLimit: z.number().int().min(1).max(100).optional().describe("Max version rows returned when versions=true (default 20, max 100)"),
+  versionLimit: z.number().int().min(1).max(100).optional().describe("Max version rows returned when versions=true"),
   includeReports: z.boolean().optional().describe("Include recent runtime reports (default false)"),
-  reportLimit: z.number().int().min(1).max(100).optional().describe("Max reports returned when includeReports=true (default 20, max 100)"),
-  detail: z.enum(["summary", "full"]).optional().describe('Detail level: "summary" (default) or "full" for unclipped stacks and full file lists'),
+  reportLimit: z.number().int().min(1).max(100).optional().describe("Max reports returned when includeReports=true"),
+  detail: z.enum(["summary", "full"]).optional().describe('Detail level: "summary" (default) or "full"'),
 });
 
 export const AppActivateInput = z.object({
   id: AppId.describe("App identifier"),
-  version: AppVersion.describe("Existing 64-hex version hash to activate"),
+  version: AppVersion.describe("Existing approved 64-hex version digest to activate"),
+  forceIncompatibleSchema: z
+    .boolean()
+    .optional()
+    .describe("Explicitly permit activating a release whose dataSchema differs incompatibly"),
 });
 
 export const AppActivateOutput = z.object({
   id: AppId,
   version: AppVersion,
   previousVersion: AppVersion.optional(),
+  generation: z.number().int().positive(),
   title: z.string().min(1),
   entry: z.string().min(1),
   url: z.string().min(1),
   versionUrl: z.string().min(1),
+  workflows: z.record(z.string(), z.string()),
+  workflowBindings: z.record(z.string(), AppWorkflowBindingSchema),
+  triggersCount: z.number().int().nonnegative(),
   changed: z.boolean(),
 });
 export type AppActivateOutput = z.infer<typeof AppActivateOutput>;
+
+export const AppApproveInput = z.object({
+  id: AppId.describe("App identifier"),
+  version: AppVersion.describe("Pending release digest to approve or reject"),
+  approve: z.boolean().optional().describe("True to approve and activate (default true); false to reject"),
+  forceIncompatibleSchema: z.boolean().optional(),
+});
+
+export const AppApproveOutput = z.object({
+  id: AppId,
+  version: AppVersion,
+  approvalStatus: AppApprovalStatus,
+  activated: z.boolean(),
+  generation: z.number().int().nonnegative().optional(),
+  previousVersion: AppVersion.optional(),
+});
+export type AppApproveOutput = z.infer<typeof AppApproveOutput>;
+
+export const AppWorkflowStartInput = z.object({
+  id: AppId.describe("App identifier"),
+  workflow: z.string().trim().min(1).describe("Local workflow name declared in the active release (workflows/<name>.ts)"),
+  args: z.unknown().optional().describe("Optional input arguments for the workflow"),
+});
+
+export const AppWorkflowStartOutput = z.object({
+  run: z.string().min(1),
+  appId: AppId,
+  digest: AppVersion,
+  generation: z.number().int().positive(),
+  workflowId: z.string().min(1),
+  workflowVersion: z.string().min(1).optional(),
+});
+export type AppWorkflowStartOutput = z.infer<typeof AppWorkflowStartOutput>;
 
 export const AppRemoveInput = z.object({
   id: AppId.describe("App identifier"),
@@ -421,7 +583,7 @@ export type AppRemoveOutput = z.infer<typeof AppRemoveOutput>;
 
 export const AppOpenInput = z.object({
   id: AppId.describe("App identifier to open"),
-  path: z.string().trim().min(1).max(1024).optional().describe("Optional internal subpath inside the app (e.g. '/settings')"),
+  path: z.string().trim().min(1).max(1024).optional().describe("Optional internal subpath inside the app"),
 });
 
 export const AppOpenOutput = z.object({
@@ -435,13 +597,14 @@ export type AppOpenOutput = z.infer<typeof AppOpenOutput>;
 
 export const AppReportInput = z.object({
   id: AppId.describe("App identifier"),
-  version: AppVersion.describe("64-hex version hash of the running app"),
+  version: AppVersion.describe("64-hex version digest of the running app"),
   kind: AppReportKind.optional().describe('Report kind: "error" (default), "unhandledrejection", or "custom"'),
+  code: z.string().max(64).optional().describe("Optional short error code"),
   message: z.string().min(1).max(4096).describe("Error or diagnostic message"),
-  stack: z.string().max(32768).optional().describe("Optional stack trace"),
-  source: z.string().max(1024).optional().describe("Optional source filename or URL"),
-  line: z.number().int().nonnegative().optional().describe("Optional line number"),
-  col: z.number().int().nonnegative().optional().describe("Optional column number"),
+  stack: z.string().max(32768).optional().describe("Optional sanitized stack trace"),
+  source: z.string().max(1024).optional().describe("Optional source filename"),
+  line: z.number().int().nonnegative().optional(),
+  col: z.number().int().nonnegative().optional(),
 });
 
 export const AppReportOutput = z.object({
@@ -449,28 +612,28 @@ export const AppReportOutput = z.object({
   id: AppId,
   version: AppVersion,
   kind: AppReportKind,
+  occurrences: z.number().int().positive(),
+  deduplicated: z.boolean(),
   createdAt: z.number().int().nonnegative(),
 });
 export type AppReportOutput = z.infer<typeof AppReportOutput>;
 
 export const appPublish = actionRef("app.publish", {
   description:
-    "Publish an interactive static web app from a directory, single file, or inline HTML string. Checks and registers any workflows/*.ts atomically before moving the active version pointer.",
+    "Publish an interactive sandboxed web app from inline HTML, a single file, or a directory bundle. Compiles TSX/React at publish time, validates workflows and permissions atomically, and advances the active generation.",
   input: AppPublishInput,
   output: AppPublishOutput,
   target: (input) => appTarget(input.id),
 });
 
 export const appList = actionRef("app.list", {
-  description:
-    "List published Niwa apps with active version, pin state, and counts (default limit 20; pass includeRemoved or pinnedOnly to filter).",
+  description: "List published Niwa apps with active version, generation, pin state, and counts.",
   input: AppListInput,
   output: AppListOutput,
 });
 
 export const appGet = actionRef("app.get", {
-  description:
-    "Read one Niwa app's active version, URL, author, workflows map, and persistent files. Pass versions=true or includeReports=true for history and runtime errors.",
+  description: "Read one Niwa app's active version, generation, effective policy, workflow bindings, and files.",
   input: AppGetInput,
   output: AppDetailSchema,
   target: (input) => appTarget(input.id),
@@ -478,31 +641,42 @@ export const appGet = actionRef("app.get", {
 
 export const appActivate = actionRef("app.activate", {
   description:
-    "Move an app's active pointer to an existing published version hash (rollback or restore) without modifying app:<id> KV state.",
+    "Create a new generation activating an existing approved release digest, restoring its exact workflow code and triggers while verifying data schema compatibility.",
   input: AppActivateInput,
   output: AppActivateOutput,
   target: (input) => appTarget(input.id),
 });
 
+export const appApprove = actionRef("app.approve", {
+  description: "Approve or reject extra permissions requested by a pendingApproval app release and activate it atomically.",
+  input: AppApproveInput,
+  output: AppApproveOutput,
+  target: (input) => appTarget(input.id),
+});
+
+export const appWorkflowStart = actionRef("app.workflow.start", {
+  description: "Start a local workflow bound to an app's active generation pinned to its exact release workflow version.",
+  input: AppWorkflowStartInput,
+  output: AppWorkflowStartOutput,
+  target: (input) => appTarget(input.id),
+});
+
 export const appRemove = actionRef("app.remove", {
-  description:
-    "Remove an app from active serving (clears active pointer). Pass purge=true to also delete all files on disk and all KV entries in namespace app:<id>.",
+  description: "Remove an app from active serving and cancel its triggers (pass purge=true to also delete files and KV state).",
   input: AppRemoveInput,
   output: AppRemoveOutput,
   target: (input) => appTarget(input.id),
 });
 
 export const appOpen = actionRef("app.open", {
-  description:
-    "Emit app.opened so an active Cockpit session navigates to the app (optionally at an internal path).",
+  description: "Emit app.opened so an active Cockpit session opens the app.",
   input: AppOpenInput,
   output: AppOpenOutput,
   target: (input) => appTarget(input.id),
 });
 
 export const appReport = actionRef("app.report", {
-  description:
-    "Record a runtime error, unhandled promise rejection, or custom diagnostic from a running app page.",
+  description: "Record a sanitized, deduplicated runtime error or diagnostic for a specific app release digest.",
   input: AppReportInput,
   output: AppReportOutput,
   target: (input) => appTarget(input.id),

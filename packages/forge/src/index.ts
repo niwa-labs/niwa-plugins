@@ -34,8 +34,9 @@ import {
   previewText,
   sliceFieldUtf8,
 } from "@niwa-labs/core";
-import { BUILTIN_WORKFLOW, COCKPIT_MODULE, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
+import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
 import type { Plugin } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 
 import {
   forgeChecksRead,
@@ -87,6 +88,7 @@ import type { Pipeline, Repo } from "./record-types.ts";
 import { resolveSecret } from "./secrets.ts";
 import { Servers, projectPath, repoKey, watchedReposDb, watchingDb } from "./servers.ts";
 import type { ForgeServer } from "./servers.ts";
+import { ForgePollNotifier, createForgeSurface } from "./surface.ts";
 
 export * from "./records.ts";
 export { ForgeError } from "./gitlab.ts";
@@ -216,8 +218,6 @@ export function forge(options: ForgeOptions): Plugin {
   return plugin("forge", (api) => {
     api.db.migrate(FORGE_MIGRATIONS);
     api.declare(...FORGE_TYPES);
-    // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "forge", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     // A delivery script imports the flow helpers and builders by the name of this package: a stored copy finds it here.
     api.offer(SCRIPT_PACKAGE, { name: "@niwa-labs/forge", root: fileURLToPath(new URL("..", import.meta.url)) });
     if (options.pushReaction !== undefined) {
@@ -278,6 +278,11 @@ export function forge(options: ForgeOptions): Plugin {
     const projections = new Map<string, Seen>();
     /** How the polls of each repository have gone since the host started, by `<host>/<path>`. */
     const statuses = new Map<string, Omit<RepoStatus, "repo">>();
+    const pollNotifier = new ForgePollNotifier();
+    const surface = createForgeSurface({ db: api.db, statuses, pollNotifier });
+    for (const src of surface.sources) api.offer(SURFACE_SOURCE, src);
+    for (const slice of surface.slices) api.offer(GLANCE_SLICE, slice);
+    api.offer(UI_MODULE, surface.uiModule);
     /** One pass over a watched repository at a time, so a version is never claimed twice. */
     const passes = new Map<string, Promise<number>>();
     const pass = (key: string): Promise<number> => {
@@ -304,10 +309,12 @@ export function forge(options: ForgeOptions): Plugin {
           (written) => {
             const at = Date.now();
             statuses.set(key, { lastPassAt: at, lastOkAt: at, ...(missed ? { eventsMissed: true } : {}) });
+            pollNotifier.notify(key);
             return written;
           },
           (error: unknown) => {
             statuses.set(key, { ...statuses.get(key), lastPassAt: Date.now(), lastError: error instanceof Error ? error.message : String(error) });
+            pollNotifier.notify(key);
             throw error;
           },
         );
@@ -324,6 +331,7 @@ export function forge(options: ForgeOptions): Plugin {
       const written = await settleMerges({ gitlab: gitlab(repo.host), db: api.db }, repo);
       const at = Date.now();
       statuses.set(key, { lastPassAt: at, lastOkAt: at });
+      pollNotifier.notify(key);
       return written;
     };
 

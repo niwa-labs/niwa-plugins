@@ -1,6 +1,8 @@
-// The forge page: how pull requests and pipelines are named and grouped, and which merges the page may call off.
+// The forge UI helpers: PR naming, grouping, merge cancellation, and failed-check discuss drafts.
 
 import { expect, test } from "bun:test";
+
+import { formatTarget } from "@niwa-labs/surface/contract";
 
 import type { ObservedPr, PendingMerge, PrPipeline } from "../src/actions.ts";
 import type { PrRef } from "../src/record-types.ts";
@@ -8,15 +10,17 @@ import {
   armedBy,
   byRepo,
   cancelInput,
+  failedCheckDiscussDraft,
   fetchAllPages,
   isDraft,
+  parseRepoString,
   pipelineText,
   pipelinesOfPr,
   prKey,
   prLabel,
   prListInput,
   repoLabel,
-} from "../src/cockpit/pulls.ts";
+} from "../src/ui/pulls.ts";
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
@@ -36,6 +40,8 @@ const pending = (pr: PrRef, action = "forge.pr.merge.cancel"): PendingMerge => (
 test("a pull request is named as the server names it", () => {
   expect(prLabel(ref("acme/billing", 42, 7))).toBe("acme/billing!7");
   expect(repoLabel({ host: "gitlab.example.com", path: "acme/billing" })).toBe("gitlab.example.com/acme/billing");
+  expect(parseRepoString("gitlab.example.com/acme/billing")).toEqual({ host: "gitlab.example.com", path: "acme/billing" });
+  expect(parseRepoString("invalid")).toBeNull();
 });
 
 test("a renamed project keeps its pull requests apart from another project's of the same number", () => {
@@ -45,9 +51,9 @@ test("a renamed project keeps its pull requests apart from another project's of 
 
 test("a pipeline is told by its number, what it ran on, and for a merge result the pair of commits", () => {
   const head: PrPipeline = { pipeline: 5, kind: "head", state: "running", sourceSha: A };
-  expect(pipelineText(head)).toBe("#5 коммит aaaaaaaa");
-  expect(pipelineText({ pipeline: 6, kind: "merge-result", state: "success", sourceSha: A, targetSha: B, mergeSha: A })).toBe("#6 результат слияния aaaaaaaa → bbbbbbbb");
-  expect(pipelineText({ pipeline: 7, kind: "train", state: "success", sourceSha: A, targetSha: B })).toBe("#7 очередь слияния aaaaaaaa → bbbbbbbb");
+  expect(pipelineText(head)).toBe("#5 head aaaaaaaa");
+  expect(pipelineText({ pipeline: 6, kind: "merge-result", state: "success", sourceSha: A, targetSha: B, mergeSha: A })).toBe("#6 merge-result aaaaaaaa → bbbbbbbb");
+  expect(pipelineText({ pipeline: 7, kind: "train", state: "success", sourceSha: A, targetSha: B })).toBe("#7 merge-train aaaaaaaa → bbbbbbbb");
 });
 
 test("pull requests are grouped by project and keep the order they came in", () => {
@@ -70,13 +76,28 @@ test("a merge is called off with the host's own input, and only through the acti
   expect(cancelInput(pending(ref("acme/billing", 42, 7), "forge.pr.merge.dequeue"))).toBeUndefined();
 });
 
-test("cockpit PR filter builds valid paginated requests with includePipelines and handles omitted draft/pipelines", () => {
+test("PR filter builds valid paginated requests with includePipelines and handles omitted draft/pipelines", () => {
   expect(prListInput("open", 20)).toEqual({ state: "open", includePipelines: true, limit: 20 });
   expect(prListInput("all", 20, "cur-1")).toEqual({ allStates: true, includePipelines: true, limit: 20, cursor: "cur-1" });
   expect(prListInput("merged", 10)).toEqual({ state: "merged", includePipelines: true, limit: 10 });
   expect(isDraft(entry(ref("acme/billing", 42, 7)))).toBe(false);
   expect(isDraft({ ...entry(ref("acme/billing", 42, 7)), draft: true })).toBe(true);
   expect(pipelinesOfPr(entry(ref("acme/billing", 42, 7)))).toEqual([]);
+});
+
+test("failedCheckDiscussDraft targets the PR checks section with head and job metadata", () => {
+  const draft = failedCheckDiscussDraft({
+    repo: "gitlab.example.com/acme/billing",
+    number: 7,
+    head: A,
+    pipeline: 88,
+    job: { job: 901, name: "unit-tests", stage: "test", state: "failed" },
+  });
+  expect(draft.target).toBeDefined();
+  expect(formatTarget(draft.target!)).toBe("niwa://entity/pr/gitlab.example.com%2Facme%2Fbilling/7?section=checks");
+  expect(draft.refs).toEqual([{ kind: "pr", repo: "gitlab.example.com/acme/billing", number: 7 }]);
+  expect(draft.text).toContain("unit-tests");
+  expect(draft.text).toContain(A);
 });
 
 test("fetchAllPages walks cursor pages until nextCursor is absent", async () => {

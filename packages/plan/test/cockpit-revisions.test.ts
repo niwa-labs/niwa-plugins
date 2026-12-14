@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 
 import type { PlanItem, PlanSummary } from "../src/records.ts";
-import { changeText, changesBetween, plansInOrder, progressOf, revisionOf } from "../src/cockpit/revisions.ts";
+import { changeText, changesBetween, plansInOrder, progressOf, revisionOf } from "../src/ui/revisions.ts";
 
 const item = (id: string, state: PlanItem["state"], extra: Partial<PlanItem> = {}): PlanItem => ({ id, text: `do ${id}`, state, ...extra });
 

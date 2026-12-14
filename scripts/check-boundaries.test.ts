@@ -128,16 +128,16 @@ describe("check-boundaries", () => {
       "@niwa-labs/messages": "*",
       "@niwa-labs/workflow": "*",
       "@niwa-labs/timer": "*",
-      "@niwa-labs/cockpit-sdk": "*",
+      "@niwa-labs/ui": "*",
     };
     const source = [
       `import { MessageSent } from "@niwa-labs/messages/records";`,
       `import { RunFinished } from "@niwa-labs/workflow/records";`,
       `import { daily } from "@niwa-labs/timer";`,
     ].join("\n");
-    const cockpit = { "./cockpit": "./src/cockpit/index.tsx" };
-    const rin = pkg("@niwa-labs/rin", source, { deps, exports: cockpit });
-    rin.files.push({ path: "packages/rin/src/cockpit/page.tsx", source: `import { useCall } from "@niwa-labs/cockpit-sdk";` });
+    const ui = { "./ui": "./src/ui/index.tsx" };
+    const rin = pkg("@niwa-labs/rin", source, { deps, exports: ui });
+    rin.files.push({ path: "packages/rin/src/ui/page.tsx", source: `import { useNiwa } from "@niwa-labs/ui";` });
     expect(rules([rin])).toEqual([]);
     const root = pkg("@niwa-labs/rin", `import { messages } from "@niwa-labs/messages";`, { deps });
     expect(rules([root])).toEqual(["graph"]);
@@ -224,26 +224,26 @@ describe("check-boundaries", () => {
   });
 
   describe("cockpit modules", () => {
-    const COCKPIT_DEPS = { "@niwa-labs/cockpit-sdk": "workspace:*", "@niwa-labs/ui-kit": "workspace:*" };
-    const cockpit = { "./cockpit": "./src/cockpit.tsx" };
-    const LIBS = [pkg("@niwa-labs/cockpit-sdk", "export {};"), pkg("@niwa-labs/ui-kit", "export {};")];
+    const COCKPIT_DEPS = { "@niwa-labs/ui": "workspace:*", "@niwa-labs/ui-kit": "workspace:*" };
+    const cockpit = { "./ui": "./src/ui.tsx" };
+    const LIBS = [pkg("@niwa-labs/ui", "export {};"), pkg("@niwa-labs/ui-kit", "export {};")];
 
     test("lets a plugin export a cockpit module built on the SDK, the kit and React", () => {
       const module = pkg(
         "@niwa-labs/requests",
-        `import { definePlugin } from "@niwa-labs/cockpit-sdk";
+        `import { defineScreen } from "@niwa-labs/ui";
 import { Button } from "@niwa-labs/ui-kit";
 import { useState } from "react";`,
-        { deps: COCKPIT_DEPS, exports: cockpit, file: "src/cockpit.tsx" },
+        { deps: COCKPIT_DEPS, exports: cockpit, file: "src/ui.tsx" },
       );
       expect(rules([module, ...LIBS])).toEqual([]);
     });
 
     test("lets a cockpit module keep its files in a folder", () => {
-      const module = pkg("@niwa-labs/requests", `import { definePlugin } from "@niwa-labs/cockpit-sdk";`, {
+      const module = pkg("@niwa-labs/requests", `import { defineScreen } from "@niwa-labs/ui";`, {
         deps: COCKPIT_DEPS,
-        exports: { "./cockpit": "./src/cockpit/index.tsx" },
-        file: "src/cockpit/page.tsx",
+        exports: { "./ui": "./src/ui/index.tsx" },
+        file: "src/ui/page.tsx",
       });
       expect(rules([module, ...LIBS])).toEqual([]);
     });
@@ -258,27 +258,27 @@ import { useState } from "react";`,
     });
 
     test("rejects a cockpit export that points at no file", () => {
-      const requests = pkg("@niwa-labs/requests", "export {};", { exports: { "./cockpit": "./src/missing.tsx" } });
+      const requests = pkg("@niwa-labs/requests", "export {};", { exports: { "./ui": "./src/missing.tsx" } });
       requests.files = requests.files.filter((file) => !file.path.endsWith("missing.tsx"));
       expect(rules([requests])).toEqual(["exports"]);
     });
 
     test("rejects the SDK, the kit and React outside the cockpit module of a plugin", () => {
-      for (const specifier of ["@niwa-labs/cockpit-sdk", "@niwa-labs/ui-kit", "react", "react-dom/client", "@tanstack/react-query"]) {
+      for (const specifier of ["@niwa-labs/ui", "@niwa-labs/ui-kit", "react", "react-dom/client", "@tanstack/react-query"]) {
         const requests = pkg("@niwa-labs/requests", `import "${specifier}";`, { deps: COCKPIT_DEPS });
         expect(rules([requests, ...LIBS])).toEqual(["cockpit-entry"]);
       }
     });
 
     test("rejects host code importing the cockpit module", () => {
-      const requests = pkg("@niwa-labs/requests", `import module from "./cockpit.tsx";`, { exports: cockpit });
+      const requests = pkg("@niwa-labs/requests", `import module from "./ui.tsx";`, { exports: cockpit });
       expect(rules([requests])).toEqual(["cockpit-entry"]);
-      const folder = pkg("@niwa-labs/requests", `import module from "./cockpit";`, { exports: cockpit });
+      const folder = pkg("@niwa-labs/requests", `import module from "./ui";`, { exports: cockpit });
       expect(rules([folder])).toEqual(["cockpit-entry"]);
     });
 
     test("lets a test import the cockpit module", () => {
-      const requests = pkg("@niwa-labs/requests", `import module from "../src/cockpit.tsx";`, {
+      const requests = pkg("@niwa-labs/requests", `import module from "../src/ui.tsx";`, {
         exports: cockpit,
         file: "test/cockpit.test.ts",
       });

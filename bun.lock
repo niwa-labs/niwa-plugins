@@ -13,13 +13,14 @@
     },
     "packages/apps": {
       "name": "@niwa-labs/apps",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
-        "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
         "@niwa-labs/kv": "*",
         "@niwa-labs/plugin": "*",
         "@niwa-labs/sessions": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
         "@niwa-labs/ui-kit": "*",
         "@niwa-labs/workflow": "*",
         "drizzle-orm": "^0.45.4",
@@ -27,14 +28,12 @@
       },
       "devDependencies": {
         "@niwa-labs/testing": "*",
-        "@tanstack/react-query": "^5.108.2",
         "@types/react": "^19.3.0",
         "@types/react-dom": "^19.3.0",
         "react": "^19.3.1",
         "react-dom": "^19.3.1",
       },
       "peerDependencies": {
-        "@tanstack/react-query": "^5.108.2",
         "react": "^19.3.1",
         "react-dom": "^19.3.1",
       },
@@ -56,11 +55,12 @@
       "version": "0.4.0",
       "dependencies": {
         "@niwa-labs/agent": "*",
-        "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
         "@niwa-labs/requests": "*",
+        "@niwa-labs/surface": "*",
         "@niwa-labs/timer": "*",
+        "@niwa-labs/ui": "*",
         "@niwa-labs/ui-kit": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
@@ -89,13 +89,24 @@
         "@niwa-labs/memory": "workspace:*",
         "@niwa-labs/plugin": "*",
         "@niwa-labs/sessions": "*",
+        "@niwa-labs/surface": "*",
         "@niwa-labs/swarm": "workspace:*",
         "@niwa-labs/timer": "*",
+        "@niwa-labs/ui": "*",
+        "@niwa-labs/ui-kit": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
       },
       "devDependencies": {
         "@niwa-labs/testing": "*",
+        "@types/react": "^19.3.0",
+        "@types/react-dom": "^19.3.0",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+      },
+      "peerDependencies": {
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
       },
     },
     "packages/delegate": {
@@ -105,20 +116,32 @@
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
         "@niwa-labs/requests": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
+        "@niwa-labs/ui-kit": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
       },
       "devDependencies": {
         "@niwa-labs/testing": "*",
+        "@types/react": "^19.3.0",
+        "@types/react-dom": "^19.3.0",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+      },
+      "peerDependencies": {
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
       },
     },
     "packages/evidence": {
       "name": "@niwa-labs/evidence",
       "version": "0.4.0",
       "dependencies": {
-        "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
         "@niwa-labs/ui-kit": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
@@ -141,9 +164,10 @@
       "name": "@niwa-labs/forge",
       "version": "0.4.0",
       "dependencies": {
-        "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
         "@niwa-labs/ui-kit": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
@@ -167,11 +191,12 @@
       "version": "0.4.0",
       "dependencies": {
         "@niwa-labs/agent": "*",
-        "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
         "@niwa-labs/requests": "*",
         "@niwa-labs/script": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
         "@niwa-labs/ui-kit": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
@@ -195,9 +220,10 @@
       "name": "@niwa-labs/plan",
       "version": "0.4.0",
       "dependencies": {
-        "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
         "@niwa-labs/ui-kit": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
@@ -240,12 +266,23 @@
         "@niwa-labs/requests": "*",
         "@niwa-labs/script": "*",
         "@niwa-labs/sessions": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
+        "@niwa-labs/ui-kit": "*",
         "@niwa-labs/workflow": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
       },
       "devDependencies": {
         "@niwa-labs/testing": "*",
+        "@types/react": "^19.3.0",
+        "@types/react-dom": "^19.3.0",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+      },
+      "peerDependencies": {
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
       },
     },
     "packages/triage": {
@@ -256,6 +293,9 @@
         "@niwa-labs/plugin": "*",
         "@niwa-labs/requests": "*",
         "@niwa-labs/sessions": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
+        "@niwa-labs/ui-kit": "*",
         "@niwa-labs/watch": "workspace:*",
         "@niwa-labs/workflow": "*",
         "drizzle-orm": "^0.45.4",
@@ -263,15 +303,24 @@
       },
       "devDependencies": {
         "@niwa-labs/testing": "*",
+        "@types/react": "^19.3.0",
+        "@types/react-dom": "^19.3.0",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+      },
+      "peerDependencies": {
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
       },
     },
     "packages/watch": {
       "name": "@niwa-labs/watch",
       "version": "0.4.0",
       "dependencies": {
-        "@niwa-labs/cockpit-sdk": "*",
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
+        "@niwa-labs/surface": "*",
+        "@niwa-labs/ui": "*",
         "@niwa-labs/ui-kit": "*",
         "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
@@ -292,9 +341,9 @@
     },
   },
   "overrides": {
+    "@niwa-labs/adapters": "link:../niwa/packages/adapters",
     "@niwa-labs/agent": "link:../niwa/packages/agent",
     "@niwa-labs/client": "link:../niwa/packages/client",
-    "@niwa-labs/cockpit-sdk": "link:../niwa/packages/cockpit-sdk",
     "@niwa-labs/core": "link:../niwa/packages/core",
     "@niwa-labs/digest": "link:../niwa/packages/digest",
     "@niwa-labs/flow": "link:../niwa/packages/flow",
@@ -310,9 +359,12 @@
     "@niwa-labs/script": "link:../niwa/packages/script",
     "@niwa-labs/sessions": "link:../niwa/packages/sessions",
     "@niwa-labs/signal": "link:../niwa/packages/signal",
+    "@niwa-labs/surface": "link:../niwa/packages/surface",
     "@niwa-labs/tasks": "link:../niwa/packages/tasks",
     "@niwa-labs/testing": "link:../niwa/packages/testing",
     "@niwa-labs/timer": "link:../niwa/packages/timer",
+    "@niwa-labs/tui": "link:../niwa/packages/tui",
+    "@niwa-labs/ui": "link:../niwa/packages/ui",
     "@niwa-labs/ui-kit": "link:../niwa/packages/ui-kit",
     "@niwa-labs/workflow": "link:../niwa/packages/workflow",
     "drizzle-orm": "link:../niwa/packages/plugin/node_modules/drizzle-orm",
@@ -323,8 +375,6 @@
     "@niwa-labs/apps": ["@niwa-labs/apps@workspace:packages/apps"],
 
     "@niwa-labs/cass": ["@niwa-labs/cass@workspace:packages/cass"],
-
-    "@niwa-labs/cockpit-sdk": ["@niwa-labs/cockpit-sdk@link:../niwa/packages/cockpit-sdk", {}],
 
     "@niwa-labs/commitments": ["@niwa-labs/commitments@workspace:packages/commitments"],
 
@@ -360,6 +410,8 @@
 
     "@niwa-labs/sessions": ["@niwa-labs/sessions@link:../niwa/packages/sessions", {}],
 
+    "@niwa-labs/surface": ["@niwa-labs/surface@link:../niwa/packages/surface", {}],
+
     "@niwa-labs/swarm": ["@niwa-labs/swarm@workspace:packages/swarm"],
 
     "@niwa-labs/testing": ["@niwa-labs/testing@link:../niwa/packages/testing", {}],
@@ -367,6 +419,8 @@
     "@niwa-labs/timer": ["@niwa-labs/timer@link:../niwa/packages/timer", {}],
 
     "@niwa-labs/triage": ["@niwa-labs/triage@workspace:packages/triage"],
+
+    "@niwa-labs/ui": ["@niwa-labs/ui@link:../niwa/packages/ui", {}],
 
     "@niwa-labs/ui-kit": ["@niwa-labs/ui-kit@link:../niwa/packages/ui-kit", {}],
 

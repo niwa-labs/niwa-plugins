@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 
 import { evidenceCovers, type Attestation } from "../src/records.ts";
-import { EMPTY_FORM, bySubject, claimText, requirementFromForm, requirementKey, requirementOf, shortSha, who } from "../src/cockpit/coverage.ts";
+import { EMPTY_FORM, bySubject, claimText, requirementFromForm, requirementKey, requirementOf, shortSha, who } from "../src/ui/coverage.ts";
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);

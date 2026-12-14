@@ -9,7 +9,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import type { Database } from "bun:sqlite";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 
@@ -37,8 +36,9 @@ import {
   stableJson,
 } from "@niwa-labs/core";
 import type { ActionContext, Address, Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/core";
-import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
+import { plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, Plugin, PluginDb } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnQueued, SessionDigestTaken, agentGet } from "@niwa-labs/agent/records";
 import type { TurnAuthor } from "@niwa-labs/agent/records";
 
@@ -129,6 +129,7 @@ import { holds, holdsFor } from "./holds.ts";
 import { rank } from "./search.ts";
 import { SHARE_QUESTION, shareDetail } from "./share-question.ts";
 import { same } from "./same.ts";
+import { createMemorySurfaces } from "./surface.ts";
 import { topLayer } from "./top.ts";
 
 export * from "./records.ts";
@@ -394,8 +395,6 @@ export function memory(options: MemoryOptions = {}): Plugin {
   return plugin("memory", (api) => {
     api.db.migrate(MEMORY_MIGRATIONS);
     api.declare(...MEMORY_TYPES);
-    // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "memory", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
 
     const journal = (): JournalReader => {
       const reader = api.journal?.();
@@ -409,6 +408,11 @@ export function memory(options: MemoryOptions = {}): Plugin {
       clock = () => ctx.now();
       return () => {};
     });
+
+    const surfaces = createMemorySurfaces({ db: api.db, bind, clock: () => clock() });
+    api.offer(SURFACE_SOURCE, surfaces.source);
+    api.offer(GLANCE_SLICE, surfaces.slice);
+    api.offer(UI_MODULE, surfaces.uiModule);
 
     // Internal handler-only action committing digest intake and share answers atomically with their records.
     const memoryRecordRef = actionRef("memory._record", {

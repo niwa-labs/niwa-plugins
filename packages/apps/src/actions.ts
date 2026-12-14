@@ -1,6 +1,7 @@
 /**
  * Action implementations for `@niwa-labs/apps`:
- * `app.publish`, `app.list`, `app.get`, `app.activate`, `app.remove`, `app.open`, `app.report`.
+ * `app.publish`, `app.list`, `app.get`, `app.activate`, `app.approve`,
+ * `app.workflow.start`, `app.remove`, `app.open`, `app.report`.
  */
 
 import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
@@ -19,12 +20,24 @@ import type { Action, Caller, JournalReader } from "@niwa-labs/core";
 import { kvDelete, kvList } from "@niwa-labs/kv/records";
 import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
 import { SessionMarked, SessionStarted } from "@niwa-labs/sessions/records";
+import { workflowStart } from "@niwa-labs/workflow/records";
 
-import { appReportsTable, appVersionsTable, appWorkflowsTable, appsTable } from "./db.ts";
+import { APP_SDK_VERSION, buildReleaseDocument } from "./builder.ts";
+import {
+  appGenerationsTable,
+  appReconcileJobsTable,
+  appReportsTable,
+  appVersionsTable,
+  appWorkflowArtifactsTable,
+  appWorkflowsTable,
+  appsTable,
+} from "./db.ts";
 import type { AppRow, AppVersionRow } from "./db.ts";
 import { AppRefusal } from "./errors.ts";
+import { checkDataSchemaCompatibility, evaluateReleasePolicy } from "./policy.ts";
 import {
   AppActivated,
+  AppApproved,
   AppId,
   AppOpened,
   AppPublished,
@@ -32,6 +45,7 @@ import {
   AppReported,
   AppVersion,
   appActivate,
+  appApprove,
   appGet,
   appKvNamespace,
   appList,
@@ -39,16 +53,24 @@ import {
   appPublish,
   appRemove,
   appReport,
+  appWorkflowStart,
 } from "./records.ts";
 import type {
+  AppApprovalStatus,
+  AppDataSchema,
   AppDetail,
+  AppEffectivePolicy,
+  AppPermissions,
   AppReportEntry,
   AppReportKind,
   AppSummary,
+  AppTriggerSpec,
   AppVersionSummary,
+  AppWorkflowBinding,
   AppWorkflowEntry,
 } from "./records.ts";
 import {
+  appVersionDir,
   collectBundle,
   commitStagedBundle,
   hashBundleFiles,
@@ -59,22 +81,24 @@ import {
   resolveBundleMetadata,
   stageBundleFiles,
   verifyStoredVersion,
+  writeStagedBuiltDocument,
   writeVersionManifest,
 } from "./store.ts";
 import type { BundleSource } from "./store.ts";
+import type { AppTriggerEngine } from "./triggers.ts";
 import {
   checkBundleWorkflows,
   discoverBundleWorkflows,
-  registerBundleWorkflows,
-  uninstallAppTriggers,
+  ensureReleaseWorkflowsReady,
+  prepareReleaseWorkflows,
 } from "./workflows.ts";
-import type { ExistingWorkflowBinding } from "./workflows.ts";
 
 const DEFAULT_LIST_LIMIT = 20;
 const DEFAULT_VERSION_LIMIT = 20;
 const DEFAULT_REPORT_LIMIT = 20;
 const SUMMARY_MAX_FILES = 50;
 const SUMMARY_MAX_STACK_CHARS = 1000;
+const REPORT_DEDUP_WINDOW_MS = 60_000;
 
 const AppListCursorKeySchema = z.tuple([
   z.number().int().min(0).max(1),
@@ -87,6 +111,11 @@ export interface AppsActionDeps {
   readonly api: PluginApi;
   readonly home: () => string;
   readonly now: () => number;
+  readonly triggerEngine: AppTriggerEngine;
+  readonly fullAccessPlugins: readonly string[];
+  readonly pluginActionPrefixes?: Readonly<Record<string, readonly string[]>>;
+  readonly maxBundleBytes?: number;
+  readonly buildTimeoutMs?: number;
   readonly resolveAuthor?: (caller: Caller, journal: JournalReader | undefined) => string | undefined;
 }
 
@@ -113,29 +142,65 @@ function appCockpitPath(id: AppId, path?: string): string {
   return `${base}?path=${encodeURIComponent(path)}`;
 }
 
-function parseJsonStringArray(raw: string | null): string[] | undefined {
-  if (raw === null) return undefined;
+function parseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return undefined;
-    return parsed.filter((item): item is string => typeof item === "string");
+    return JSON.parse(raw) as T;
   } catch {
-    return undefined;
+    return fallback;
   }
 }
 
+function parseJsonStringArray(raw: string | null): string[] | undefined {
+  if (raw === null) return undefined;
+  const parsed = parseJson<unknown>(raw, null);
+  if (!Array.isArray(parsed)) return undefined;
+  return parsed.filter((item): item is string => typeof item === "string");
+}
+
 function parseJsonStringRecord(raw: string): Record<string, string> {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "string") out[k] = v;
+  const parsed = parseJson<unknown>(raw, null);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function parseWorkflowBindings(raw: string | null | undefined, fallbackWorkflowsJson?: string): Record<string, AppWorkflowBinding> {
+  const parsed = parseJson<unknown>(raw, null);
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+    return parsed as Record<string, AppWorkflowBinding>;
+  }
+  if (fallbackWorkflowsJson !== undefined) {
+    const simple = parseJsonStringRecord(fallbackWorkflowsJson);
+    const out: Record<string, AppWorkflowBinding> = {};
+    for (const [name, workflowId] of Object.entries(simple)) {
+      out[name] = { workflowId };
     }
     return out;
-  } catch {
-    return {};
   }
+  return {};
+}
+
+function workflowsMapFromBindings(bindings: Readonly<Record<string, AppWorkflowBinding>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, binding] of Object.entries(bindings).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    out[name] = binding.workflowId;
+  }
+  return out;
+}
+
+function sanitizeReportText(raw: string, maxChars: number): string {
+  const cleaned = raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/niwa_tok_[A-Za-z0-9._~+/=-]+/gi, "[redacted-token]")
+    .replace(/niwa_web=[A-Za-z0-9._~+/=-]+/gi, "niwa_web=[redacted]")
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted-jwt]")
+    .replace(/([?&](?:secret|token|auth|key|cookie|password)=)[^&\s)'"]+/gi, "$1[redacted]")
+    .replace(/<[^>]{1,200}>/g, "");
+  return cleaned.length <= maxChars ? cleaned : cleaned.slice(0, maxChars);
 }
 
 function normalizeOpenPath(raw: string): string {
@@ -150,13 +215,7 @@ function normalizeOpenPath(raw: string): string {
   return withSlash;
 }
 
-/**
- * Resolve the authoring session id when the caller is a session client.
- *
- * A live Niwa session authenticates with a principal whose `id` is its `NIWA_SESSION_MARK`.
- * We resolve `mark -> SessionMarked.session -> SessionStarted.id` (`s-...`) from the journal,
- * falling back to `principal.id` (e.g. when a token was minted directly with a session id).
- */
+/** Resolve the authoring session id when the caller is a session client. */
 export function resolveSessionAuthor(caller: Caller, journal: JournalReader | undefined): string | undefined {
   if (caller.kind !== "client" || caller.principal?.kind !== "session") return undefined;
   const principalId = String(caller.principal.id);
@@ -202,30 +261,41 @@ class AppLockTable {
   }
 }
 
-function readExistingWorkflows(db: PluginDb, id: AppId): Map<string, ExistingWorkflowBinding> {
-  const rows = db.client
-    .select()
-    .from(appWorkflowsTable)
-    .where(eq(appWorkflowsTable.appId, String(id)))
-    .all();
-  return new Map(
-    rows.map((row) => [
-      row.name,
-      { workflowId: row.workflowId, installationId: row.installationId },
-    ]),
-  );
-}
-
-function workflowsRecordFromMap(map: ReadonlyMap<string, ExistingWorkflowBinding>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [name, binding] of [...map.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    out[name] = binding.workflowId;
+function assertExpectedHead(
+  id: AppId,
+  expectedHead: AppVersion | null | undefined,
+  currentHead: AppVersion | undefined,
+  currentGeneration: number,
+): void {
+  if (expectedHead === undefined) return;
+  if (expectedHead === null) {
+    if (currentHead !== undefined) {
+      throw new AppRefusal(
+        "head-conflict",
+        `app "${String(id)}" already exists with active head "${String(currentHead)}" (expectedHead was null)`,
+        { currentHead: String(currentHead), generation: currentGeneration },
+      );
+    }
+    return;
   }
-  return out;
+  if (currentHead !== expectedHead) {
+    throw new AppRefusal(
+      "head-conflict",
+      `head conflict for app "${String(id)}": expected "${String(expectedHead)}", current head is ${
+        currentHead === undefined ? "none" : `"${String(currentHead)}"`
+      }`,
+      { currentHead: currentHead === undefined ? null : String(currentHead), generation: currentGeneration },
+    );
+  }
 }
 
 function projectVersionSummary(row: AppVersionRow, activeHead: string | null): AppVersionSummary {
   const external = parseJsonStringArray(row.externalJson);
+  const workflowBindings = parseWorkflowBindings(row.workflowBindingsJson, row.workflowsJson);
+  const triggers = parseJson<AppTriggerSpec[]>(row.triggerSetJson, []);
+  const dataSchema = parseJson<AppDataSchema | undefined>(row.dataSchemaJson, undefined);
+  const approvalStatus = (row.approvalStatus as AppApprovalStatus) || "approved";
+
   return {
     version: AppVersion.parse(row.version),
     title: row.title,
@@ -235,6 +305,10 @@ function projectVersionSummary(row: AppVersionRow, activeHead: string | null): A
     ...(row.note === null ? {} : { note: row.note }),
     ...(row.author === null ? {} : { author: row.author }),
     workflows: parseJsonStringRecord(row.workflowsJson),
+    workflowBindings,
+    ...(triggers.length === 0 ? {} : { triggers }),
+    ...(dataSchema === undefined ? {} : { dataSchema }),
+    approvalStatus,
     ...(external === undefined ? {} : { external }),
     fileCount: row.fileCount,
     totalBytes: row.totalBytes,
@@ -243,9 +317,32 @@ function projectVersionSummary(row: AppVersionRow, activeHead: string | null): A
   };
 }
 
-/** Build all 7 actions of `@niwa-labs/apps`. */
+function computeAppEffectivePolicy(
+  deps: AppsActionDeps,
+  appRow: AppRow,
+  workflowBindings: Readonly<Record<string, AppWorkflowBinding>>,
+  approvalStatus: AppApprovalStatus = "approved",
+): AppEffectivePolicy {
+  const requested = parseJson<AppPermissions | undefined>(appRow.permissionsJson, undefined);
+  const approvedActions = parseJsonStringArray(appRow.approvedActionsJson) ?? [];
+  const approvedExternal = parseJsonStringArray(appRow.approvedExternalJson) ?? [];
+  const evalResult = evaluateReleasePolicy({
+    fullAccessPlugins: deps.fullAccessPlugins,
+    ...(deps.pluginActionPrefixes === undefined ? {} : { pluginActionPrefixes: deps.pluginActionPrefixes }),
+    requested,
+    previouslyApproved: approvedActions,
+    previouslyApprovedExternal: approvedExternal,
+    workflowBindings,
+  });
+  return {
+    ...evalResult.effectivePolicy,
+    approvalStatus,
+  };
+}
+
+/** Build all actions of `@niwa-labs/apps`. */
 export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any>[] {
-  const { api, home, now } = deps;
+  const { api, home, now, triggerEngine } = deps;
   const resolveAuthor = deps.resolveAuthor ?? resolveSessionAuthor;
   const locks = new AppLockTable();
 
@@ -261,12 +358,15 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       return locks.run(String(id), async () => {
         const homeDir = home();
         const timestamp = Math.trunc(now());
-        const existingApp = db.client
-          .select()
-          .from(appsTable)
-          .where(eq(appsTable.id, String(id)))
-          .get();
-        const existingWorkflows = readExistingWorkflows(db, id);
+        const existingApp = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+        const currentHead =
+          existingApp !== undefined && existingApp.removedAt === null && existingApp.head !== null
+            ? AppVersion.parse(existingApp.head)
+            : undefined;
+        const currentGeneration = existingApp?.generation ?? 0;
+
+        // Pre-flight expectedHead check (re-verified atomically inside SQLite transaction below).
+        assertExpectedHead(id, input.expectedHead, currentHead, currentGeneration);
 
         const source: BundleSource =
           input.html !== undefined
@@ -275,7 +375,9 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
               ? { kind: "file", file: input.file }
               : { kind: "dir", dir: input.dir! };
 
-        const collected = collectBundle(source);
+        const collected = collectBundle(source, {
+          ...(deps.maxBundleBytes === undefined ? {} : { maxBundleBytes: deps.maxBundleBytes }),
+        });
         const config = parseAppConfig(collected.files);
         const meta = resolveBundleMetadata({
           id,
@@ -290,32 +392,39 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const version = hashed.version;
         const discoveredWorkflows = discoverBundleWorkflows(collected.files);
         const callerAuthor = resolveAuthor(ctx.caller, api.journal?.());
-        const previousVersion =
-          existingApp !== undefined && existingApp.removedAt === null && existingApp.head !== null
-            ? AppVersion.parse(existingApp.head)
-            : undefined;
 
-        const sameActiveVersion = previousVersion !== undefined && previousVersion === version;
+        // Check idempotent re-publish of the exact same active release.
+        const sameActiveVersion = currentHead !== undefined && currentHead === version;
         const storedManifest = sameActiveVersion ? verifyStoredVersion(homeDir, id, version) : undefined;
-
         if (sameActiveVersion && storedManifest !== undefined && existingApp !== undefined) {
           const prevExternal = parseJsonStringArray(existingApp.externalJson);
+          const prevSchema = parseJson<AppDataSchema | undefined>(existingApp.dataSchemaJson, undefined);
+          const prevPerms = parseJson<AppPermissions | undefined>(existingApp.permissionsJson, undefined);
+          const existingBindings = parseWorkflowBindings(
+            db.client
+              .select({ workflowBindingsJson: appVersionsTable.workflowBindingsJson })
+              .from(appVersionsTable)
+              .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(version))))
+              .get()?.workflowBindingsJson,
+          );
+          const workflowsMap = workflowsMapFromBindings(existingBindings);
           const sameMetadata =
             existingApp.title === meta.title &&
             (existingApp.description ?? undefined) === meta.description &&
             (existingApp.icon ?? undefined) === meta.icon &&
             existingApp.entry === meta.entry &&
             (existingApp.pinned !== 0) === meta.pinned &&
-            stableJson(prevExternal ?? null) === stableJson(meta.external ?? null);
-
-          const workflowsMap = workflowsRecordFromMap(existingWorkflows);
-          const effectiveAuthor = callerAuthor ?? existingApp.author ?? undefined;
+            stableJson(prevExternal ?? null) === stableJson(meta.external ?? null) &&
+            stableJson(prevSchema ?? null) === stableJson(meta.dataSchema ?? null) &&
+            stableJson(prevPerms ?? null) === stableJson(meta.permissions ?? null);
 
           if (sameMetadata) {
             return {
               id,
               version,
-              previousVersion,
+              previousVersion: currentHead,
+              generation: currentGeneration,
+              status: "active" as const,
               title: existingApp.title,
               ...(existingApp.description === null ? {} : { description: existingApp.description }),
               ...(existingApp.icon === null ? {} : { icon: existingApp.icon }),
@@ -327,64 +436,202 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
               ...(prevExternal === undefined ? {} : { external: prevExternal }),
               pinned: existingApp.pinned !== 0,
               workflows: workflowsMap,
+              workflowBindings: existingBindings,
               fileCount: hashed.fileCount,
               totalBytes: hashed.totalBytes,
               changed: false,
               createdAt: storedManifest.createdAt,
             };
           }
+        }
 
-          // Same bundle bytes, updated metadata (e.g. title / description / pinned / external / entry):
-          // refresh `<version>.json` atomically without duplicating the version row.
-          writeVersionManifest(homeDir, id, version, {
-            id,
-            version,
+        // 1. Stage original source files in isolated temp directory.
+        // 2. Compile & validate HTML/TSX/React AT PUBLISH TIME (rejects inline handlers & network imports).
+        // 3. Validate ALL workflows/*.ts atomically BEFORE touching committed artifacts or head.
+        const staged = stageBundleFiles(homeDir, id, collected.files);
+        let built;
+        let normalizedTriggers: AppTriggerSpec[];
+        let versionDir: string;
+        try {
+          built = await buildReleaseDocument({
+            stageDir: staged.stageDir,
+            files: collected.files,
             entry: meta.entry,
             title: meta.title,
-            ...(meta.description === undefined ? {} : { description: meta.description }),
-            ...(meta.icon === undefined ? {} : { icon: meta.icon }),
-            ...(meta.external === undefined ? {} : { external: meta.external }),
-            ...(effectiveAuthor === undefined ? {} : { author: effectiveAuthor }),
-            workflows: workflowsMap,
-            files: hashed.fileHashes,
-            createdAt: storedManifest.createdAt,
+            ...(deps.buildTimeoutMs === undefined ? {} : { buildTimeoutMs: deps.buildTimeoutMs }),
           });
+          const checked = await checkBundleWorkflows(ctx, staged.stageDir, discoveredWorkflows, config?.triggers);
+          normalizedTriggers = checked.normalizedTriggers;
+          writeStagedBuiltDocument(staged.stageDir, built.builtEntry, built.documentHtml);
+          versionDir = commitStagedBundle(homeDir, id, version, staged.stageDir);
+        } catch (error) {
+          staged.cleanup();
+          throw error;
+        }
 
+        // 4. Prepare immutable workflow registrations (NEVER mutates live bindings before commit!).
+        const { workflowsMap, workflowBindings } = await prepareReleaseWorkflows(ctx, db, {
+          appId: id,
+          versionDir,
+          workflows: discoveredWorkflows,
+          now: timestamp,
+        });
+
+        // 5. Evaluate Owner Override #1 policy (`fullAccessPlugins` vs explicit approval).
+        const prevApprovedActions = parseJsonStringArray(existingApp?.approvedActionsJson ?? null) ?? [];
+        const prevApprovedExternal = parseJsonStringArray(existingApp?.approvedExternalJson ?? null) ?? [];
+        const policyEval = evaluateReleasePolicy({
+          fullAccessPlugins: deps.fullAccessPlugins,
+          ...(deps.pluginActionPrefixes === undefined ? {} : { pluginActionPrefixes: deps.pluginActionPrefixes }),
+          requested: meta.permissions,
+          previouslyApproved: prevApprovedActions,
+          previouslyApprovedExternal: prevApprovedExternal,
+          workflowBindings,
+        });
+
+        // Hard-blocked permissions cannot even be requested for approval.
+        const forbidden = policyEval.pendingPermissions.filter((p) => p.startsWith("forbidden:"));
+        if (forbidden.length > 0) {
+          throw new AppRefusal(
+            "policy-denied",
+            `app release requested forbidden host permissions: ${forbidden.map((f) => f.slice("forbidden:".length)).join(", ")}`,
+          );
+        }
+
+        const existingVersionRow = db.client
+          .select()
+          .from(appVersionsTable)
+          .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(version))))
+          .get();
+        const versionCreatedAt = existingVersionRow?.createdAt ?? timestamp;
+
+        // 6. Durably write content-addressed manifest `<version>.json` and verify before DB transaction.
+        writeVersionManifest(homeDir, id, version, {
+          id,
+          version,
+          sdkVersion: APP_SDK_VERSION,
+          entry: meta.entry,
+          builtEntry: built.builtEntry,
+          scriptHashes: [...built.scriptHashes],
+          title: meta.title,
+          ...(meta.description === undefined ? {} : { description: meta.description }),
+          ...(meta.icon === undefined ? {} : { icon: meta.icon }),
+          ...(meta.external === undefined ? {} : { external: meta.external }),
+          ...(callerAuthor === undefined ? {} : { author: callerAuthor }),
+          workflows: workflowsMap,
+          workflowBindings,
+          ...(normalizedTriggers.length === 0 ? {} : { triggers: normalizedTriggers }),
+          ...(meta.dataSchema === undefined ? {} : { dataSchema: meta.dataSchema }),
+          ...(meta.permissions === undefined ? {} : { permissions: meta.permissions }),
+          files: hashed.fileHashes,
+          createdAt: versionCreatedAt,
+        });
+
+        if (verifyStoredVersion(homeDir, id, version) === undefined) {
+          throw new AppRefusal("corrupt-version", `failed to verify stored release "${String(version)}" on disk`);
+        }
+
+        const externalJson = meta.external === undefined ? null : JSON.stringify(meta.external);
+        const workflowsJson = JSON.stringify(workflowsMap);
+        const workflowBindingsJson = JSON.stringify(workflowBindings);
+        const triggerSetJson = JSON.stringify(normalizedTriggers);
+        const dataSchemaJson = meta.dataSchema === undefined ? null : JSON.stringify(meta.dataSchema);
+        const permissionsJson = meta.permissions === undefined ? null : JSON.stringify(meta.permissions);
+        const scriptHashesJson = JSON.stringify(built.scriptHashes);
+
+        // If extra unapproved permissions were requested: store version as `pendingApproval`, keep active head untouched!
+        if (policyEval.approvalStatus === "pendingApproval") {
           ctx.db.transaction((tx) => {
-            tx.update(appsTable)
-              .set({
-                title: meta.title,
-                description: meta.description ?? null,
-                icon: meta.icon ?? null,
-                entry: meta.entry,
-                author: effectiveAuthor ?? null,
-                externalJson: meta.external === undefined ? null : JSON.stringify(meta.external),
-                pinned: meta.pinned ? 1 : 0,
-                updatedAt: timestamp,
-              })
-              .where(eq(appsTable.id, String(id)))
-              .run();
+            const latestApp = tx.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+            const txHead =
+              latestApp !== undefined && latestApp.removedAt === null && latestApp.head !== null
+                ? AppVersion.parse(latestApp.head)
+                : undefined;
+            assertExpectedHead(id, input.expectedHead, txHead, latestApp?.generation ?? 0);
 
-            tx.update(appVersionsTable)
-              .set({
+            if (latestApp === undefined) {
+              tx.insert(appsTable)
+                .values({
+                  id: String(id),
+                  title: meta.title,
+                  description: meta.description ?? null,
+                  icon: meta.icon ?? null,
+                  entry: meta.entry,
+                  head: null,
+                  generation: 0,
+                  author: callerAuthor ?? null,
+                  externalJson: null,
+                  dataSchemaJson: null,
+                  permissionsJson: null,
+                  approvedActionsJson: null,
+                  approvedExternalJson: null,
+                  pinned: meta.pinned ? 1 : 0,
+                  removedAt: null,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                })
+                .run();
+            }
+
+            tx.insert(appVersionsTable)
+              .values({
+                appId: String(id),
+                version: String(version),
                 title: meta.title,
                 description: meta.description ?? null,
                 icon: meta.icon ?? null,
                 entry: meta.entry,
-                ...(input.note === undefined ? {} : { note: input.note }),
-                author: effectiveAuthor ?? null,
-                externalJson: meta.external === undefined ? null : JSON.stringify(meta.external),
+                builtEntry: built.builtEntry,
+                sdkVersion: APP_SDK_VERSION,
+                scriptHashesJson,
+                note: input.note ?? null,
+                author: callerAuthor ?? null,
+                workflowsJson,
+                workflowBindingsJson,
+                triggerSetJson,
+                dataSchemaJson,
+                permissionsJson,
+                approvalStatus: "pendingApproval",
+                pendingPermissionsJson: JSON.stringify(policyEval.pendingPermissions),
+                externalJson,
+                fileCount: hashed.fileCount,
+                totalBytes: hashed.totalBytes,
+                createdAt: versionCreatedAt,
               })
-              .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(version))))
+              .onConflictDoUpdate({
+                target: [appVersionsTable.appId, appVersionsTable.version],
+                set: {
+                  title: meta.title,
+                  description: meta.description ?? null,
+                  icon: meta.icon ?? null,
+                  entry: meta.entry,
+                  builtEntry: built.builtEntry,
+                  scriptHashesJson,
+                  note: input.note ?? existingVersionRow?.note ?? null,
+                  author: callerAuthor ?? null,
+                  workflowsJson,
+                  workflowBindingsJson,
+                  triggerSetJson,
+                  dataSchemaJson,
+                  permissionsJson,
+                  approvalStatus: "pendingApproval",
+                  pendingPermissionsJson: JSON.stringify(policyEval.pendingPermissions),
+                  externalJson,
+                  fileCount: hashed.fileCount,
+                  totalBytes: hashed.totalBytes,
+                },
+              })
               .run();
 
             tx.emit(AppPublished, {
               id,
               version,
-              previousVersion,
+              ...(txHead === undefined ? {} : { previousVersion: txHead }),
+              generation: latestApp?.generation ?? 0,
+              status: "pendingApproval",
               title: meta.title,
               ...(meta.description === undefined ? {} : { description: meta.description }),
-              ...(effectiveAuthor === undefined ? {} : { author: effectiveAuthor }),
+              ...(callerAuthor === undefined ? {} : { author: callerAuthor }),
               ...(input.note === undefined ? {} : { note: input.note }),
               workflows: workflowsMap,
               entry: meta.entry,
@@ -396,7 +643,10 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           return {
             id,
             version,
-            previousVersion,
+            ...(currentHead === undefined ? {} : { previousVersion: currentHead }),
+            generation: currentGeneration,
+            status: "pendingApproval" as const,
+            pendingPermissions: [...policyEval.pendingPermissions],
             title: meta.title,
             ...(meta.description === undefined ? {} : { description: meta.description }),
             ...(meta.icon === undefined ? {} : { icon: meta.icon }),
@@ -404,66 +654,52 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
             url: appUrl(id),
             versionUrl: appVersionUrl(id, version),
             cockpitPath: appCockpitPath(id),
-            ...(effectiveAuthor === undefined ? {} : { author: effectiveAuthor }),
+            ...(callerAuthor === undefined ? {} : { author: callerAuthor }),
             ...(meta.external === undefined ? {} : { external: meta.external }),
             pinned: meta.pinned,
             workflows: workflowsMap,
+            workflowBindings,
             fileCount: hashed.fileCount,
             totalBytes: hashed.totalBytes,
             changed: true,
-            createdAt: storedManifest.createdAt,
+            createdAt: versionCreatedAt,
           };
         }
 
-        // New version (or first publish / republish after removal / republishing a prior version hash):
-        // 1. Stage bundle files on disk.
-        // 2. Check ALL workflows atomically BEFORE committing `<version>/` or moving `head`.
-        // 3. Commit `<version>/`, register workflows & triggers, write `<version>.json` LAST.
-        // 4. Update SQLite tables and emit `app.published` atomically in one transaction.
-        const staged = stageBundleFiles(homeDir, id, collected.files);
-        let versionDir: string;
-        try {
-          await checkBundleWorkflows(ctx, staged.stageDir, discoveredWorkflows, config?.triggers);
-          versionDir = commitStagedBundle(homeDir, id, version, staged.stageDir);
-        } catch (error) {
-          staged.cleanup();
-          throw error;
-        }
+        // 7. Approved release: switch `(appId, generation, digest, workflowBindings, triggerSet, dataSchema)`
+        //    in ONE atomic SQLite transaction with CAS `expectedHead` check!
+        const committed = ctx.db.transaction((tx) => {
+          const latestApp = tx.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+          const txHead =
+            latestApp !== undefined && latestApp.removedAt === null && latestApp.head !== null
+              ? AppVersion.parse(latestApp.head)
+              : undefined;
+          const prevGen = latestApp?.generation ?? 0;
 
-        const { workflowsMap, bindings } = await registerBundleWorkflows(ctx, {
-          appId: id,
-          versionDir,
-          workflows: discoveredWorkflows,
-          triggers: config?.triggers,
-          existing: existingWorkflows,
-        });
+          assertExpectedHead(id, input.expectedHead, txHead, prevGen);
 
-        const existingVersionRow = db.client
-          .select()
-          .from(appVersionsTable)
-          .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(version))))
-          .get();
-        const versionCreatedAt = existingVersionRow?.createdAt ?? timestamp;
+          if (!input.allowIncompatibleSchema && latestApp?.dataSchemaJson) {
+            const currentSchema = parseJson<AppDataSchema | undefined>(latestApp.dataSchemaJson, undefined);
+            const compat = checkDataSchemaCompatibility(currentSchema, meta.dataSchema);
+            if (!compat.compatible) {
+              throw new AppRefusal("incompatible-schema", compat.reason, {
+                currentSchema,
+                targetSchema: meta.dataSchema,
+              });
+            }
+          }
 
-        writeVersionManifest(homeDir, id, version, {
-          id,
-          version,
-          entry: meta.entry,
-          title: meta.title,
-          ...(meta.description === undefined ? {} : { description: meta.description }),
-          ...(meta.icon === undefined ? {} : { icon: meta.icon }),
-          ...(meta.external === undefined ? {} : { external: meta.external }),
-          ...(callerAuthor === undefined ? {} : { author: callerAuthor }),
-          workflows: workflowsMap,
-          files: hashed.fileHashes,
-          createdAt: versionCreatedAt,
-        });
+          const nextGeneration = prevGen + 1;
+          const approvedActionsJson =
+            policyEval.effectivePolicy.approvedActions.length > 0
+              ? JSON.stringify(policyEval.effectivePolicy.approvedActions)
+              : latestApp?.approvedActionsJson ?? null;
+          const approvedExternalJson =
+            policyEval.effectivePolicy.external.length > 0
+              ? JSON.stringify(policyEval.effectivePolicy.external)
+              : latestApp?.approvedExternalJson ?? null;
 
-        const externalJson = meta.external === undefined ? null : JSON.stringify(meta.external);
-        const workflowsJson = JSON.stringify(workflowsMap);
-
-        ctx.db.transaction((tx) => {
-          if (existingApp === undefined) {
+          if (latestApp === undefined) {
             tx.insert(appsTable)
               .values({
                 id: String(id),
@@ -472,8 +708,13 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
                 icon: meta.icon ?? null,
                 entry: meta.entry,
                 head: String(version),
+                generation: nextGeneration,
                 author: callerAuthor ?? null,
                 externalJson,
+                dataSchemaJson,
+                permissionsJson,
+                approvedActionsJson,
+                approvedExternalJson,
                 pinned: meta.pinned ? 1 : 0,
                 removedAt: null,
                 createdAt: timestamp,
@@ -488,8 +729,13 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
                 icon: meta.icon ?? null,
                 entry: meta.entry,
                 head: String(version),
+                generation: nextGeneration,
                 author: callerAuthor ?? null,
                 externalJson,
+                dataSchemaJson,
+                permissionsJson,
+                approvedActionsJson,
+                approvedExternalJson,
                 pinned: meta.pinned ? 1 : 0,
                 removedAt: null,
                 updatedAt: timestamp,
@@ -506,9 +752,18 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
               description: meta.description ?? null,
               icon: meta.icon ?? null,
               entry: meta.entry,
+              builtEntry: built.builtEntry,
+              sdkVersion: APP_SDK_VERSION,
+              scriptHashesJson,
               note: input.note ?? null,
               author: callerAuthor ?? null,
               workflowsJson,
+              workflowBindingsJson,
+              triggerSetJson,
+              dataSchemaJson,
+              permissionsJson,
+              approvalStatus: "approved",
+              pendingPermissionsJson: null,
               externalJson,
               fileCount: hashed.fileCount,
               totalBytes: hashed.totalBytes,
@@ -521,9 +776,17 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
                 description: meta.description ?? null,
                 icon: meta.icon ?? null,
                 entry: meta.entry,
+                builtEntry: built.builtEntry,
+                scriptHashesJson,
                 note: input.note ?? existingVersionRow?.note ?? null,
                 author: callerAuthor ?? null,
                 workflowsJson,
+                workflowBindingsJson,
+                triggerSetJson,
+                dataSchemaJson,
+                permissionsJson,
+                approvalStatus: "approved",
+                pendingPermissionsJson: null,
                 externalJson,
                 fileCount: hashed.fileCount,
                 totalBytes: hashed.totalBytes,
@@ -531,23 +794,57 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
             })
             .run();
 
+          tx.insert(appGenerationsTable)
+            .values({
+              appId: String(id),
+              generation: nextGeneration,
+              digest: String(version),
+              workflowBindingsJson,
+              triggerSetJson,
+              dataSchemaJson,
+              permissionsJson,
+              activatedAt: timestamp,
+              activatedBy: callerAuthor ?? "owner",
+            })
+            .run();
+
           tx.delete(appWorkflowsTable).where(eq(appWorkflowsTable.appId, String(id))).run();
-          for (const binding of bindings) {
+          for (const [name, binding] of Object.entries(workflowBindings)) {
             tx.insert(appWorkflowsTable)
               .values({
                 appId: String(id),
-                name: binding.name,
+                name,
                 workflowId: binding.workflowId,
-                installationId: binding.installationId ?? null,
+                workflowVersion: binding.workflowVersion ?? null,
+                installationId: null,
                 updatedAt: timestamp,
               })
               .run();
           }
 
+          tx.update(appReconcileJobsTable)
+            .set({ status: "superseded", updatedAt: timestamp })
+            .where(and(eq(appReconcileJobsTable.appId, String(id)), eq(appReconcileJobsTable.status, "pending")))
+            .run();
+
+          tx.insert(appReconcileJobsTable)
+            .values({
+              appId: String(id),
+              generation: nextGeneration,
+              digest: String(version),
+              triggerSetJson,
+              status: "pending",
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            })
+            .run();
+
           tx.emit(AppPublished, {
             id,
             version,
-            ...(previousVersion === undefined ? {} : { previousVersion }),
+            ...(txHead === undefined ? {} : { previousVersion: txHead }),
+            generation: nextGeneration,
+            status: "active",
             title: meta.title,
             ...(meta.description === undefined ? {} : { description: meta.description }),
             ...(callerAuthor === undefined ? {} : { author: callerAuthor }),
@@ -557,12 +854,18 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
             ...(meta.external === undefined ? {} : { external: meta.external }),
             pinned: meta.pinned,
           });
+
+          return { nextGeneration, previousVersion: txHead };
         });
+
+        triggerEngine.reconcileApp(String(id));
 
         return {
           id,
           version,
-          ...(previousVersion === undefined ? {} : { previousVersion }),
+          ...(committed.previousVersion === undefined ? {} : { previousVersion: committed.previousVersion }),
+          generation: committed.nextGeneration,
+          status: "active" as const,
           title: meta.title,
           ...(meta.description === undefined ? {} : { description: meta.description }),
           ...(meta.icon === undefined ? {} : { icon: meta.icon }),
@@ -574,6 +877,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           ...(meta.external === undefined ? {} : { external: meta.external }),
           pinned: meta.pinned,
           workflows: workflowsMap,
+          workflowBindings,
           fileCount: hashed.fileCount,
           totalBytes: hashed.totalBytes,
           changed: true,
@@ -607,11 +911,11 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       if (pinnedOnly) baseConditions.push(eq(appsTable.pinned, 1));
 
       const countQuery = db.client.select({ count: sql<number>`count(*)` }).from(appsTable);
-      const total = (
-        baseConditions.length === 0
+      const total =
+        (baseConditions.length === 0
           ? countQuery
           : countQuery.where(baseConditions.length === 1 ? baseConditions[0]! : and(...baseConditions))
-      ).get()?.count ?? 0;
+        ).get()?.count ?? 0;
 
       const pageConditions = [...baseConditions];
       if (cursorKey !== undefined) {
@@ -646,6 +950,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const workflowsCounts = new Map<string, number>();
       const versionsCounts = new Map<string, number>();
       const reportsCounts = new Map<string, number>();
+      const pendingCounts = new Map<string, number>();
 
       if (pageIds.length > 0) {
         for (const row of db.client
@@ -665,6 +970,14 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           versionsCounts.set(row.appId, row.count);
         }
         for (const row of db.client
+          .select({ appId: appVersionsTable.appId, count: sql<number>`count(*)` })
+          .from(appVersionsTable)
+          .where(and(inArray(appVersionsTable.appId, pageIds), eq(appVersionsTable.approvalStatus, "pendingApproval")))
+          .groupBy(appVersionsTable.appId)
+          .all()) {
+          pendingCounts.set(row.appId, row.count);
+        }
+        for (const row of db.client
           .select({ appId: appReportsTable.appId, count: sql<number>`count(*)` })
           .from(appReportsTable)
           .where(inArray(appReportsTable.appId, pageIds))
@@ -679,6 +992,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const removed = row.removedAt !== null;
         const head = !removed && row.head !== null ? AppVersion.parse(row.head) : undefined;
         const descPreview = row.description === null ? undefined : previewText(row.description, 240);
+        const pendingApprovalCount = pendingCounts.get(row.id) ?? 0;
         return {
           id,
           title: row.title,
@@ -693,6 +1007,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           ...(row.icon === null ? {} : { icon: row.icon }),
           entry: row.entry,
           ...(head === undefined ? {} : { version: head, head }),
+          generation: row.generation,
           url: appUrl(id),
           cockpitPath: appCockpitPath(id),
           ...(row.author === null ? {} : { author: row.author }),
@@ -702,6 +1017,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           workflowsCount: workflowsCounts.get(row.id) ?? 0,
           versionsCount: versionsCounts.get(row.id) ?? 0,
           reportsCount: reportsCounts.get(row.id) ?? 0,
+          ...(pendingApprovalCount > 0 ? { pendingApprovalCount } : {}),
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
         };
@@ -733,11 +1049,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const db = requireDb(api.db);
       const id = input.id;
       const detail = input.detail ?? "summary";
-      const row = db.client
-        .select()
-        .from(appsTable)
-        .where(eq(appsTable.id, String(id)))
-        .get();
+      const row = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
       if (row === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -745,6 +1057,16 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const removed = row.removedAt !== null;
       const head = !removed && row.head !== null ? AppVersion.parse(row.head) : undefined;
       const external = parseJsonStringArray(row.externalJson);
+      const dataSchema = parseJson<AppDataSchema | undefined>(row.dataSchemaJson, undefined);
+
+      const activeGen =
+        row.generation > 0
+          ? db.client
+              .select()
+              .from(appGenerationsTable)
+              .where(and(eq(appGenerationsTable.appId, String(id)), eq(appGenerationsTable.generation, row.generation)))
+              .get()
+          : undefined;
 
       const wfRows = db.client
         .select()
@@ -752,22 +1074,46 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         .where(eq(appWorkflowsTable.appId, String(id)))
         .orderBy(asc(appWorkflowsTable.name))
         .all();
-      const workflows: Record<string, string> = {};
-      const workflowEntries: AppWorkflowEntry[] = [];
-      for (const wf of wfRows) {
-        workflows[wf.name] = wf.workflowId;
-        workflowEntries.push({
-          name: wf.name,
-          workflowId: wf.workflowId,
-          ...(wf.installationId === null ? {} : { installationId: wf.installationId }),
-          updatedAt: wf.updatedAt,
-        });
-      }
+
+      const workflowBindings: Record<string, AppWorkflowBinding> = activeGen
+        ? parseWorkflowBindings(activeGen.workflowBindingsJson)
+        : Object.fromEntries(
+            wfRows.map((wf) => [
+              wf.name,
+              {
+                workflowId: wf.workflowId,
+                ...(wf.workflowVersion === null ? {} : { workflowVersion: wf.workflowVersion }),
+              },
+            ]),
+          );
+      const workflows = workflowsMapFromBindings(workflowBindings);
+      const workflowEntries: AppWorkflowEntry[] = wfRows.map((wf) => ({
+        name: wf.name,
+        workflowId: wf.workflowId,
+        ...(wf.workflowVersion === null ? {} : { workflowVersion: wf.workflowVersion }),
+        ...(wf.installationId === null ? {} : { installationId: wf.installationId }),
+        updatedAt: wf.updatedAt,
+      }));
+      const triggers = activeGen ? parseJson<AppTriggerSpec[]>(activeGen.triggerSetJson, []) : [];
+
+      const activeVersionRow =
+        head === undefined
+          ? undefined
+          : db.client
+              .select({ approvalStatus: appVersionsTable.approvalStatus })
+              .from(appVersionsTable)
+              .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(head))))
+              .get();
+      const policy = computeAppEffectivePolicy(
+        deps,
+        row,
+        workflowBindings,
+        (activeVersionRow?.approvalStatus as AppApprovalStatus | undefined) ?? "approved",
+      );
 
       const allFiles = listStoredAppFiles(home(), id);
       const filesTruncated = detail === "summary" && allFiles.length > SUMMARY_MAX_FILES;
       const files = filesTruncated ? allFiles.slice(0, SUMMARY_MAX_FILES) : allFiles;
-
       const bundleManifest = detail === "full" && head !== undefined ? readVersionManifest(home(), id, head) : undefined;
 
       const versionsCount =
@@ -843,12 +1189,15 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
             appId: AppId.parse(rep.appId),
             version: AppVersion.parse(rep.version),
             kind: rep.kind as AppReportKind,
+            ...(rep.code === null ? {} : { code: rep.code }),
             message: rep.message,
             ...(stackField ?? {}),
             ...(rep.source === null ? {} : { source: rep.source }),
             ...(rep.line === null ? {} : { line: rep.line }),
             ...(rep.col === null ? {} : { col: rep.col }),
+            occurrences: rep.occurrences ?? 1,
             createdAt: rep.createdAt,
+            lastSeenAt: rep.lastSeenAt ?? rep.createdAt,
           };
         });
         reportsTruncated = reports.length < reportsCount;
@@ -857,6 +1206,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       return {
         id,
         ...(head === undefined ? {} : { version: head, head }),
+        generation: row.generation,
         title: row.title,
         ...(row.description === null ? {} : { description: row.description }),
         ...(row.icon === null ? {} : { icon: row.icon }),
@@ -869,8 +1219,12 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         pinned: row.pinned !== 0,
         removed,
         ...(row.removedAt === null ? {} : { removedAt: row.removedAt }),
+        ...(dataSchema === undefined ? {} : { dataSchema }),
+        policy,
         workflows,
+        workflowBindings,
         workflowEntries,
+        triggers,
         files,
         filesTotal: allFiles.length,
         ...(filesTruncated
@@ -902,6 +1256,207 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     },
   });
 
+  /** Shared atomic activation helper for both `app.activate` and `app.approve`. */
+  async function activateReleaseGeneration(
+    ctx: Parameters<typeof ensureReleaseWorkflowsReady>[0],
+    db: PluginDb,
+    args: {
+      readonly id: AppId;
+      readonly version: AppVersion;
+      readonly forceIncompatibleSchema?: boolean;
+      readonly approving?: boolean;
+    },
+  ): Promise<{
+    readonly versionRow: AppVersionRow;
+    readonly previousVersion?: AppVersion;
+    readonly generation: number;
+    readonly workflows: Record<string, string>;
+    readonly workflowBindings: Record<string, AppWorkflowBinding>;
+    readonly triggersCount: number;
+    readonly changed: boolean;
+  }> {
+    const { id, version, forceIncompatibleSchema, approving } = args;
+    const timestamp = Math.trunc(now());
+
+    const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+    if (appRow === undefined) {
+      throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
+    }
+
+    const versionRow = db.client
+      .select()
+      .from(appVersionsTable)
+      .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(version))))
+      .get();
+    if (versionRow === undefined) {
+      throw new AppRefusal("unknown-version", `app "${String(id)}" has no published version "${String(version)}"`);
+    }
+
+    if (!approving && versionRow.approvalStatus !== "approved") {
+      throw new AppRefusal(
+        "not-approved",
+        `release "${String(version)}" of app "${String(id)}" has status "${versionRow.approvalStatus}"; approve it with app.approve first`,
+      );
+    }
+
+    if (verifyStoredVersion(home(), id, version) === undefined) {
+      throw new AppRefusal(
+        "corrupt-version",
+        `stored files for app "${String(id)}" version "${String(version)}" are missing or invalid; republish the app`,
+      );
+    }
+
+    const currentSchema = parseJson<AppDataSchema | undefined>(appRow.dataSchemaJson, undefined);
+    const targetSchema = parseJson<AppDataSchema | undefined>(versionRow.dataSchemaJson, undefined);
+    if (!forceIncompatibleSchema) {
+      const compat = checkDataSchemaCompatibility(currentSchema, targetSchema);
+      if (!compat.compatible) {
+        throw new AppRefusal("incompatible-schema", compat.reason, {
+          currentSchema,
+          targetSchema,
+        });
+      }
+    }
+
+    const rawBindings = parseWorkflowBindings(versionRow.workflowBindingsJson, versionRow.workflowsJson);
+    const versionDir = appVersionDir(home(), id, version);
+    const verifiedBindings = await ensureReleaseWorkflowsReady(ctx, db, {
+      appId: id,
+      versionDir,
+      bindings: rawBindings,
+      now: timestamp,
+    });
+    const workflowsMap = workflowsMapFromBindings(verifiedBindings);
+    const targetTriggers = parseJson<AppTriggerSpec[]>(versionRow.triggerSetJson, []);
+
+    const previousVersion =
+      appRow.removedAt === null && appRow.head !== null ? AppVersion.parse(appRow.head) : undefined;
+    if (previousVersion === version && !approving) {
+      return {
+        versionRow,
+        previousVersion,
+        generation: appRow.generation,
+        workflows: workflowsMap,
+        workflowBindings: verifiedBindings,
+        triggersCount: targetTriggers.length,
+        changed: false,
+      };
+    }
+
+    const nextGeneration = ctx.db.transaction((tx) => {
+      const freshApp = tx.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+      const gen = (freshApp?.generation ?? 0) + 1;
+
+      const prevApproved = new Set(parseJsonStringArray(freshApp?.approvedActionsJson ?? null) ?? []);
+      const prevExternal = new Set(parseJsonStringArray(freshApp?.approvedExternalJson ?? null) ?? []);
+      if (approving) {
+        const versionPerms = parseJson<AppPermissions | undefined>(versionRow.permissionsJson, undefined);
+        for (const p of versionPerms?.plugins ?? []) prevApproved.add(p);
+        for (const a of versionPerms?.actions ?? []) prevApproved.add(a);
+        if (versionPerms?.sessions === true) prevApproved.add("sessions");
+        if (versionPerms?.requests === true) prevApproved.add("requests");
+        for (const ext of versionPerms?.external ?? []) prevExternal.add(ext);
+
+        tx.update(appVersionsTable)
+          .set({ approvalStatus: "approved", pendingPermissionsJson: null })
+          .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(version))))
+          .run();
+      }
+
+      const verifiedBindingsJson = JSON.stringify(verifiedBindings);
+      const triggerSetJson = JSON.stringify(targetTriggers);
+
+      tx.update(appsTable)
+        .set({
+          head: String(version),
+          generation: gen,
+          title: versionRow.title,
+          description: versionRow.description,
+          icon: versionRow.icon,
+          entry: versionRow.entry,
+          author: versionRow.author,
+          externalJson: versionRow.externalJson,
+          dataSchemaJson: versionRow.dataSchemaJson,
+          permissionsJson: versionRow.permissionsJson,
+          approvedActionsJson: prevApproved.size > 0 ? JSON.stringify([...prevApproved]) : freshApp?.approvedActionsJson ?? null,
+          approvedExternalJson: prevExternal.size > 0 ? JSON.stringify([...prevExternal]) : freshApp?.approvedExternalJson ?? null,
+          removedAt: null,
+          updatedAt: timestamp,
+        })
+        .where(eq(appsTable.id, String(id)))
+        .run();
+
+      tx.insert(appGenerationsTable)
+        .values({
+          appId: String(id),
+          generation: gen,
+          digest: String(version),
+          workflowBindingsJson: verifiedBindingsJson,
+          triggerSetJson,
+          dataSchemaJson: versionRow.dataSchemaJson,
+          permissionsJson: versionRow.permissionsJson,
+          activatedAt: timestamp,
+          activatedBy: "owner",
+        })
+        .run();
+
+      tx.delete(appWorkflowsTable).where(eq(appWorkflowsTable.appId, String(id))).run();
+      for (const [name, binding] of Object.entries(verifiedBindings)) {
+        tx.insert(appWorkflowsTable)
+          .values({
+            appId: String(id),
+            name,
+            workflowId: binding.workflowId,
+            workflowVersion: binding.workflowVersion ?? null,
+            installationId: null,
+            updatedAt: timestamp,
+          })
+          .run();
+      }
+
+      tx.update(appReconcileJobsTable)
+        .set({ status: "superseded", updatedAt: timestamp })
+        .where(and(eq(appReconcileJobsTable.appId, String(id)), eq(appReconcileJobsTable.status, "pending")))
+        .run();
+
+      tx.insert(appReconcileJobsTable)
+        .values({
+          appId: String(id),
+          generation: gen,
+          digest: String(version),
+          triggerSetJson,
+          status: "pending",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        })
+        .run();
+
+      if (approving) {
+        tx.emit(AppApproved, { id, version, approved: true, generation: gen });
+      }
+      tx.emit(AppActivated, {
+        id,
+        version,
+        ...(previousVersion === undefined ? {} : { previousVersion }),
+        generation: gen,
+      });
+
+      return gen;
+    });
+
+    triggerEngine.reconcileApp(String(id));
+
+    return {
+      versionRow,
+      previousVersion,
+      generation: nextGeneration,
+      workflows: workflowsMap,
+      workflowBindings: verifiedBindings,
+      triggersCount: targetTriggers.length,
+      changed: true,
+    };
+  }
+
   const activateAction = action(appActivate, {
     recovery: "repeat",
     effect: "record",
@@ -909,108 +1464,127 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     idempotent: true,
     run: async (input, ctx) => {
       const db = requireDb(api.db);
-      const { id, version } = input;
+      return locks.run(String(input.id), async () => {
+        const res = await activateReleaseGeneration(ctx, db, {
+          id: input.id,
+          version: input.version,
+          forceIncompatibleSchema: input.forceIncompatibleSchema,
+        });
+        return {
+          id: input.id,
+          version: input.version,
+          ...(res.previousVersion === undefined ? {} : { previousVersion: res.previousVersion }),
+          generation: res.generation,
+          title: res.versionRow.title,
+          entry: res.versionRow.entry,
+          url: appUrl(input.id),
+          versionUrl: appVersionUrl(input.id, input.version),
+          workflows: res.workflows,
+          workflowBindings: res.workflowBindings,
+          triggersCount: res.triggersCount,
+          changed: res.changed,
+        };
+      });
+    },
+  });
 
-      return locks.run(String(id), async () => {
-        const timestamp = Math.trunc(now());
-        const appRow = db.client
-          .select()
-          .from(appsTable)
-          .where(eq(appsTable.id, String(id)))
-          .get();
-        if (appRow === undefined) {
-          throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
-        }
-
-        const versionRow = db.client
-          .select()
-          .from(appVersionsTable)
-          .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(version))))
-          .get();
-        if (versionRow === undefined) {
-          throw new AppRefusal("unknown-version", `app "${String(id)}" has no published version "${String(version)}"`);
-        }
-
-        if (verifyStoredVersion(home(), id, version) === undefined) {
-          throw new AppRefusal(
-            "corrupt-version",
-            `stored files for app "${String(id)}" version "${String(version)}" are missing or invalid; republish the app`,
-          );
-        }
-
-        const previousVersion =
-          appRow.removedAt === null && appRow.head !== null ? AppVersion.parse(appRow.head) : undefined;
-        if (previousVersion === version) {
+  const approveAction = action(appApprove, {
+    recovery: "repeat",
+    effect: "record",
+    world: "niwa",
+    run: async (input, ctx) => {
+      const db = requireDb(api.db);
+      const approve = input.approve !== false;
+      return locks.run(String(input.id), async () => {
+        if (!approve) {
+          const versionRow = db.client
+            .select()
+            .from(appVersionsTable)
+            .where(and(eq(appVersionsTable.appId, String(input.id)), eq(appVersionsTable.version, String(input.version))))
+            .get();
+          if (versionRow === undefined) {
+            throw new AppRefusal("unknown-version", `app "${String(input.id)}" has no release "${String(input.version)}"`);
+          }
+          ctx.db.transaction((tx) => {
+            tx.update(appVersionsTable)
+              .set({ approvalStatus: "rejected" })
+              .where(and(eq(appVersionsTable.appId, String(input.id)), eq(appVersionsTable.version, String(input.version))))
+              .run();
+            tx.emit(AppApproved, { id: input.id, version: input.version, approved: false });
+          });
           return {
-            id,
-            version,
-            previousVersion,
-            title: appRow.title,
-            entry: appRow.entry,
-            url: appUrl(id),
-            versionUrl: appVersionUrl(id, version),
-            changed: false,
+            id: input.id,
+            version: input.version,
+            approvalStatus: "rejected" as const,
+            activated: false,
           };
         }
 
-        const versionWorkflows = parseJsonStringRecord(versionRow.workflowsJson);
-
-        ctx.db.transaction((tx) => {
-          const existingInstallations = new Map(
-            tx
-              .select({ name: appWorkflowsTable.name, installationId: appWorkflowsTable.installationId })
-              .from(appWorkflowsTable)
-              .where(eq(appWorkflowsTable.appId, String(id)))
-              .all()
-              .map((r) => [r.name, r.installationId] as const),
-          );
-
-          tx.update(appsTable)
-            .set({
-              head: String(version),
-              title: versionRow.title,
-              description: versionRow.description,
-              icon: versionRow.icon,
-              entry: versionRow.entry,
-              author: versionRow.author,
-              externalJson: versionRow.externalJson,
-              removedAt: null,
-              updatedAt: timestamp,
-            })
-            .where(eq(appsTable.id, String(id)))
-            .run();
-
-          tx.delete(appWorkflowsTable).where(eq(appWorkflowsTable.appId, String(id))).run();
-          for (const [name, workflowId] of Object.entries(versionWorkflows)) {
-            tx.insert(appWorkflowsTable)
-              .values({
-                appId: String(id),
-                name,
-                workflowId,
-                installationId: existingInstallations.get(name) ?? null,
-                updatedAt: timestamp,
-              })
-              .run();
-          }
-
-          tx.emit(AppActivated, {
-            id,
-            version,
-            ...(previousVersion === undefined ? {} : { previousVersion }),
-          });
+        const res = await activateReleaseGeneration(ctx, db, {
+          id: input.id,
+          version: input.version,
+          forceIncompatibleSchema: input.forceIncompatibleSchema,
+          approving: true,
         });
-
         return {
-          id,
-          version,
-          ...(previousVersion === undefined ? {} : { previousVersion }),
-          title: versionRow.title,
-          entry: versionRow.entry,
-          url: appUrl(id),
-          versionUrl: appVersionUrl(id, version),
-          changed: true,
+          id: input.id,
+          version: input.version,
+          approvalStatus: "approved" as const,
+          activated: true,
+          generation: res.generation,
+          ...(res.previousVersion === undefined ? {} : { previousVersion: res.previousVersion }),
         };
       });
+    },
+  });
+
+  const workflowStartAction = action(appWorkflowStart, {
+    recovery: "do-not-repeat",
+    effect: "record",
+    world: "niwa",
+    run: async (input, ctx) => {
+      const db = requireDb(api.db);
+      const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(input.id))).get();
+      if (appRow === undefined) {
+        throw new AppRefusal("unknown-app", `there is no app "${String(input.id)}"`);
+      }
+      if (appRow.removedAt !== null || appRow.head === null || appRow.generation <= 0) {
+        throw new AppRefusal("removed", `app "${String(input.id)}" has no active release`);
+      }
+
+      const genRow = db.client
+        .select()
+        .from(appGenerationsTable)
+        .where(and(eq(appGenerationsTable.appId, String(input.id)), eq(appGenerationsTable.generation, appRow.generation)))
+        .get();
+      if (genRow === undefined) {
+        throw new AppRefusal("corrupt-version", `active generation ${String(appRow.generation)} missing for app "${String(input.id)}"`);
+      }
+
+      const bindings = parseWorkflowBindings(genRow.workflowBindingsJson);
+      const binding = bindings[input.workflow];
+      if (binding === undefined) {
+        throw new AppRefusal(
+          "unknown-workflow",
+          `app "${String(input.id)}" generation ${String(appRow.generation)} has no workflow "${input.workflow}"`,
+        );
+      }
+
+      const started = await ctx.step(workflowStart, {
+        id: binding.workflowId,
+        ...(binding.workflowVersion === undefined ? {} : { version: binding.workflowVersion }),
+        ...(input.args === undefined ? {} : { args: input.args }),
+        label: `app:${String(input.id)}@${genRow.digest.slice(0, 8)}:${input.workflow}`,
+      });
+
+      return {
+        run: String(started.run),
+        appId: input.id,
+        digest: AppVersion.parse(genRow.digest),
+        generation: appRow.generation,
+        workflowId: binding.workflowId,
+        ...(binding.workflowVersion === undefined ? {} : { workflowVersion: binding.workflowVersion }),
+      };
     },
   });
 
@@ -1027,17 +1601,22 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
 
       return locks.run(String(id), async () => {
         const timestamp = Math.trunc(now());
-        const appRow = db.client
-          .select()
-          .from(appsTable)
-          .where(eq(appsTable.id, String(id)))
-          .get();
+        const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
         if (appRow === undefined) {
           throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
         }
 
-        const existingWorkflows = readExistingWorkflows(db, id);
-        const uninstalledTriggers = await uninstallAppTriggers(ctx, existingWorkflows.values());
+        const activeGen =
+          appRow.generation > 0
+            ? db.client
+                .select()
+                .from(appGenerationsTable)
+                .where(and(eq(appGenerationsTable.appId, String(id)), eq(appGenerationsTable.generation, appRow.generation)))
+                .get()
+            : undefined;
+        const uninstalledTriggers = activeGen ? parseJson<AppTriggerSpec[]>(activeGen.triggerSetJson, []).length : 0;
+
+        triggerEngine.cancelTimersForApp(String(id));
 
         if (!purge) {
           const wasActive = appRow.removedAt === null;
@@ -1050,9 +1629,9 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
               })
               .where(eq(appsTable.id, String(id)))
               .run();
-            tx.update(appWorkflowsTable)
-              .set({ installationId: null, updatedAt: timestamp })
-              .where(eq(appWorkflowsTable.appId, String(id)))
+            tx.update(appReconcileJobsTable)
+              .set({ status: "superseded", updatedAt: timestamp })
+              .where(and(eq(appReconcileJobsTable.appId, String(id)), eq(appReconcileJobsTable.status, "pending")))
               .run();
             if (wasActive) {
               tx.emit(AppRemoved, { id });
@@ -1067,8 +1646,6 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           };
         }
 
-        // Purge mode: delete every key in KV namespace `app:<id>`, remove `<home>/apps/<id>`,
-        // and remove all read-model rows while recording `app.removed { id, purge: true }`.
         const namespace = appKvNamespace(id);
         const keysToDelete: string[] = [];
         let cursor: string | undefined;
@@ -1094,6 +1671,9 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         ctx.db.transaction((tx) => {
           tx.delete(appReportsTable).where(eq(appReportsTable.appId, String(id))).run();
           tx.delete(appWorkflowsTable).where(eq(appWorkflowsTable.appId, String(id))).run();
+          tx.delete(appWorkflowArtifactsTable).where(eq(appWorkflowArtifactsTable.appId, String(id))).run();
+          tx.delete(appReconcileJobsTable).where(eq(appReconcileJobsTable.appId, String(id))).run();
+          tx.delete(appGenerationsTable).where(eq(appGenerationsTable.appId, String(id))).run();
           tx.delete(appVersionsTable).where(eq(appVersionsTable.appId, String(id))).run();
           tx.delete(appsTable).where(eq(appsTable.id, String(id))).run();
           tx.emit(AppRemoved, { id, purge: true });
@@ -1117,11 +1697,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     run: async (input, ctx) => {
       const db = requireDb(api.db);
       const id = input.id;
-      const appRow = db.client
-        .select()
-        .from(appsTable)
-        .where(eq(appsTable.id, String(id)))
-        .get();
+      const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
       if (appRow === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -1154,13 +1730,13 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const db = requireDb(api.db);
       const { id, version } = input;
       const kind: AppReportKind = input.kind ?? "error";
+      const code = input.code === undefined ? kind : sanitizeReportText(input.code, 64) || kind;
+      const message = sanitizeReportText(input.message, 1000) || "Error";
+      const stack = input.stack === undefined ? undefined : sanitizeReportText(input.stack, 4000);
+      const source = input.source === undefined ? undefined : sanitizeReportText(input.source, 256);
       const timestamp = Math.trunc(now());
 
-      const appRow = db.client
-        .select({ id: appsTable.id })
-        .from(appsTable)
-        .where(eq(appsTable.id, String(id)))
-        .get();
+      const appRow = db.client.select({ id: appsTable.id }).from(appsTable).where(eq(appsTable.id, String(id))).get();
       if (appRow === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -1174,19 +1750,46 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         throw new AppRefusal("unknown-version", `app "${String(id)}" has no published version "${String(version)}"`);
       }
 
-      const reportId = ctx.db.transaction((tx) => {
+      const outcome = ctx.db.transaction((tx) => {
+        const recent = tx.client
+          .select()
+          .from(appReportsTable)
+          .where(
+            and(
+              eq(appReportsTable.appId, String(id)),
+              eq(appReportsTable.version, String(version)),
+              eq(appReportsTable.kind, kind),
+              eq(appReportsTable.message, message),
+            ),
+          )
+          .orderBy(desc(appReportsTable.id))
+          .limit(1)
+          .get();
+
+        if (recent !== undefined && timestamp - (recent.lastSeenAt ?? recent.createdAt) <= REPORT_DEDUP_WINDOW_MS) {
+          const nextOccurrences = (recent.occurrences ?? 1) + 1;
+          tx.update(appReportsTable)
+            .set({ occurrences: nextOccurrences, lastSeenAt: timestamp })
+            .where(eq(appReportsTable.id, recent.id))
+            .run();
+          return { reportId: recent.id, occurrences: nextOccurrences, deduplicated: true, createdAt: recent.createdAt };
+        }
+
         const inserted = tx
           .insert(appReportsTable)
           .values({
             appId: String(id),
             version: String(version),
             kind,
-            message: input.message,
-            stack: input.stack ?? null,
-            source: input.source ?? null,
+            code,
+            message,
+            stack: stack ?? null,
+            source: source ?? null,
             line: input.line ?? null,
             col: input.col ?? null,
+            occurrences: 1,
             createdAt: timestamp,
+            lastSeenAt: timestamp,
           })
           .returning({ id: appReportsTable.id })
           .get();
@@ -1195,22 +1798,26 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           id,
           version,
           kind,
-          message: input.message,
-          ...(input.stack === undefined ? {} : { stack: input.stack }),
-          ...(input.source === undefined ? {} : { source: input.source }),
+          code,
+          message,
+          ...(stack === undefined ? {} : { stack }),
+          ...(source === undefined ? {} : { source }),
           ...(input.line === undefined ? {} : { line: input.line }),
           ...(input.col === undefined ? {} : { col: input.col }),
+          occurrences: 1,
         });
 
-        return inserted.id;
+        return { reportId: inserted.id, occurrences: 1, deduplicated: false, createdAt: timestamp };
       });
 
       return {
-        reportId,
+        reportId: outcome.reportId,
         id,
         version,
         kind,
-        createdAt: timestamp,
+        occurrences: outcome.occurrences,
+        deduplicated: outcome.deduplicated,
+        createdAt: outcome.createdAt,
       };
     },
   });
@@ -1220,6 +1827,8 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     listAction,
     getAction,
     activateAction,
+    approveAction,
+    workflowStartAction,
     removeAction,
     openAction,
     reportAction,

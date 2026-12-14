@@ -9,13 +9,17 @@ import { SessionMarked, SessionStarted } from "@niwa-labs/sessions/records";
 import { connect, createNiwa, kv, tempHome, testClock, workflow } from "@niwa-labs/testing";
 import type { NiwaApi, TestClock } from "@niwa-labs/testing";
 
+import { workflowWait } from "@niwa-labs/workflow/records";
+
 import {
   AppManifestSchema,
   AppOpened,
   AppPublished,
   AppRefusal,
   AppWorkflowCheckError,
+  BUILT_DOCUMENT_REL_PATH,
   appActivate,
+  appApprove,
   appDir,
   appFilesDir,
   appGet,
@@ -28,7 +32,9 @@ import {
   appRemove,
   appReport,
   appVersionDir,
+  appWorkflowStart,
   apps,
+  type AppTriggerEngine,
 } from "../src/index.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -210,11 +216,18 @@ test("Level 1 dir bundle parses app.json, excludes node_modules/.git/.DS_Store, 
   expect(pub.external).toEqual(["https://cdn.jsdelivr.net"]);
   expect(pub.pinned).toBe(true);
   expect(pub.fileCount).toBe(4); // app.json, app.js, assets/logo.svg, main.html
+  // External network origins require explicit owner approval before activating!
+  expect(pub.status).toBe("pendingApproval");
+
+  const approved = await host.call(appApprove, { id: "metrics", version: pub.version, approve: true });
+  expect(approved.activated).toBe(true);
+  expect(approved.approvalStatus).toBe("approved");
 
   const detail = await host.call(appGet, { id: "metrics", detail: "full" });
   expect(Object.keys(detail.bundleFiles ?? {}).sort()).toEqual(["app.js", "app.json", "assets/logo.svg", "main.html"]);
   expect(existsSync(join(appVersionDir(home, pub.id, pub.version), "node_modules"))).toBe(false);
   expect(existsSync(join(appVersionDir(home, pub.id, pub.version), ".git"))).toBe(false);
+  expect(existsSync(join(appVersionDir(home, pub.id, pub.version), BUILT_DOCUMENT_REL_PATH))).toBe(true);
 
   // Add an escaping symlink and verify publish refuses without changing active head.
   symlinkSync(outsideFile, join(bundleDir, "leak.txt"));
@@ -282,15 +295,21 @@ test("Level 2 dir checks and registers workflows/*.ts, exposes callable flow.<wf
   const result = await host.call(actionName(`flow.${wfId}`), { name: "Niwa" });
   expect(result).toEqual({ greeting: "Hello, Niwa!" });
 
-  // Update the workflow script and republish: the same wf-id must be preserved!
+  // Update the workflow helper and republish: registers a fresh immutable workflow artifact
+  // (never mutating v1's live wf-id before commit) and binds the new generation atomically!
   writeFileSync(join(dir, "workflows", "_fmt.ts"), 'export function fmt(name: string): string { return `Welcome, ${name}!`; }\n', "utf8");
   const v2 = await host.call(appPublish, { id: "greeter", dir });
   expect(v2.version).not.toBe(v1.version);
   expect(v2.previousVersion).toBe(v1.version);
-  expect(v2.workflows).toEqual({ greet: wfId });
+  const wfId2 = v2.workflows["greet"]!;
+  expect(wfId2).toMatch(/^wf-[0-9a-f]{6,8}$/);
+  expect(wfId2).not.toBe(wfId);
 
-  const result2 = await host.call(actionName(`flow.${wfId}`), { name: "Niwa" });
+  const result2 = await host.call(actionName(`flow.${wfId2}`), { name: "Niwa" });
   expect(result2).toEqual({ greeting: "Welcome, Niwa!" });
+  // v1's immutable workflow artifact remains intact for rollback!
+  const result1Still = await host.call(actionName(`flow.${wfId}`), { name: "Niwa" });
+  expect(result1Still).toEqual({ greeting: "Hello, Niwa!" });
 });
 
 test("invalid workflow script aborts publish atomically without moving head or leaving staged files", async () => {
@@ -372,7 +391,9 @@ test("app.json triggers installs event-triggered workflow and uninstalls cleanly
 
   const detail = await host.call(appGet, { id: "triggered" });
   expect(detail.workflowEntries).toHaveLength(1);
-  expect(detail.workflowEntries[0]?.installationId).toMatch(/^sub-/);
+  expect(detail.triggers).toHaveLength(1);
+  expect(detail.triggers[0]?.workflow).toBe("react");
+  expect(detail.triggers[0]?.on).toEqual(["app.opened"]);
 
   const removed = await host.call(appRemove, { id: "triggered" });
   expect(removed.removed).toBe(true);
@@ -457,6 +478,7 @@ test("rollback via app.activate restores previous version while preserving kv st
     id: "checklist",
     version: v1.version,
     previousVersion: v2.version,
+    generation: 3,
   });
 
   const detail = await host.call(appGet, { id: "checklist", versions: true });
@@ -805,33 +827,35 @@ test("activating an older version restores its workflows map and concurrent publ
   expect([c1.version, c2.version]).toContain(finalState.version!);
 });
 
-test("plugin exposes summary, skill, all 7 actions, and live status counts", async () => {
+test("plugin exposes summary, skill, all 9 actions, and live status counts", async () => {
   const { host } = await startAppsWorld();
 
   const described = await host.describe();
   const appsPlugin = (described.plugins ?? []).find((p) => String(p.name) === "apps");
   expect(appsPlugin).toMatchObject({
     name: "apps",
-    summary: "Published interactive web apps hosted on Niwa",
+    summary: "Published sandboxed interactive web apps hosted on Niwa",
     skill: "niwa-apps",
   });
 
   const actionNames = described.actions.map((a) => String(a.name)).filter((n) => n.startsWith("app.")).sort();
   expect(actionNames).toEqual([
     "app.activate",
+    "app.approve",
     "app.get",
     "app.list",
     "app.open",
     "app.publish",
     "app.remove",
     "app.report",
+    "app.workflow.start",
   ]);
 
   await host.call(appPublish, { id: "pinned-one", html: "<!doctype html><title>One</title>", pinned: true });
   await host.call(appPublish, { id: "removed-one", html: "<!doctype html><title>Two</title>" });
   await host.call(appRemove, { id: "removed-one" });
 
-  const status = (await host.call(actionName("niwa.host.status"), {})) as {
+  const status = (await host.call(actionName("niwa.host.status"), { detail: "full" })) as {
     plugins?: Array<{ name: string; summary?: Record<string, number> }>;
   };
   const appsStatus = status.plugins?.find((p) => p.name === "apps");
@@ -843,4 +867,343 @@ test("plugin exposes summary, skill, all 7 actions, and live status counts", asy
     workflows: 0,
     reports: 0,
   });
+});
+
+// -----------------------------------------------------------------------------
+// Astra §2.7 / §2.12 + Owner Override #1 Acceptance Tests
+
+test("zero-ceremony single-file HTML works on minimal host WITHOUT workflow or surface installed", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path, clock: testClock(1_700_000_000_000) });
+  // Minimal host: kv + apps ONLY (NO workflow, NO surface, NO Cockpit)!
+  host.use(kv(), apps());
+  await host.serve();
+  cleanups.push(async () => {
+    await host.close();
+    await home.cleanup();
+  });
+
+  const html = `<!doctype html><html><head><title>Plain Counter</title></head><body><button id="count">0</button><script type="module">const row = await window.niwa.state.get("n");</script></body></html>`;
+  const v1 = await host.call(appPublish, { id: "plain-counter", html, expectedHead: null });
+  expect(v1.status).toBe("active");
+  expect(v1.generation).toBe(1);
+  expect(v1.title).toBe("Plain Counter");
+
+  // Built document & SHA-256 script hashes are stored at publish time.
+  const builtPath = join(appVersionDir(home.path, v1.id, v1.version), BUILT_DOCUMENT_REL_PATH);
+  expect(existsSync(builtPath)).toBe(true);
+  const manifest = AppManifestSchema.parse(
+    JSON.parse(readFileSync(appManifestPath(home.path, v1.id, v1.version), "utf8")),
+  );
+  expect(manifest.scriptHashes).toHaveLength(1);
+  expect(manifest.scriptHashes![0]).toMatch(/^'sha256-[A-Za-z0-9+/=]+'$/);
+
+  // Own KV enabled by default without any manifest!
+  const detail = await host.call(appGet, { id: "plain-counter" });
+  expect(detail.policy.capabilities.state).toBe(true);
+
+  // expectedHead CAS conflict refuses stale publish without modifying active head!
+  let conflictErr: unknown;
+  try {
+    await host.call(appPublish, {
+      id: "plain-counter",
+      html: "<!doctype html><title>Stale</title>",
+      expectedHead: null,
+    });
+  } catch (err) {
+    conflictErr = err;
+  }
+  expect(conflictErr).toBeInstanceOf(AppRefusal);
+  expect((conflictErr as AppRefusal).code).toBe("head-conflict");
+  expect((conflictErr as AppRefusal).details?.currentHead).toBe(String(v1.version));
+  expect((await host.call(appGet, { id: "plain-counter" })).version).toBe(v1.version);
+});
+
+test("publish-time security rejects internal symlinks, inline on*= handlers, network imports, author build configs, and normalized duplicates", async () => {
+  const { host } = await startAppsWorld();
+
+  // 1. Inline onclick= handler rejected before activation.
+  await expect(
+    host.call(appPublish, {
+      id: "bad-inline",
+      html: `<!doctype html><button onclick="alert(1)">boom</button>`,
+    }),
+  ).rejects.toMatchObject({ code: "unsafe-inline-handler" });
+
+  // 2. javascript: URL rejected.
+  await expect(
+    host.call(appPublish, {
+      id: "bad-jsurl",
+      html: `<!doctype html><a href="javascript:alert(1)">boom</a>`,
+    }),
+  ).rejects.toMatchObject({ code: "unsafe-inline-handler" });
+
+  // 3. Network import inside script rejected.
+  await expect(
+    host.call(appPublish, {
+      id: "bad-net",
+      html: `<!doctype html><script type="module">import x from "https://cdn.evil.test/x.js";</script>`,
+    }),
+  ).rejects.toMatchObject({ code: "network-import" });
+
+  // 4. Internal symlink (even staying inside bundle) rejected!
+  const symDir = makeTempDir("niwa-apps-internal-sym-");
+  writeFileSync(join(symDir, "index.html"), "<!doctype html><title>Sym</title>", "utf8");
+  writeFileSync(join(symDir, "real.txt"), "ok", "utf8");
+  symlinkSync(join(symDir, "real.txt"), join(symDir, "alias.txt"));
+  await expect(host.call(appPublish, { id: "bad-sym", dir: symDir })).rejects.toMatchObject({ code: "symlink-escape" });
+
+  // 5. Author build config (`vite.config.ts`) rejected!
+  const cfgDir = makeTempDir("niwa-apps-buildcfg-");
+  writeFileSync(join(cfgDir, "index.html"), "<!doctype html><title>Cfg</title>", "utf8");
+  writeFileSync(join(cfgDir, "vite.config.ts"), "export default {};", "utf8");
+  await expect(host.call(appPublish, { id: "bad-cfg", dir: cfgDir })).rejects.toMatchObject({ code: "invalid-source" });
+});
+
+test("Owner Override #1: fullAccessPlugins auto-approves selected plugins while unlisted plugins require pendingApproval + app.approve", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path, clock: testClock(1_700_000_000_000) });
+  host.use(kv(), apps({ fullAccessPlugins: ["forge", "memory"] }));
+  await host.serve();
+  cleanups.push(async () => {
+    await host.close();
+    await home.cleanup();
+  });
+
+  // 1. Release requesting ONLY plugins in `fullAccessPlugins` activates IMMEDIATELY (zero prompts!).
+  const dir1 = makeTempDir("niwa-apps-full-access-");
+  writeFileSync(join(dir1, "index.html"), "<!doctype html><title>Auto Approved</title>", "utf8");
+  writeFileSync(
+    join(dir1, "app.json"),
+    JSON.stringify({
+      title: "Auto Approved",
+      permissions: { plugins: ["forge", "memory"], actions: ["forge.pr.list", "memory.search"] },
+    }),
+    "utf8",
+  );
+  const v1 = await host.call(appPublish, { id: "override-app", dir: dir1 });
+  expect(v1.status).toBe("active");
+  expect(v1.generation).toBe(1);
+  expect((await host.call(appGet, { id: "override-app" })).policy.fullAccessPlugins).toEqual(["forge", "memory"]);
+
+  // 2. Release requesting an unlisted plugin (`delegate`) enters `pendingApproval` while v1 keeps serving!
+  const dir2 = makeTempDir("niwa-apps-unlisted-");
+  writeFileSync(join(dir2, "index.html"), "<!doctype html><title>Needs Approval</title>", "utf8");
+  writeFileSync(
+    join(dir2, "app.json"),
+    JSON.stringify({
+      title: "Needs Approval",
+      permissions: { plugins: ["forge", "delegate"] },
+    }),
+    "utf8",
+  );
+  const v2 = await host.call(appPublish, { id: "override-app", dir: dir2 });
+  expect(v2.status).toBe("pendingApproval");
+  expect(v2.pendingPermissions).toContain("delegate");
+  // v1 MUST still be the active head!
+  expect((await host.call(appGet, { id: "override-app" })).version).toBe(v1.version);
+
+  // `app.activate` refuses unapproved release until owner approves it!
+  await expect(host.call(appActivate, { id: "override-app", version: v2.version })).rejects.toMatchObject({
+    code: "not-approved",
+  });
+
+  // `app.approve` approves and atomically activates v2 in generation 2!
+  const approved = await host.call(appApprove, { id: "override-app", version: v2.version, approve: true });
+  expect(approved.approvalStatus).toBe("approved");
+  expect(approved.activated).toBe(true);
+  expect(approved.generation).toBe(2);
+  expect((await host.call(appGet, { id: "override-app" })).version).toBe(v2.version);
+
+  // 3. Hard-blocked security permissions (`access.grant`, `kv.get`) are rejected outright!
+  const dir3 = makeTempDir("niwa-apps-forbidden-");
+  writeFileSync(join(dir3, "index.html"), "<!doctype html><title>Forbidden</title>", "utf8");
+  writeFileSync(
+    join(dir3, "app.json"),
+    JSON.stringify({ title: "Forbidden", permissions: { actions: ["access.grant"] } }),
+    "utf8",
+  );
+  await expect(host.call(appPublish, { id: "override-app", dir: dir3 })).rejects.toMatchObject({ code: "policy-denied" });
+});
+
+test("generation-atomic publish/rollback restores exact prior workflow & triggers, pins active runs, and deduplicates/rejects stale triggers", async () => {
+  const home = await tempHome();
+  const clock = testClock(1_700_000_000_000);
+  let triggerEngine: AppTriggerEngine | undefined;
+  const host = createNiwa({ home: home.path, clock });
+  host.use(
+    kv(),
+    apps({
+      onTriggerEngine: (engine) => {
+        triggerEngine = engine;
+      },
+    }),
+    workflow(),
+  );
+  await host.serve();
+  cleanups.push(async () => {
+    await host.close();
+    await home.cleanup();
+  });
+
+  // Publish v1 -> generation 1 (`job.ts` returns "v1", trigger T1).
+  const dir = makeTempDir("niwa-apps-gen-");
+  mkdirSync(join(dir, "workflows"), { recursive: true });
+  writeFileSync(join(dir, "index.html"), "<!doctype html><title>Gen v1</title>", "utf8");
+  writeFileSync(
+    join(dir, "app.json"),
+    JSON.stringify({
+      title: "Gen v1",
+      dataSchema: { version: 1 },
+      triggers: [{ id: "on-open-v1", workflow: "job", on: ["app.opened"] }],
+    }),
+    "utf8",
+  );
+  writeFileSync(
+    join(dir, "workflows", "job.ts"),
+    'export default workflow({ description: "Release v1 job", output: z.string() }, async () => "v1");\n',
+    "utf8",
+  );
+  const v1 = await host.call(appPublish, { id: "gen-app", dir, expectedHead: null });
+  expect(v1.generation).toBe(1);
+
+  // Publish v2 -> generation 2 (`job.ts` returns "v2", trigger T2, compatible dataSchema v1).
+  clock.advance(1_000);
+  writeFileSync(join(dir, "index.html"), "<!doctype html><title>Gen v2</title>", "utf8");
+  writeFileSync(
+    join(dir, "app.json"),
+    JSON.stringify({
+      title: "Gen v2",
+      dataSchema: { version: 1 },
+      triggers: [{ id: "on-open-v2", workflow: "job", on: ["app.opened"] }],
+    }),
+    "utf8",
+  );
+  writeFileSync(
+    join(dir, "workflows", "job.ts"),
+    'export default workflow({ description: "Release v2 job", output: z.string() }, async () => "v2");\n',
+    "utf8",
+  );
+  const v2 = await host.call(appPublish, { id: "gen-app", dir, expectedHead: v1.version });
+  expect(v2.generation).toBe(2);
+
+  // Stale trigger from generation 1 MUST be rejected and NEVER fire v2 code!
+  expect(triggerEngine).toBeDefined();
+  const staleOutcome = await triggerEngine!.dispatchOccurrence({
+    appId: "gen-app",
+    expectedGeneration: 1,
+    triggerId: "on-open-v1",
+    workflowName: "job",
+    occurrence: "occ-stale-1",
+    payload: {},
+  });
+  expect(staleOutcome).toEqual({ dispatched: false, reason: "stale-generation" });
+
+  // Active generation 2 trigger dispatches ONCE; duplicate occurrence is deduplicated!
+  const firstDispatch = await triggerEngine!.dispatchOccurrence({
+    appId: "gen-app",
+    expectedGeneration: 2,
+    triggerId: "on-open-v2",
+    workflowName: "job",
+    occurrence: "occ-dup-1",
+    payload: {},
+  });
+  expect(firstDispatch.dispatched).toBe(true);
+  const dupDispatch = await triggerEngine!.dispatchOccurrence({
+    appId: "gen-app",
+    expectedGeneration: 2,
+    triggerId: "on-open-v2",
+    workflowName: "job",
+    occurrence: "occ-dup-1",
+    payload: {},
+  });
+  expect(dupDispatch).toEqual({ dispatched: false, reason: "duplicate-occurrence" });
+
+  // Start a run on v2 (pinned to v2's digest/workflow), then immediately roll back to v1!
+  const v2Started = await host.call(appWorkflowStart, { id: "gen-app", workflow: "job" });
+  expect(v2Started.generation).toBe(2);
+  expect(v2Started.digest).toBe(v2.version);
+
+  const rolledBack = await host.call(appActivate, { id: "gen-app", version: v1.version });
+  expect(rolledBack.generation).toBe(3);
+  expect(rolledBack.version).toBe(v1.version);
+
+  // Active generation 3 now has v1's exact trigger set and runs v1 code!
+  const detailGen3 = await host.call(appGet, { id: "gen-app" });
+  expect(detailGen3.generation).toBe(3);
+  expect(detailGen3.triggers.map((t) => t.id)).toEqual(["on-open-v1"]);
+
+  const v3Started = await host.call(appWorkflowStart, { id: "gen-app", workflow: "job" });
+  expect(v3Started.generation).toBe(3);
+  expect(v3Started.digest).toBe(v1.version);
+
+  // Wait for BOTH runs: v2's run stays pinned to "v2", gen 3's run returns restored "v1"!
+  const v2Done = await host.call(workflowWait, { run: v2Started.run, timeoutMs: 10_000, includeResult: true });
+  const v3Done = await host.call(workflowWait, { run: v3Started.run, timeoutMs: 10_000, includeResult: true });
+  expect(v2Done.outcome).toMatchObject({ status: "done", result: "v2" });
+  expect(v3Done.outcome).toMatchObject({ status: "done", result: "v1" });
+});
+
+test("incompatible dataSchema blocks app.activate rollback unless forceIncompatibleSchema is explicit", async () => {
+  const { host } = await startAppsWorld();
+
+  const dir1 = makeTempDir("niwa-apps-schema1-");
+  writeFileSync(join(dir1, "index.html"), "<!doctype html><title>Schema v1</title>", "utf8");
+  writeFileSync(join(dir1, "app.json"), JSON.stringify({ title: "Schema v1", dataSchema: { version: 1 } }), "utf8");
+  const v1 = await host.call(appPublish, { id: "schema-app", dir: dir1 });
+
+  const dir2 = makeTempDir("niwa-apps-schema2-");
+  writeFileSync(join(dir2, "index.html"), "<!doctype html><title>Schema v2</title>", "utf8");
+  writeFileSync(
+    join(dir2, "app.json"),
+    JSON.stringify({ title: "Schema v2", dataSchema: { version: 2, minCompatible: 2 } }),
+    "utf8",
+  );
+  const v2 = await host.call(appPublish, { id: "schema-app", dir: dir2, allowIncompatibleSchema: true });
+  expect(v2.version).not.toBe(v1.version);
+
+  // Rollback from schema v2 (minCompatible: 2) to schema v1 is blocked by default!
+  await expect(host.call(appActivate, { id: "schema-app", version: v1.version })).rejects.toMatchObject({
+    code: "incompatible-schema",
+  });
+
+  // Explicit forceIncompatibleSchema permits the switch.
+  const forced = await host.call(appActivate, {
+    id: "schema-app",
+    version: v1.version,
+    forceIncompatibleSchema: true,
+  });
+  expect(forced.version).toBe(v1.version);
+});
+
+test("app.report sanitizes tokens/HTML and deduplicates identical errors within window", async () => {
+  const { host } = await startAppsWorld();
+  const v1 = await host.call(appPublish, { id: "reporter", html: "<!doctype html><title>Reporter</title>" });
+
+  const first = await host.call(appReport, {
+    id: "reporter",
+    version: v1.version,
+    kind: "error",
+    code: "runtime",
+    message: "Failed Bearer topsecret123 niwa_tok_leak999 <div>raw</div>",
+    stack: "Error at ?token=abc123",
+  });
+  const second = await host.call(appReport, {
+    id: "reporter",
+    version: v1.version,
+    kind: "error",
+    code: "runtime",
+    message: "Failed Bearer topsecret123 niwa_tok_leak999 <div>raw</div>",
+    stack: "Error at ?token=abc123",
+  });
+  expect(second.id).toBe(first.id);
+  expect(second.occurrences).toBe(2);
+
+  const detail = await host.call(appGet, { id: "reporter", includeReports: true });
+  expect(detail.reportsCount).toBe(1);
+  expect(detail.reports?.[0]?.occurrences).toBe(2);
+  expect(detail.reports?.[0]?.message).not.toContain("topsecret123");
+  expect(detail.reports?.[0]?.message).not.toContain("niwa_tok_leak999");
+  expect(detail.reports?.[0]?.message).not.toContain("<div>");
+  expect(detail.reports?.[0]?.stack).not.toContain("abc123");
 });

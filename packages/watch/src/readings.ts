@@ -233,6 +233,16 @@ export class Model {
     return this.open;
   }
 
+  /** The subject that created an open request, if currently tracked. */
+  subjectOfRequest(id: string): Subject | undefined {
+    return this.requests.get(id);
+  }
+
+  /** The subject that requested a timer sleep key, if currently tracked. */
+  subjectOfSleep(key: string): Subject | undefined {
+    return this.sleeps.get(key);
+  }
+
   /** Fold one record. Records are applied in the order they were committed; one seen before is passed over. */
   apply(row: StoredRecord): void {
     if (row.seq <= this.seen) return;

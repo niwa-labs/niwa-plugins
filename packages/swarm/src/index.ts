@@ -6,6 +6,7 @@ import type { Action, ActionContext, Caller, StoredRecord } from "@niwa-labs/cor
 import { gitRootResolve } from "@niwa-labs/git/records";
 import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { harnessList } from "@niwa-labs/sessions/records";
 import { workflowStart } from "@niwa-labs/workflow/records";
 
@@ -153,6 +154,7 @@ import {
 } from "./roster.ts";
 import type { MissionPolicy } from "./roster.ts";
 import { captureDirectoryManifest, createWorkspaceInTx } from "./workspace.ts";
+import { createSwarmSurface, swarmDecisionKey, swarmUiModule } from "./surface.ts";
 
 export * from "./records.ts";
 export * from "./db.ts";
@@ -177,6 +179,7 @@ export { executeRestrictedEdit, EMPTY_FILE_DIGEST } from "./edit-broker.ts";
 export { hasCycle } from "./graph.ts";
 export { runMissionCleanup } from "./cleanup.ts";
 export { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
+export { createSwarmSurface, swarmDecisionKey, swarmUiModule } from "./surface.ts";
 
 export interface ResolvedRootInfo {
   readonly id: string;
@@ -341,6 +344,15 @@ export function swarm(options: SwarmOptions = {}): Plugin {
 
       let clock: () => number = Date.now;
       const now = () => clock();
+
+      const surface = createSwarmSurface({ db: api.db, now });
+      for (const source of surface.sources) {
+        api.offer(SURFACE_SOURCE, source);
+      }
+      for (const slice of surface.slices) {
+        api.offer(GLANCE_SLICE, slice);
+      }
+      api.offer(UI_MODULE, surface.uiModule);
 
       const projector = new SwarmProjector({
         api,

@@ -26,6 +26,8 @@ export const PlanItem = z.object({
   state: ItemState,
   /** Why it stands where it does: the decision taken, the reason it was dropped. */
   note: z.string().trim().min(1).optional(),
+  /** Optional expected tool calls for prefill estimation on progress views. */
+  expectedCalls: z.number().int().positive().optional(),
 });
 export type PlanItem = z.infer<typeof PlanItem>;
 
@@ -91,6 +93,7 @@ export const PlanViewItem = z.object({
   state: ItemState,
   note: z.string().trim().min(1).optional(),
   noteTruncated: z.literal(true).optional(),
+  expectedCalls: z.number().int().positive().optional(),
 });
 export type PlanViewItem = z.infer<typeof PlanViewItem>;
 

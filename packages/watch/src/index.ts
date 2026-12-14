@@ -10,20 +10,21 @@
  * `api.on`: silence is the absence of a record, so a handler per record could not see it.
  */
 
-import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
 import { action, decodeCursor, encodeCursor, hashCursorFilter, resolveQuery } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
-import { COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
+import { plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 
 import { DEFAULT_SETTINGS, Model, SOURCES, transitions } from "./readings.ts";
 import type { OpenFlag, Settings } from "./readings.ts";
 import { WATCH_TYPES, WatchRecovered, WatchStuck, watchGet, watchList } from "./records.ts";
 import type { Reading, StuckKind, Subject, WatchKind, WatchState, WatchStateCounts } from "./records.ts";
+import { WatchTickNotifier, createWatchSurface } from "./surface.ts";
 
 export * from "./records.ts";
 export type { Settings } from "./readings.ts";
@@ -114,13 +115,12 @@ export function watch(options: WatchOptions = {}): Plugin {
   return plugin("watch", (api) => {
     api.db.migrate(WATCH_MIGRATIONS);
     api.declare(...WATCH_TYPES);
-    // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "watch", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
 
     const model = new Model();
     let cursor = 0;
     let clock: (() => number) | undefined;
     const now = (): number => clock?.() ?? Date.now();
+    const tickNotifier = new WatchTickNotifier();
 
     /** Fold the records written since the last look. */
     const sync = (): void => {
@@ -130,6 +130,11 @@ export function watch(options: WatchOptions = {}): Plugin {
         cursor = row.seq;
       }
     };
+
+    const surface = createWatchSurface({ sync, model, settings, tickNotifier });
+    for (const src of surface.sources) api.offer(SURFACE_SOURCE, src);
+    for (const slice of surface.slices) api.offer(GLANCE_SLICE, slice);
+    api.offer(UI_MODULE, surface.uiModule);
 
     const readOpenFlags = (): ReadonlyMap<Subject, OpenFlag> => {
       if (!api.db.open) return model.flags();
@@ -146,6 +151,7 @@ export function watch(options: WatchOptions = {}): Plugin {
       model.startedAt(ctx.now());
       let stopped = false;
       let cancel = (): void => {};
+      const lastStates = new Map<Subject, string>();
 
       const look = async (): Promise<void> => {
         sync();
@@ -172,6 +178,24 @@ export function watch(options: WatchOptions = {}): Plugin {
           });
         }
         sync();
+        const after = model.readings(ctx.now(), settings);
+        const changed = new Set<Subject>(nextList.map((t) => t.data.subject));
+        const seenNow = new Set<Subject>();
+        for (const reading of after) {
+          seenNow.add(reading.subject);
+          const sig = `${reading.state}:${reading.kind ?? ""}`;
+          if (lastStates.get(reading.subject) !== sig) {
+            changed.add(reading.subject);
+            lastStates.set(reading.subject, sig);
+          }
+        }
+        for (const subject of [...lastStates.keys()]) {
+          if (!seenNow.has(subject)) {
+            changed.add(subject);
+            lastStates.delete(subject);
+          }
+        }
+        if (changed.size > 0) tickNotifier.notifyKeys([...changed]);
       };
 
       const arm = (): void => {
