@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-14
 
 - Migrate all eleven plugins to `@niwa-labs/surface` slices (with critical-path
   progress on `swarm.missions` and `plan.active`) and trusted `@niwa-labs/ui`

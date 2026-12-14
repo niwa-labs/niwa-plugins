@@ -40,7 +40,7 @@
     },
     "packages/cass": {
       "name": "@niwa-labs/cass",
-      "version": "0.1.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
@@ -52,7 +52,7 @@
     },
     "packages/commitments": {
       "name": "@niwa-labs/commitments",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/agent": "*",
         "@niwa-labs/core": "*",
@@ -81,7 +81,7 @@
     },
     "packages/continuity": {
       "name": "@niwa-labs/continuity",
-      "version": "0.1.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/commitments": "workspace:*",
         "@niwa-labs/core": "*",
@@ -111,7 +111,7 @@
     },
     "packages/delegate": {
       "name": "@niwa-labs/delegate",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
@@ -136,7 +136,7 @@
     },
     "packages/evidence": {
       "name": "@niwa-labs/evidence",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
@@ -162,7 +162,7 @@
     },
     "packages/forge": {
       "name": "@niwa-labs/forge",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
@@ -188,7 +188,7 @@
     },
     "packages/memory": {
       "name": "@niwa-labs/memory",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/agent": "*",
         "@niwa-labs/core": "*",
@@ -218,7 +218,7 @@
     },
     "packages/plan": {
       "name": "@niwa-labs/plan",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
@@ -244,7 +244,7 @@
     },
     "packages/retry": {
       "name": "@niwa-labs/retry",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/plugin": "*",
         "@niwa-labs/sessions": "*",
@@ -257,7 +257,7 @@
     },
     "packages/swarm": {
       "name": "@niwa-labs/swarm",
-      "version": "0.1.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/flow": "*",
@@ -287,7 +287,7 @@
     },
     "packages/triage": {
       "name": "@niwa-labs/triage",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
@@ -315,7 +315,7 @@
     },
     "packages/watch": {
       "name": "@niwa-labs/watch",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "@niwa-labs/core": "*",
         "@niwa-labs/plugin": "*",
