@@ -113,6 +113,7 @@ export interface AppsActionDeps {
   readonly now: () => number;
   readonly triggerEngine: AppTriggerEngine;
   readonly fullAccessPlugins: readonly string[];
+  readonly autoApprovedActions?: readonly string[];
   readonly pluginActionPrefixes?: Readonly<Record<string, readonly string[]>>;
   readonly maxBundleBytes?: number;
   readonly buildTimeoutMs?: number;
@@ -328,6 +329,7 @@ function computeAppEffectivePolicy(
   const approvedExternal = parseJsonStringArray(appRow.approvedExternalJson) ?? [];
   const evalResult = evaluateReleasePolicy({
     fullAccessPlugins: deps.fullAccessPlugins,
+    ...(deps.autoApprovedActions === undefined ? {} : { autoApprovedActions: deps.autoApprovedActions }),
     ...(deps.pluginActionPrefixes === undefined ? {} : { pluginActionPrefixes: deps.pluginActionPrefixes }),
     requested,
     previouslyApproved: approvedActions,
@@ -477,11 +479,12 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           now: timestamp,
         });
 
-        // 5. Evaluate Owner Override #1 policy (`fullAccessPlugins` vs explicit approval).
+        // 5. Evaluate Owner Override #1 policy (`fullAccessPlugins` / `autoApprovedActions` vs explicit approval).
         const prevApprovedActions = parseJsonStringArray(existingApp?.approvedActionsJson ?? null) ?? [];
         const prevApprovedExternal = parseJsonStringArray(existingApp?.approvedExternalJson ?? null) ?? [];
         const policyEval = evaluateReleasePolicy({
           fullAccessPlugins: deps.fullAccessPlugins,
+          ...(deps.autoApprovedActions === undefined ? {} : { autoApprovedActions: deps.autoApprovedActions }),
           ...(deps.pluginActionPrefixes === undefined ? {} : { pluginActionPrefixes: deps.pluginActionPrefixes }),
           requested: meta.permissions,
           previouslyApproved: prevApprovedActions,
@@ -690,10 +693,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           }
 
           const nextGeneration = prevGen + 1;
-          const approvedActionsJson =
-            policyEval.effectivePolicy.approvedActions.length > 0
-              ? JSON.stringify(policyEval.effectivePolicy.approvedActions)
-              : latestApp?.approvedActionsJson ?? null;
+          const approvedActionsJson = latestApp?.approvedActionsJson ?? null;
           const approvedExternalJson =
             policyEval.effectivePolicy.external.length > 0
               ? JSON.stringify(policyEval.effectivePolicy.external)

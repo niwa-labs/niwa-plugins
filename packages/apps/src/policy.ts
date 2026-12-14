@@ -4,7 +4,10 @@
  * Owner Override #1 (MANDATORY):
  * - `apps({ fullAccessPlugins?: readonly string[] })` in `host.ts` grants Niwa Apps full automatic
  *   access to all actions of the listed plugins WITHOUT per-release manual approval prompts.
- * - Unlisted plugins remain restricted and require explicit owner approval (`pendingApproval` -> `app.approve`).
+ * - `apps({ autoApprovedActions?: readonly string[] })` grants automatic access to specific actions
+ *   or `prefix.*` patterns (e.g. read-only actions) while keeping unlisted actions of the same plugin
+ *   gated behind explicit owner approval (`pendingApproval` -> `app.approve`).
+ * - Unlisted plugins/actions remain restricted and require explicit owner approval (`pendingApproval` -> `app.approve`).
  * - Security-critical host boundaries (`access.*`, `plugin.*`, `niwa.host.*`, app lifecycle self-escalation,
  *   owner decisions, generic dispatchers) are ALWAYS hard-blocked regardless of config.
  */
@@ -97,21 +100,57 @@ export function pluginCoversPermission(
 }
 
 /** Check whether an already-approved permission pattern covers a requested permission. */
-function approvedSetCovers(approved: ReadonlySet<string>, requested: string): boolean {
+function approvedSetCovers(
+  approved: ReadonlySet<string>,
+  requested: string,
+  customPrefixes?: Readonly<Record<string, readonly string[]>>,
+): boolean {
   if (approved.has(requested)) return true;
   for (const existing of approved) {
     if (existing.endsWith(".*")) {
       const prefix = existing.slice(0, -1);
       if (requested.startsWith(prefix)) return true;
     } else if (!existing.includes(".")) {
-      if (pluginCoversPermission(existing, requested)) return true;
+      if (pluginCoversPermission(existing, requested, customPrefixes)) return true;
     }
   }
   return false;
 }
 
+function isForbiddenPermissionItem(item: string): boolean {
+  const lower = item.toLowerCase();
+  return (
+    lower === "*" ||
+    isHardBlockedAppAction(item) ||
+    isHardBlockedAppAction(lower) ||
+    lower === "access" ||
+    lower === "plugin" ||
+    lower === "host"
+  );
+}
+
+function sanitizeAutoApprovedActions(actions: readonly string[] | undefined): string[] {
+  if (actions === undefined || actions.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of actions) {
+    const item = raw.trim();
+    if (item === "") continue;
+    const lower = item.toLowerCase();
+    if (isForbiddenPermissionItem(item) || lower === "kv" || lower === "niwa.host") {
+      continue;
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 export interface PolicyEvaluationInput {
   readonly fullAccessPlugins: readonly string[];
+  readonly autoApprovedActions?: readonly string[];
   readonly pluginActionPrefixes?: Readonly<Record<string, readonly string[]>>;
   readonly requested?: AppPermissions;
   readonly previouslyApproved?: readonly string[];
@@ -127,23 +166,26 @@ export interface PolicyEvaluationResult {
 }
 
 /**
- * Evaluate a release's requested permissions against host `fullAccessPlugins` (Owner Override #1)
- * and any previously approved permissions for this app.
+ * Evaluate a release's requested permissions against host `fullAccessPlugins`,
+ * `autoApprovedActions`, and any previously approved permissions for this app.
  *
  * - Default capabilities (own KV `state`, own `files`, `report`, `ui`) require ZERO approval.
- * - Any requested plugin/action covered by `fullAccessPlugins` requires ZERO approval.
- * - Hard-blocked security boundaries throw or are rejected.
- * - Any requested plugin/action NOT in `fullAccessPlugins` (and not previously approved) puts
+ * - Any requested plugin/action covered by `fullAccessPlugins` or `autoApprovedActions` requires ZERO approval.
+ * - Sanitized `autoApprovedActions` are always included in `effectivePolicy.approvedActions`.
+ * - Hard-blocked security boundaries are rejected regardless of config.
+ * - Any requested plugin/action NOT covered by host config (and not previously approved) puts
  *   the release into `pendingApproval` without disrupting the currently active version.
  */
 export function evaluateReleasePolicy(input: PolicyEvaluationInput): PolicyEvaluationResult {
   const fullAccess = [...new Set(input.fullAccessPlugins.map((p) => p.trim()).filter((p) => p.length > 0))];
+  const autoApproved = sanitizeAutoApprovedActions(input.autoApprovedActions);
+  const autoApprovedSet = new Set(autoApproved);
   const prevApprovedSet = new Set(input.previouslyApproved ?? []);
   const prevExternalSet = new Set(input.previouslyApprovedExternal ?? []);
 
   const requestedList: string[] = [];
   const pendingPermissions: string[] = [];
-  const approvedActions: string[] = [...prevApprovedSet];
+  const baseApprovedActions: string[] = [...new Set([...autoApproved, ...prevApprovedSet])];
 
   const req = input.requested;
   const candidateItems: string[] = [];
@@ -157,13 +199,7 @@ export function evaluateReleasePolicy(input: PolicyEvaluationInput): PolicyEvalu
     if (item === "") continue;
     requestedList.push(item);
 
-    if (
-      item === "*" ||
-      isHardBlockedAppAction(item) ||
-      item === "access" ||
-      item === "plugin" ||
-      item === "host"
-    ) {
+    if (isForbiddenPermissionItem(item)) {
       pendingPermissions.push(`forbidden:${item}`);
       continue;
     }
@@ -175,7 +211,11 @@ export function evaluateReleasePolicy(input: PolicyEvaluationInput): PolicyEvalu
       continue;
     }
 
-    if (approvedSetCovers(prevApprovedSet, item)) {
+    if (approvedSetCovers(autoApprovedSet, item, input.pluginActionPrefixes)) {
+      continue;
+    }
+
+    if (approvedSetCovers(prevApprovedSet, item, input.pluginActionPrefixes)) {
       continue;
     }
 
@@ -192,18 +232,20 @@ export function evaluateReleasePolicy(input: PolicyEvaluationInput): PolicyEvalu
   const uniquePending = [...new Set(pendingPermissions)];
   const approvalStatus: AppApprovalStatus = uniquePending.length === 0 ? "approved" : "pendingApproval";
 
+  const baseApprovedSet = new Set(baseApprovedActions);
   const hasSessions =
     fullAccess.some((p) => pluginCoversPermission(p, "sessions", input.pluginActionPrefixes)) ||
     (approvalStatus === "approved" &&
-      (req?.sessions === true || approvedSetCovers(new Set(approvedActions), "sessions")));
+      (req?.sessions === true || approvedSetCovers(baseApprovedSet, "sessions", input.pluginActionPrefixes)));
   const hasRequests =
     fullAccess.some((p) => pluginCoversPermission(p, "requests", input.pluginActionPrefixes)) ||
     (approvalStatus === "approved" &&
-      (req?.requests === true || approvedSetCovers(new Set(approvedActions), "requests")));
+      (req?.requests === true || approvedSetCovers(baseApprovedSet, "requests", input.pluginActionPrefixes)));
 
   const effectivePolicy: AppEffectivePolicy = {
     fullAccessPlugins: fullAccess,
-    approvedActions: approvalStatus === "approved" ? [...new Set([...approvedActions, ...requestedList])] : approvedActions,
+    approvedActions:
+      approvalStatus === "approved" ? [...new Set([...baseApprovedActions, ...requestedList])] : baseApprovedActions,
     capabilities: {
       state: true,
       files: req?.files ?? true,

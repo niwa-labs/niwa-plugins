@@ -81,6 +81,7 @@ export {
   isHardBlockedAppAction,
   pluginCoversPermission,
 };
+export type { PolicyEvaluationInput, PolicyEvaluationResult } from "./policy.ts";
 export { discoverBundleWorkflows, normalizeTriggers } from "./workflows.ts";
 export { AppTriggerEngine, type TriggerDispatchOutcome } from "./triggers.ts";
 export { appsErrorsSlice, appsPinnedSlice, appsUiModule, createAppsSource } from "./surface.ts";
@@ -98,6 +99,13 @@ export interface AppsOptions {
    * Unlisted plugins remain closed / require explicit approval (`pendingApproval` -> `app.approve`).
    */
   readonly fullAccessPlugins?: readonly string[];
+  /**
+   * Specific actions or `prefix.*` patterns that Niwa Apps receive automatic access to without
+   * per-release approval prompts (e.g. `["items.list", "search.query"]`), while unlisted actions of
+   * the same plugin remain gated behind explicit owner approval (`pendingApproval` -> `app.approve`).
+   * Hard-blocked actions and `"*"` are silently ignored.
+   */
+  readonly autoApprovedActions?: readonly string[];
   /** Optional custom mapping from plugin name to extra action prefixes. */
   readonly pluginActionPrefixes?: Readonly<Record<string, readonly string[]>>;
   /** Maximum unpacked bundle size in bytes (default 25 MiB). */
@@ -111,6 +119,8 @@ export interface AppsOptions {
 /** The `@niwa-labs/apps` plugin. */
 export function apps(options: AppsOptions = {}): Plugin {
   const fullAccessPlugins = [...(options.fullAccessPlugins ?? [])];
+  const autoApprovedActions =
+    options.autoApprovedActions === undefined ? undefined : [...options.autoApprovedActions];
 
   return plugin(
     "apps",
@@ -150,6 +160,7 @@ export function apps(options: AppsOptions = {}): Plugin {
         now,
         triggerEngine,
         fullAccessPlugins,
+        ...(autoApprovedActions === undefined ? {} : { autoApprovedActions }),
         ...(options.pluginActionPrefixes === undefined ? {} : { pluginActionPrefixes: options.pluginActionPrefixes }),
         ...(options.maxBundleBytes === undefined ? {} : { maxBundleBytes: options.maxBundleBytes }),
         ...(options.buildTimeoutMs === undefined ? {} : { buildTimeoutMs: options.buildTimeoutMs }),

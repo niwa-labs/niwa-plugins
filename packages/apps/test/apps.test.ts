@@ -34,6 +34,7 @@ import {
   appVersionDir,
   appWorkflowStart,
   apps,
+  evaluateReleasePolicy,
   type AppTriggerEngine,
 } from "../src/index.ts";
 
@@ -1024,6 +1025,141 @@ test("Owner Override #1: fullAccessPlugins auto-approves selected plugins while 
     "utf8",
   );
   await expect(host.call(appPublish, { id: "override-app", dir: dir3 })).rejects.toMatchObject({ code: "policy-denied" });
+});
+
+test("autoApprovedActions grants zero-ceremony read access while gating unlisted write actions behind app.approve", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path, clock: testClock(1_700_000_000_000) });
+  host.use(kv(), apps({ autoApprovedActions: ["items.list", "search.query", "metrics.read.*"] }));
+  await host.serve();
+  cleanups.push(async () => {
+    await host.close();
+    await home.cleanup();
+  });
+
+  // 1. Single-file HTML app publishes immediately as approved and inherits autoApprovedActions.
+  const htmlApp = await host.call(appPublish, {
+    id: "readonly-dash",
+    html: "<!doctype html><title>Read-Only Dashboard</title><main>ok</main>",
+  });
+  expect(htmlApp.status).toBe("active");
+  expect(htmlApp.generation).toBe(1);
+  const htmlDetail = await host.call(appGet, { id: "readonly-dash" });
+  expect(htmlDetail.policy.approvalStatus).toBe("approved");
+  expect(htmlDetail.policy.approvedActions).toEqual(["items.list", "search.query", "metrics.read.*"]);
+
+  // 2. App explicitly requesting only autoApprovedActions (exact or prefix.*) publishes immediately as approved.
+  const readerPub = await host.call(appPublish, {
+    id: "explicit-reader",
+    html: "<!doctype html><title>Explicit Reader</title><main>ok</main>",
+    permissions: { actions: ["items.list", "search.query", "metrics.read.recent"] },
+  });
+  expect(readerPub.status).toBe("active");
+  const readerDetail = await host.call(appGet, { id: "explicit-reader" });
+  expect(readerDetail.policy.approvalStatus).toBe("approved");
+  expect(readerDetail.policy.approvedActions).toContain("items.list");
+  expect(readerDetail.policy.approvedActions).toContain("search.query");
+  expect(readerDetail.policy.approvedActions).toContain("metrics.read.recent");
+
+  // 3. App requesting both an auto-approved read action and an unlisted write action enters pendingApproval
+  //    with ONLY the unlisted write action in pendingPermissions.
+  const mixedV1 = await host.call(appPublish, {
+    id: "mixed-board",
+    html: "<!doctype html><title>Board v1</title><main>read</main>",
+  });
+  expect(mixedV1.status).toBe("active");
+
+  const mixedV2 = await host.call(appPublish, {
+    id: "mixed-board",
+    html: "<!doctype html><title>Board v2</title><main>write</main>",
+    permissions: { actions: ["items.list", "board.create"] },
+  });
+  expect(mixedV2.status).toBe("pendingApproval");
+  expect(mixedV2.pendingPermissions).toEqual(["board.create"]);
+
+  // Active head remains v1 and policy never grants unapproved `board.create` before app.approve.
+  const beforeApprove = await host.call(appGet, { id: "mixed-board" });
+  expect(beforeApprove.version).toBe(mixedV1.version);
+  expect(beforeApprove.policy.approvedActions).toEqual(["items.list", "search.query", "metrics.read.*"]);
+  expect(beforeApprove.policy.approvedActions).not.toContain("board.create");
+
+  // Approving activates v2 and adds `board.create` alongside autoApprovedActions.
+  const approved = await host.call(appApprove, { id: "mixed-board", version: mixedV2.version, approve: true });
+  expect(approved.approvalStatus).toBe("approved");
+  expect(approved.activated).toBe(true);
+  const afterApprove = await host.call(appGet, { id: "mixed-board" });
+  expect(afterApprove.version).toBe(mixedV2.version);
+  expect(afterApprove.policy.approvedActions).toContain("items.list");
+  expect(afterApprove.policy.approvedActions).toContain("search.query");
+  expect(afterApprove.policy.approvedActions).toContain("board.create");
+});
+
+test("autoApprovedActions sanitizes and ignores hard-blocked items and wildcards without weakening policy", async () => {
+  const dirtyAutoApproved = [
+    "",
+    "   ",
+    "*",
+    "access",
+    "plugin",
+    "host",
+    "kv",
+    "niwa.host",
+    "access.grant",
+    "access.*",
+    "plugin.install",
+    "niwa.host.stop",
+    "app.approve",
+    "app.publish",
+    "kv.get",
+    "request.answer",
+    "delegate.decide",
+    "tool_call",
+    "  items.list  ",
+    "items.list",
+    "search.query",
+  ];
+
+  // Direct policy evaluation keeps only safe, trimmed, deduplicated actions even during pendingApproval.
+  const pendingEval = evaluateReleasePolicy({
+    fullAccessPlugins: [],
+    autoApprovedActions: dirtyAutoApproved,
+    requested: { actions: ["items.list", "board.create"] },
+    previouslyApproved: ["records.list"],
+    workflowBindings: {},
+  });
+  expect(pendingEval.approvalStatus).toBe("pendingApproval");
+  expect(pendingEval.pendingPermissions).toEqual(["board.create"]);
+  expect(pendingEval.effectivePolicy.approvedActions).toEqual(["items.list", "search.query", "records.list"]);
+  expect(pendingEval.effectivePolicy.approvedActions).not.toContain("board.create");
+
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path, clock: testClock(1_700_000_000_000) });
+  host.use(kv(), apps({ autoApprovedActions: dirtyAutoApproved }));
+  await host.serve();
+  cleanups.push(async () => {
+    await host.close();
+    await home.cleanup();
+  });
+
+  const pub = await host.call(appPublish, {
+    id: "sanitized-app",
+    html: "<!doctype html><title>Sanitized</title><main>ok</main>",
+  });
+  expect(pub.status).toBe("active");
+
+  const detail = await host.call(appGet, { id: "sanitized-app" });
+  expect(detail.policy.approvedActions).toEqual(["items.list", "search.query"]);
+
+  // Hard-blocked items remain rejected even when passed in autoApprovedActions.
+  for (const forbidden of ["*", "access.grant", "app.approve", "kv.get"]) {
+    await expect(
+      host.call(appPublish, {
+        id: "sanitized-app",
+        html: `<!doctype html><title>${forbidden}</title><main>${forbidden}</main>`,
+        permissions: { actions: [forbidden] },
+      }),
+    ).rejects.toMatchObject({ code: "policy-denied" });
+  }
 });
 
 test("generation-atomic publish/rollback restores exact prior workflow & triggers, pins active runs, and deduplicates/rejects stale triggers", async () => {
