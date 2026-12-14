@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1 — 2026-12-14
+
+- Support host-configured `autoApprovedActions` in `@niwa-labs/apps` so
+  read-only actions can be pre-approved for published apps without bypassing
+  hard-blocked admin boundaries or mutating per-app approval rows.
+
 ## 0.5.0 — 2026-12-14
 
 - Migrate all eleven plugins to `@niwa-labs/surface` slices (with critical-path
