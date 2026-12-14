@@ -384,6 +384,58 @@ const tokens = `
   gap: 8px;
 }
 
+.swarm-studio .ss-header-actions > button:not(.ss-btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  min-width: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ss-border);
+  background: var(--ss-muted);
+  color: var(--ss-fg);
+  cursor: pointer;
+}
+
+.swarm-studio .ss-goal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.swarm-studio .ss-goal-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 82px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--ss-border);
+  background: var(--ss-bg-inset);
+  color: var(--ss-fg);
+  font: inherit;
+  font-size: 13.5px;
+  line-height: 1.45;
+  resize: vertical;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.swarm-studio .ss-goal-textarea::placeholder {
+  color: var(--ss-fg-subtle);
+}
+
+.swarm-studio .ss-goal-textarea:focus {
+  border-color: var(--ss-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ss-primary) 24%, transparent);
+}
+
+.swarm-studio .ss-goal-hint {
+  font-size: 11.5px;
+  color: var(--ss-fg-subtle);
+}
+
 /* ==================== BADGES & BUTTONS ==================== */
 .swarm-studio .ss-badge {
   display: inline-flex;

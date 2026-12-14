@@ -196,7 +196,7 @@ export function MissionRail({
           }}
         >
           <Icon name="plus" size={16} />
-          <span>+ Новый сворм</span>
+          <span>Новый сворм</span>
         </button>
 
         <div className="ss-rail-scroll">

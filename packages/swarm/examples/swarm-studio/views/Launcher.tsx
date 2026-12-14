@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { ChatComposer } from "@niwa-labs/ui-kit";
 import {
   call,
   formatError,
@@ -417,9 +416,9 @@ export function Launcher({
         </div>
       )}
 
-      {/* Optional goal input via ChatComposer when preset lacks defaultGoal or user opens it */}
+      {/* Goal input — full-width textarea bound directly to customGoal */}
       {activePreset && (!activePreset.defaultGoal?.title || showGoalEditor) && (
-        <div>
+        <div className="ss-goal-field">
           <div className="ss-rail-group-title" style={{ paddingLeft: 0 }}>
             <span>
               {activePreset.defaultGoal?.title
@@ -427,18 +426,25 @@ export function Launcher({
                 : "Краткая цель сворма"}
             </span>
           </div>
-          <ChatComposer
+          <textarea
+            className="ss-goal-textarea"
+            rows={3}
+            value={customGoal}
+            disabled={launching}
             placeholder={
               activePreset.defaultGoal?.title
                 ? `По умолчанию: ${cleanText(activePreset.defaultGoal.title, 80)}`
                 : "Сформулируйте цель и ожидаемый результат…"
             }
-            sendLabel="Запустить с этой целью"
-            onSend={async (text) => {
-              setCustomGoal(text);
-              await runLaunch(text);
+            onChange={(e) => setCustomGoal(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                if (readyToLaunch) void runLaunch(customGoal);
+              }
             }}
           />
+          <div className="ss-goal-hint">Enter — запустить · Shift+Enter — новая строка</div>
         </div>
       )}
 
