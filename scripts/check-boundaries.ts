@@ -126,6 +126,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
 
   // Zone III: base plugins.
   "@niwa-labs/kv": basePlugin(),
+  "@niwa-labs/decision": basePlugin(SCRIPT_TYPES, PLUGIN_FLOW),
   "@niwa-labs/requests": basePlugin(),
   "@niwa-labs/tasks": basePlugin({ "@niwa-labs/messages": "*" }),
   "@niwa-labs/timer": basePlugin(),
@@ -154,6 +155,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/flow": "*",
     "@niwa-labs/flow-code": "*",
     "@niwa-labs/flow-eval": "*",
+    "@niwa-labs/decision": "*",
     "@niwa-labs/tasks": "*",
     "@niwa-labs/history": "*",
     "@niwa-labs/harness": "*",
