@@ -351,13 +351,31 @@ export function setMemoryBinding(
     })
     .run();
 
-  // When binding changes, invalidate any pending staged proposals in this scope (Section 2.2).
+  // When binding changes, invalidate any pending staged proposals in affected scopes (Section 2.2).
   if (existing !== undefined) {
-    const runs = tx
-      .select()
-      .from(continuityDreamRunsTable)
-      .where(and(eq(continuityDreamRunsTable.scope, params.scope), eq(continuityDreamRunsTable.state, "review")))
-      .all();
+    let runs: Array<typeof continuityDreamRunsTable.$inferSelect>;
+    if (params.scope === "@host") {
+      const explicitScopes = new Set(
+        tx
+          .select({ scope: continuityMemoryBindingsTable.scope })
+          .from(continuityMemoryBindingsTable)
+          .all()
+          .map((row) => row.scope)
+          .filter((scope) => scope !== "@host"),
+      );
+      runs = tx
+        .select()
+        .from(continuityDreamRunsTable)
+        .where(eq(continuityDreamRunsTable.state, "review"))
+        .all()
+        .filter((run) => !explicitScopes.has(run.scope));
+    } else {
+      runs = tx
+        .select()
+        .from(continuityDreamRunsTable)
+        .where(and(eq(continuityDreamRunsTable.scope, params.scope), eq(continuityDreamRunsTable.state, "review")))
+        .all();
+    }
     for (const run of runs) {
       tx.update(continuityDreamOpsTable)
         .set({ state: "stale", reason: "memory_binding_changed" })
@@ -370,16 +388,15 @@ export function setMemoryBinding(
   return { rev: nextRev, changed: true };
 }
 
-export function getMemoryBinding(db: PluginDb, scope: string) {
-  if (!db.open) return undefined;
-  const direct = db.client
+export function lookupMemoryBinding(client: ContinuityTx | PluginDb["client"], scope: string) {
+  const direct = client
     .select()
     .from(continuityMemoryBindingsTable)
     .where(eq(continuityMemoryBindingsTable.scope, scope))
     .get();
   if (direct !== undefined) return direct;
   if (scope === "@host") return undefined;
-  const fallback = db.client
+  const fallback = client
     .select()
     .from(continuityMemoryBindingsTable)
     .where(eq(continuityMemoryBindingsTable.scope, "@host"))
@@ -390,6 +407,11 @@ export function getMemoryBinding(db: PluginDb, scope: string) {
     scope,
     project: fallback.project ?? (scope.startsWith("/") ? scope : null),
   };
+}
+
+export function getMemoryBinding(db: PluginDb, scope: string) {
+  if (!db.open) return undefined;
+  return lookupMemoryBinding(db.client, scope);
 }
 
 interface StoredOpPatch {
@@ -568,11 +590,7 @@ export function toRunView(
 ): Run {
   const checkpoint = JSON.parse(row.checkpointJson) as StoredCheckpoint;
   const counts = computeRunCounts(client, row.id, checkpoint);
-  const binding = client
-    .select({ rev: continuityMemoryBindingsTable.rev })
-    .from(continuityMemoryBindingsTable)
-    .where(eq(continuityMemoryBindingsTable.scope, row.scope))
-    .get();
+  const binding = lookupMemoryBinding(client, row.scope);
   const bindingValid = binding !== undefined && row.bindingRev !== null && binding.rev === row.bindingRev;
   const canApply = row.state === "review" && counts.staged > 0 && bindingValid && canCommitMemory;
 
@@ -2156,11 +2174,7 @@ export async function applyDreamOps(
       });
     }
 
-    const binding = tx
-      .select()
-      .from(continuityMemoryBindingsTable)
-      .where(eq(continuityMemoryBindingsTable.scope, runRow.scope))
-      .get();
+    const binding = lookupMemoryBinding(tx, runRow.scope);
     if (binding === undefined || !opts.memoryPort.canCommit) {
       throw fault("UNAVAILABLE", "Atomic memory.batch.commit or memory binding is unavailable");
     }
@@ -2750,7 +2764,34 @@ export function handleMemoryNoteErased(
     .where(eq(continuityMemoryBindingsTable.memoryId, params.memoryId))
     .all();
 
+  const targetScopes = new Set<string>();
+  let includesHostFallback = false;
   for (const { scope } of bindings) {
+    if (scope === "@host") includesHostFallback = true;
+    else targetScopes.add(scope);
+  }
+  if (includesHostFallback) {
+    const overridden = new Set(
+      tx
+        .select({ scope: continuityMemoryBindingsTable.scope, memoryId: continuityMemoryBindingsTable.memoryId })
+        .from(continuityMemoryBindingsTable)
+        .all()
+        .filter((row) => row.scope !== "@host" && row.memoryId !== params.memoryId)
+        .map((row) => row.scope),
+    );
+    for (const row of tx
+      .select({ scope: continuityFactVersionsTable.scope })
+      .from(continuityFactVersionsTable)
+      .where(eq(continuityFactVersionsTable.noteId, params.noteId))
+      .all()) {
+      if (!overridden.has(row.scope)) targetScopes.add(row.scope);
+    }
+    for (const row of tx.select({ scope: continuityDreamRunsTable.scope }).from(continuityDreamRunsTable).all()) {
+      if (!overridden.has(row.scope)) targetScopes.add(row.scope);
+    }
+  }
+
+  for (const scope of targetScopes) {
     // Capture semantic hash from any fact version before purging.
     const fvs = tx
       .select()

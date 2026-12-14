@@ -897,17 +897,44 @@ test("@host memory binding fallback enables dream across arbitrary project scope
       terminal: true,
       classification: { origin: "external" },
     },
-    [{ stableId: "p-1", ord: 0, role: "owner", at: t0, text: "Remember: always verify schema before commit.", complete: true }],
+    [
+      {
+        stableId: "p-1",
+        ord: 0,
+        role: "owner",
+        at: t0,
+        text: "Decided remember: FACT[schema/check@repo]=always-verify (owner)",
+        complete: true,
+      },
+    ],
   );
   host.controller.ingestSource(host.port.sessions.get("claude:proj-s1:inc-1")!.metadata);
   await host.controller.tick();
 
-  // Scope "niwa-labs" has no direct binding; @host fallback lets dream run cleanly!
+  // Scope "niwa-labs" has no direct binding; @host fallback lets dream run, review, and apply cleanly!
   const run = await host.ownerCall<Run>("continuity.dream.run", {
     scope: "niwa-labs",
     key: randomUUID(),
   });
-  expect(["review", "complete"]).toContain(run.state);
+  expect(run.state).toBe("review");
+  expect(run.canApply).toBe(true);
+  const diff = await host.ownerCall<{ run: Run; operations: Page<Op> }>("continuity.dream.diff", {
+    scope: "niwa-labs",
+    id: run.id,
+    rev: run.rev,
+  });
+  const stagedIds = diff.operations.items.filter((o) => o.state === "staged").map((o) => o.id);
+  expect(stagedIds.length).toBeGreaterThan(0);
+  const applied = await host.ownerCall<Decision>("continuity.dream.apply", {
+    scope: "niwa-labs",
+    id: run.id,
+    rev: diff.run.rev,
+    digest: diff.run.digest!,
+    ops: stagedIds,
+    key: randomUUID(),
+  });
+  expect(applied.state).toBe("applied");
+  expect(host.memoryStats!.batchCommits).toBe(1);
 
   // Nightly wall-clock scheduling at 03:30 Europe/Moscow:
   // 2026-12-13T20:15:00Z is 2026-12-13 23:15 MSK -> next 03:30 MSK is 2026-12-14 00:30Z.
