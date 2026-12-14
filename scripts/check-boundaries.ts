@@ -94,7 +94,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   // Zone II: the foundation.
   "@niwa-labs/core": { repo: "niwa", zone: "foundation", kind: "foundation", entries: [".", "./journal"], deps: {} },
   "@niwa-labs/plugin": { repo: "niwa", zone: "foundation", kind: "foundation", entries: ROOT, deps: CONTRACTS },
-  "@niwa-labs/client": { repo: "niwa", zone: "foundation", kind: "foundation", entries: ROOT, deps: CONTRACTS },
+  "@niwa-labs/client": { repo: "niwa", zone: "foundation", kind: "foundation", entries: [".", "./lite"], deps: CONTRACTS },
   "@niwa-labs/host": {
     repo: "niwa",
     zone: "foundation",
