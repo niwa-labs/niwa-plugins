@@ -5,12 +5,14 @@ import {
   SessionToolDelta,
   SessionTurnSettled,
 } from "@niwa-labs/sessions/records";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+import { grant, principalOf } from "@niwa-labs/core";
+import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/testing";
 import {
   computeRealizedCpm,
   swarm,
   swarmAck,
   swarmAdd,
+  swarmGenerationsTable,
   swarmDrain,
   swarmFinish,
   swarmLaunch,
@@ -23,7 +25,7 @@ import {
   swarmWorkReport,
 } from "../src/index.ts";
 import type { RealizedSegmentInput } from "../src/metrics.ts";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 const START = 1_800_000_000_000;
 
@@ -204,18 +206,54 @@ describe("Work graph DAG, independent cross-review gates, and exact Kimi-style C
         refs: ["art_patch_1"],
       });
 
-      // Self-approval (writer-a trying to accept own node n1) MUST be blocked!
-      await expect(
-        host.call(swarmWorkReport, {
-          mission,
-          key: "rep-self-ok",
-          node: "n1",
-          state: "accepted",
-          digest: "sha256-cand-1",
-          reviewer: "writer-a",
-          refs: ["art_review_1"],
-        }),
-      ).rejects.toThrow(/cannot approve their own node/i);
+      // Bind writer-a's generation so it can call as an authenticated member.
+      const writerRow = host.db.client
+        .select()
+        .from(swarmMembersTable)
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "writer-a")))
+        .get()!;
+      host.db.client
+        .update(swarmGenerationsTable)
+        .set({ mark: "mark-writer-a", status: "bound" })
+        .where(eq(swarmGenerationsTable.member, writerRow.id))
+        .run();
+      const writerToken = host.issueToken(principalOf("session", "mark-writer-a"), {
+        grant: grant(["swarm.*"]),
+      });
+      const writerClient = await connect({
+        home: home.path,
+        id: "session:mark-writer-a",
+        token: writerToken,
+      });
+
+      try {
+        // Self-approval (writer-a accepting own node n1) MUST be blocked: identity is the caller's.
+        await expect(
+          writerClient.call(swarmWorkReport, {
+            mission,
+            key: "rep-self-ok",
+            node: "n1",
+            state: "accepted",
+            digest: "sha256-cand-1",
+            refs: ["art_review_1"],
+          }),
+        ).rejects.toThrow(/cannot approve their own node/i);
+
+        // A worker-supplied `reviewer` is never trusted: naming someone else is denied.
+        await expect(
+          writerClient.call(swarmWorkReport, {
+            mission,
+            key: "rep-spoof",
+            node: "n1",
+            state: "accepted",
+            digest: "sha256-cand-1",
+            reviewer: "reviewer-b",
+            refs: ["art_review_1"],
+          }),
+        ).rejects.toThrow(/reviewer-identity-mismatch|authenticated caller|does not match|denied/i);
+      } finally {
+        writerClient.close();
+      }
 
       // Digest mismatch MUST conflict!
       await expect(

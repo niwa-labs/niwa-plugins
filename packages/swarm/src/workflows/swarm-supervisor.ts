@@ -23,6 +23,15 @@ const SupervisorInput = z.object({
   policyHash: z.string().min(1).optional(),
 });
 
+interface ModelSpecPayload {
+  harness: string;
+  model: string;
+  effort?: string;
+  sessionProfile?: string;
+  vendor?: string;
+  options?: Record<string, unknown>;
+}
+
 interface DrainedCommand {
   id: string;
   kind: string;
@@ -133,7 +142,7 @@ export default workflow(
                 const p = cmd.payload as {
                   memberName: string;
                   role: string;
-                  model: { harness: string; model: string; effort?: string };
+                  model: ModelSpecPayload;
                   briefText: string;
                   startKey: string;
                   workspaceMode: string;
@@ -169,6 +178,8 @@ export default workflow(
                 const started = (await niwa.call(
                   "session.start",
                   {
+                    // Harness-kind option blocks come first so they can never override core fields.
+                    ...(p.model.options ?? {}),
                     harness: p.model.harness,
                     prompt: "",
                     context: "isolated",
@@ -176,6 +187,7 @@ export default workflow(
                     persistent: true,
                     model: p.model.model,
                     ...(p.model.effort ? { effort: p.model.effort } : {}),
+                    ...(p.model.sessionProfile ? { profile: p.model.sessionProfile } : {}),
                     ...(cwd ? { cwd } : {}),
                     ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
                     operation: p.startKey,
@@ -270,7 +282,7 @@ export default workflow(
               } else if (cmd.kind === "switch-model") {
                 const p = cmd.payload as {
                   oldSession?: string;
-                  to: { harness: string; model: string; effort?: string };
+                  to: ModelSpecPayload;
                   startKey: string;
                   cwd?: string;
                   visibleActions?: string[];
@@ -278,6 +290,8 @@ export default workflow(
                 const started = (await niwa.call(
                   "session.start",
                   {
+                    // Harness-kind option blocks come first so they can never override core fields.
+                    ...(p.to.options ?? {}),
                     harness: p.to.harness,
                     prompt: "",
                     context: "isolated",
@@ -285,6 +299,7 @@ export default workflow(
                     persistent: true,
                     model: p.to.model,
                     ...(p.to.effort ? { effort: p.to.effort } : {}),
+                    ...(p.to.sessionProfile ? { profile: p.to.sessionProfile } : {}),
                     ...(p.cwd ? { cwd: p.cwd } : {}),
                     ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
                     operation: p.startKey,

@@ -730,7 +730,7 @@ function SwarmMissionView({ params, layout, target: routeTarget }: ScreenCompone
     topics: SWARM_MISSION_TOPICS,
     missionId,
     onRevoked: handleRevoked,
-    load: () => callSwarm<MissionSnapshot>(client, "swarm.snapshot", { mission: missionId }),
+    load: () => callSwarm<MissionSnapshot>(client, "swarm.snapshot", { mission: missionId, detail: "full" }),
   });
 
   const snap = missionSnap.data?.mission === missionId ? missionSnap.data : undefined;

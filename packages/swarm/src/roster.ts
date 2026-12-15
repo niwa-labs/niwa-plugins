@@ -17,6 +17,7 @@ import type {
   MemberRole,
   MemberState,
   MemberView,
+  MissionBudget,
   MissionState,
   ModelSpec,
   RootPin,
@@ -55,7 +56,95 @@ export interface MissionPolicy {
   readonly requireDistinctModelFamilyForReview?: boolean;
   readonly allowedModels?: readonly string[];
   readonly buildProfileId?: string | null;
+  readonly budget?: MissionBudget;
   readonly coordinatorModel: ModelSpec;
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Single approved-catalog gate shared by `swarm.add`, `swarm.model`, `swarm.launch`,
+ * `swarm.preflight` and worker-added helpers. It never skips validation: an absent or empty
+ * catalog approves nothing. Returns the canonical spec: `vendor` and `sessionProfile` always come
+ * from the catalog entry (a caller cannot spoof them), and `options` blocks are only accepted for
+ * harness kinds the entry declares.
+ */
+export function resolveApprovedModel(
+  catalog: readonly CatalogModel[] | undefined,
+  requested: ModelSpec,
+): ModelSpec {
+  const entry = (catalog ?? []).find(
+    (c) => c.harness === requested.harness && c.model === requested.model,
+  );
+  if (entry === undefined) {
+    throw new SwarmDomainError({
+      status: "invalid",
+      code: "model-not-in-catalog",
+      message: `Model "${requested.model}" on "${requested.harness}" is not in approved catalog`,
+    });
+  }
+  for (const field of ["vendor", "sessionProfile"] as const) {
+    const asked = requested[field];
+    if (asked !== undefined && asked !== entry[field]) {
+      throw new SwarmDomainError({
+        status: "invalid",
+        code: "model-not-in-catalog",
+        message: `Model "${requested.model}" on "${requested.harness}" has ${field} "${asked}" that does not match the approved catalog`,
+      });
+    }
+  }
+  let options: Record<string, unknown> | undefined =
+    entry.options === undefined ? undefined : { ...entry.options };
+  if (requested.options !== undefined) {
+    for (const [kind, block] of Object.entries(requested.options)) {
+      const base = entry.options?.[kind];
+      if (entry.options === undefined || !(kind in entry.options)) {
+        throw new SwarmDomainError({
+          status: "invalid",
+          code: "model-not-in-catalog",
+          message: `Options block "${kind}" is not approved for model "${requested.model}" on "${requested.harness}"`,
+        });
+      }
+      options = {
+        ...options,
+        [kind]: isPlainRecord(base) && isPlainRecord(block) ? { ...base, ...block } : block,
+      };
+    }
+  }
+  return {
+    harness: requested.harness,
+    model: requested.model,
+    ...(requested.effort === undefined ? {} : { effort: requested.effort }),
+    ...(entry.sessionProfile === undefined ? {} : { sessionProfile: entry.sessionProfile }),
+    ...(entry.vendor === undefined ? {} : { vendor: entry.vendor }),
+    ...(options === undefined ? {} : { options }),
+  };
+}
+
+/** Default live-member concurrency cap per mission budget (a preset may only lower it further). */
+export const BUDGET_MAX_LIVE_MEMBERS: Readonly<Record<MissionBudget, number>> = {
+  small: 4,
+  medium: 8,
+  large: 32,
+};
+
+/** Catalog models recommended for a budget; entries without `budgets` fit every budget. */
+export function filterCatalogByBudget(
+  catalog: readonly CatalogModel[],
+  budget: MissionBudget | undefined,
+): CatalogModel[] {
+  if (budget === undefined) return [...catalog];
+  return catalog.filter((c) => c.budgets === undefined || c.budgets.includes(budget));
+}
+
+export function modelAllowedByPolicy(
+  allowed: readonly string[] | undefined,
+  model: ModelSpec,
+): boolean {
+  if (!Array.isArray(allowed) || allowed.length === 0) return true;
+  return allowed.includes(model.model) || allowed.includes(`${model.harness}:${model.model}`);
 }
 
 export const DEFAULT_MISSION_POLICY: MissionPolicy = {
@@ -138,7 +227,7 @@ export function addMembersInTx(params: {
   ownedPaths?: readonly string[];
   n?: number;
   tasks?: readonly string[];
-  catalog?: readonly CatalogModel[];
+  catalog: readonly CatalogModel[];
   now: number;
 }): {
   mission: string;
@@ -280,9 +369,15 @@ export function addMembersInTx(params: {
   }
 
   // Validate model against policy & helper bounds (helpers may never broaden allowed models)
+  // An inherited model is re-validated against the current catalog like an explicit one.
+  const inherited = parentRow ? (JSON.parse(parentRow.model) as ModelSpec) : policy.coordinatorModel;
   const chosenModel: ModelSpec =
     params.model ??
-    (parentRow ? (JSON.parse(parentRow.model) as ModelSpec) : policy.coordinatorModel);
+    {
+      harness: inherited.harness,
+      model: inherited.model,
+      ...(inherited.effort === undefined ? {} : { effort: inherited.effort }),
+    };
 
   const allowedSet =
     actor.kind === "member" &&
@@ -290,29 +385,13 @@ export function addMembersInTx(params: {
     Array.isArray(parentPolicy.allowedModels)
       ? parentPolicy.allowedModels
       : policy.allowedModels;
-  if (Array.isArray(allowedSet) && allowedSet.length > 0) {
-    const ok =
-      allowedSet.includes(chosenModel.model) ||
-      allowedSet.includes(`${chosenModel.harness}:${chosenModel.model}`);
-    if (!ok) {
-      throw new SwarmDeniedError(
-        "model-not-allowed",
-        `Model "${chosenModel.model}" on "${chosenModel.harness}" is outside allowed mission policy`,
-      );
-    }
-  }
-  if (params.catalog !== undefined && params.catalog.length > 0) {
-    const found = params.catalog.some(
-      (c) => c.harness === chosenModel.harness && c.model === chosenModel.model,
+  if (!modelAllowedByPolicy(allowedSet, chosenModel)) {
+    throw new SwarmDeniedError(
+      "model-not-allowed",
+      `Model "${chosenModel.model}" on "${chosenModel.harness}" is outside allowed mission policy`,
     );
-    if (!found) {
-      throw new SwarmDomainError({
-        status: "invalid",
-        code: "model-not-in-catalog",
-        message: `Model "${chosenModel.model}" on "${chosenModel.harness}" is not in approved catalog`,
-      });
-    }
   }
+  const approvedModel = resolveApprovedModel(params.catalog, chosenModel);
 
   // Validate helper write-path containment (Section 3.3: helpers may never broaden adder's write set)
   const requestedPaths = (params.ownedPaths ?? []).map((p) => normalizeOwnedPath(p).path);
@@ -531,7 +610,7 @@ export function addMembersInTx(params: {
         role,
         parent: parentName,
         groupId: isGroup ? name : null,
-        model: JSON.stringify(chosenModel),
+        model: JSON.stringify(approvedModel),
         gen: 1,
         state: "provisioning",
         workspace: memberWorkspaceId,
@@ -554,7 +633,7 @@ export function addMembersInTx(params: {
         startKey,
         session: null,
         mark: null,
-        model: JSON.stringify(chosenModel),
+        model: JSON.stringify(approvedModel),
         status: "reserved",
         handoffMode: forkBundleRef !== null ? "replayed" : null,
         bundleRef: forkBundleRef,
@@ -662,7 +741,7 @@ export function addMembersInTx(params: {
         memberId,
         memberName: target.memberName,
         role,
-        model: chosenModel,
+        model: approvedModel,
         workspaceId: memberWorkspaceId,
         workspaceMode,
         repo: rootWorkspace.pathRef,
@@ -728,7 +807,7 @@ export function requestModelSwitchInTx(params: {
   expectedGen: number;
   to: ModelSpec;
   allowLossy?: boolean;
-  catalog?: readonly CatalogModel[];
+  catalog: readonly CatalogModel[];
   now: number;
 }): {
   mission: string;
@@ -737,7 +816,7 @@ export function requestModelSwitchInTx(params: {
   rev: number;
   endTurn?: boolean;
 } {
-  const { tx, artifacts, missionId, actor, key, memberName, expectedGen, to, allowLossy, now } = params;
+  const { tx, artifacts, missionId, actor, key, memberName, expectedGen, allowLossy, now } = params;
   const mission = tx
     .select()
     .from(swarmMissionsTable)
@@ -777,8 +856,15 @@ export function requestModelSwitchInTx(params: {
     });
   }
 
-  // Validate against approved catalog & mission policy
+  // Validate against approved catalog & mission policy (catalog check is never skipped)
+  const to = resolveApprovedModel(params.catalog, params.to);
   const policy = { ...DEFAULT_MISSION_POLICY, ...(JSON.parse(mission.policy) as Partial<MissionPolicy>) };
+  if (!modelAllowedByPolicy(policy.allowedModels, to)) {
+    throw new SwarmDeniedError(
+      "model-not-allowed",
+      `Model "${to.model}" on "${to.harness}" is outside allowed mission policy`,
+    );
+  }
   if (policy.strictHistory && allowLossy !== true) {
     const currentModel = JSON.parse(member.model) as ModelSpec;
     if (currentModel.harness !== to.harness) {
@@ -789,17 +875,6 @@ export function requestModelSwitchInTx(params: {
       });
     }
   }
-  if (params.catalog !== undefined && params.catalog.length > 0) {
-    const ok = params.catalog.some((c) => c.harness === to.harness && c.model === to.model);
-    if (!ok) {
-      throw new SwarmDomainError({
-        status: "invalid",
-        code: "model-not-in-catalog",
-        message: `Model "${to.model}" on "${to.harness}" is not in approved catalog`,
-      });
-    }
-  }
-
   // Reject switches while unresolved operations exist (including operation-wait / queued)
   const state = member.state as MemberState;
   if (state === "killed" || state === "retiring" || state === "switching") {

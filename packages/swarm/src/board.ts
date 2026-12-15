@@ -13,6 +13,7 @@ import {
   SwarmDeniedError,
   SwarmDomainError,
   TERMINAL_MISSION_STATES,
+  READ_PAGE_MAX_BYTES,
   WAKE_BUNDLE_MAX_BYTES,
   WAKE_BUNDLE_MAX_POSTS,
   toLegacyMemberState,
@@ -1357,9 +1358,21 @@ export function readBoard(params: {
     .all();
 
   const visible = candidateRows.filter((r) => canActorReadPostInTx(db, missionId, actor, r, now));
-  const pageRows = visible.slice(0, limit);
-  const hasMore = visible.length > limit;
-  const items = pageRows.map((r) => hydratePostView(db, missionId, r));
+  // Size the page (post count AND inline bytes) BEFORE any cursor is advanced: the cursor only ever
+  // moves across posts that are actually returned, so a post cut by the page is never skipped.
+  const pageRows: typeof visible = [];
+  const items: PostView[] = [];
+  let pageBytes = 0;
+  for (const row of visible) {
+    if (items.length >= limit) break;
+    const view = hydratePostView(db, missionId, row);
+    const bytes = new TextEncoder().encode(view.body ?? view.preview).byteLength;
+    if (items.length > 0 && pageBytes + bytes > READ_PAGE_MAX_BYTES) break;
+    pageRows.push(row);
+    items.push(view);
+    pageBytes += bytes;
+  }
+  const hasMore = pageRows.length < visible.length;
   const through = hasMore ? pageRows[pageRows.length - 1]!.seq : head;
 
   // Advance member's filter-scoped cursor only across proven contiguous coverage

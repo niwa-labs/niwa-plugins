@@ -4,6 +4,9 @@ import type { SwarmActor } from "./acl.ts";
 import { listExternalVisibleMissions } from "./external.ts";
 import {
   DEFAULT_PAGE_LIMIT,
+  RETRIEVAL_POINTERS,
+  SNAPSHOT_PREVIEW_COMPACT,
+  SNAPSHOT_PREVIEW_FULL,
   MAX_PAGE_LIMIT,
   SwarmDeniedError,
   openBoardPath,
@@ -16,6 +19,7 @@ import type {
   DecisionView,
   EvidenceEntry,
   Goal,
+  MissionBudget,
   MissionRow,
   MissionState,
   WorkspaceMode,
@@ -40,6 +44,18 @@ import { buildThreadViews, toNodeView } from "./graph.ts";
 import { computeMetricsSnapshot } from "./metrics.ts";
 import { deriveAttentionItems } from "./monitor.ts";
 import { workspaceRefCount } from "./workspace.ts";
+
+/** Budget persisted on the mission policy (`small`/`medium`/`large`), when one was chosen at launch. */
+export function missionBudget(
+  mission: typeof swarmMissionsTable.$inferSelect,
+): MissionBudget | undefined {
+  try {
+    const b = (JSON.parse(mission.policy) as { budget?: unknown }).budget;
+    return b === "small" || b === "medium" || b === "large" ? b : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function buildMissionRow(
   db: PluginDb,
@@ -79,6 +95,7 @@ export function buildMissionRow(
     created: mission.created,
     rev: mission.rev,
     open_board: openBoardPath(mission.id),
+    ...(missionBudget(mission) === undefined ? {} : { budget: missionBudget(mission)! }),
   };
 }
 
@@ -135,7 +152,13 @@ export function listMissions(params: {
 }
 
 /** Build bounded `swarm.snapshot` overview for Studio & external clients (Section 3.9 & 4.2). */
-export function buildMissionSnapshot(db: PluginDb, missionId: string, now: number) {
+export function buildMissionSnapshot(
+  db: PluginDb,
+  missionId: string,
+  now: number,
+  detail: "compact" | "full" = "compact",
+) {
+  const cap = detail === "full" ? SNAPSHOT_PREVIEW_FULL : SNAPSHOT_PREVIEW_COMPACT;
   const mission = db.client
     .select()
     .from(swarmMissionsTable)
@@ -187,7 +210,7 @@ export function buildMissionSnapshot(db: PluginDb, missionId: string, now: numbe
     list.push(s.member);
     subsByCh.set(s.channel, list);
   }
-  const channelsPreview: ChannelView[] = chRows.slice(0, 16).map((c) => ({
+  const channelsPreview: ChannelView[] = chRows.slice(0, cap).map((c) => ({
     name: c.name,
     state: c.state as "active" | "archived",
     creator: c.creator,
@@ -202,7 +225,7 @@ export function buildMissionSnapshot(db: PluginDb, missionId: string, now: numbe
     .where(eq(swarmDecisionsTable.m, missionId))
     .orderBy(desc(swarmDecisionsTable.created))
     .all();
-  const decisionsPreview: DecisionView[] = decRows.slice(0, 12).map((d) => ({
+  const decisionsPreview: DecisionView[] = decRows.slice(0, cap).map((d) => ({
     id: d.id,
     request: d.request,
     node: d.node,
@@ -222,7 +245,7 @@ export function buildMissionSnapshot(db: PluginDb, missionId: string, now: numbe
     .from(swarmWorkspacesTable)
     .where(eq(swarmWorkspacesTable.m, missionId))
     .all();
-  const workspacesPreview: WorkspaceView[] = wsRows.slice(0, 16).map((w) => ({
+  const workspacesPreview: WorkspaceView[] = wsRows.slice(0, cap).map((w) => ({
     id: w.id,
     mode: w.mode as WorkspaceMode,
     base: w.base,
@@ -267,16 +290,17 @@ export function buildMissionSnapshot(db: PluginDb, missionId: string, now: numbe
       decisions: decRows.length,
     },
     metrics,
-    threadsPreview: allThreads.slice(0, 12),
-    attentionPreview: allAttention.slice(0, 12),
+    threadsPreview: allThreads.slice(0, cap),
+    attentionPreview: allAttention.slice(0, cap),
     channelsPreview,
     decisionsPreview,
     workspacesPreview,
     nextBySection: {
-      threads: allThreads.length > 12 ? "12" : null,
-      attention: allAttention.length > 12 ? "12" : null,
-      decisions: decRows.length > 12 ? "12" : null,
+      threads: allThreads.length > cap ? String(cap) : null,
+      attention: allAttention.length > cap ? String(cap) : null,
+      decisions: decRows.length > cap ? String(cap) : null,
     },
+    pointers: RETRIEVAL_POINTERS,
   };
 }
 

@@ -320,6 +320,17 @@ describe("Mandatory 3A area ownership, edit broker, build broker, helper bounds,
         registerBuiltinWorkflow: false,
         autoStartSupervisor: false,
         catalog: [
+          // Launch validates the coordinator model against the same approved catalog.
+          {
+            harness: "default",
+            model: "default",
+            displayName: "Default",
+            efforts: ["high"],
+            supportsMcp: true,
+            supportsResume: true,
+            supportsLiveSteer: false,
+            recommendedRoles: ["coordinator", "worker"],
+          },
           {
             harness: "h1",
             model: "model-a",

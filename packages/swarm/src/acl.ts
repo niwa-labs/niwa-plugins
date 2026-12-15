@@ -468,3 +468,38 @@ export function allowedExternalChannels(
   }
   return channels;
 }
+
+/** Reviewer identity as proven by the authenticated caller, never by a payload field. */
+export interface AuthenticatedReviewer {
+  readonly name: string;
+  /** Verified generation of the reviewing member; null for non-member principals (owner/host). */
+  readonly generation: number | null;
+}
+
+/**
+ * Derive the reviewer strictly from the authenticated actor. A `reviewer` field in a worker's
+ * payload is never an identity: if a member supplies one that differs from who they are, the call
+ * is denied; for every other caller the field is ignored.
+ */
+export function authenticatedReviewer(
+  actor: SwarmActor,
+  suppliedReviewer?: string,
+): AuthenticatedReviewer {
+  switch (actor.kind) {
+    case "member": {
+      if (suppliedReviewer !== undefined && suppliedReviewer !== actor.memberName) {
+        throw new SwarmDeniedError(
+          "reviewer-identity-mismatch",
+          `Reviewer is derived from the authenticated caller; "${suppliedReviewer}" does not match "${actor.memberName}"`,
+        );
+      }
+      return { name: actor.memberName, generation: actor.generation };
+    }
+    case "owner":
+    case "internal":
+    case "external":
+      return { name: actor.badge, generation: null };
+    case "supervisor":
+      throw new SwarmDeniedError("reviewer-not-authenticated", "The supervisor cannot act as a reviewer");
+  }
+}

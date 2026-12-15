@@ -79,7 +79,12 @@ export interface ModelSpec {
   readonly harness: string;
   readonly model: string;
   readonly effort?: string;
+  readonly sessionProfile?: string;
+  readonly vendor?: string;
+  readonly options?: Readonly<Record<string, unknown>>;
 }
+
+export type MissionBudget = "small" | "medium" | "large";
 
 export interface Goal {
   readonly title: string;
@@ -139,6 +144,7 @@ export interface MissionRow {
   readonly created: number;
   readonly rev: number;
   readonly open_board: string;
+  readonly budget?: MissionBudget;
 }
 
 export interface Page<T> {
@@ -414,6 +420,10 @@ export interface CatalogModel {
   readonly supportsResume: boolean;
   readonly supportsLiveSteer: boolean;
   readonly recommendedRoles: readonly MemberRole[];
+  readonly sessionProfile?: string;
+  readonly vendor?: string;
+  readonly options?: Readonly<Record<string, unknown>>;
+  readonly budgets?: readonly MissionBudget[];
 }
 
 export interface PresetView {
@@ -428,6 +438,7 @@ export interface PresetView {
   readonly coordinatorModel?: ModelSpec;
   readonly allowedModels?: readonly string[];
   readonly buildProfileId?: string | null;
+  readonly budget?: MissionBudget;
 }
 
 export interface PreflightResult {

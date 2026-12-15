@@ -82,6 +82,7 @@ import {
   MAX_PAGE_LIMIT,
   MONITOR_TICK_MS,
   SUPERVISOR_ROTATE_BYTES,
+  RETRIEVAL_POINTERS,
   SUPERVISOR_ROTATE_COMMANDS,
   SWARM_BUILTIN_WORKFLOW_NAME,
   SwarmDeniedError,
@@ -93,6 +94,7 @@ import type {
   CatalogModel,
   Goal,
   GoalInput,
+  MissionBudget,
   MissionState,
   ModelSpec,
   PresetView,
@@ -132,6 +134,7 @@ import {
   listMissions,
   listReelView,
   listThreadDetail,
+  missionBudget,
 } from "./mission-list.ts";
 import { runDeterministicMonitorTickInTx } from "./monitor.ts";
 import { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
@@ -145,12 +148,16 @@ import {
   SwarmStateChanged,
 } from "./records.ts";
 import {
+  BUDGET_MAX_LIVE_MEMBERS,
   DEFAULT_MISSION_POLICY,
   addMembersInTx,
   commitGenerationSwitchInTx,
+  filterCatalogByBudget,
+  modelAllowedByPolicy,
   finalizeKillInTx,
   requestKillInTx,
   requestModelSwitchInTx,
+  resolveApprovedModel,
 } from "./roster.ts";
 import type { MissionPolicy } from "./roster.ts";
 import { captureDirectoryManifest, createWorkspaceInTx } from "./workspace.ts";
@@ -396,7 +403,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         try {
           const listed = await ctx.step(harnessList, { limit: 100 });
           if (listed.items.length > 0) {
-            return listed.items.map((h) => ({
+            const fromHost: CatalogModel[] = listed.items.map((h) => ({
               harness: String(h.name),
               model: h.model ?? "default",
               displayName: `${String(h.name)}${h.model ? ` (${h.model})` : ""}`,
@@ -406,6 +413,10 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               supportsLiveSteer: false,
               recommendedRoles: ["coordinator", "worker", "verifier"] as const,
             }));
+            // The host-default sentinel (built-in coordinator model) stays approved so inherited
+            // models keep passing the same catalog gate.
+            const hasDefault = fromHost.some((c) => c.harness === "default" && c.model === "default");
+            return hasDefault ? fromHost : [...fromHost, ...DEFAULT_CATALOG];
           }
         } catch {
           // Fallback to static default catalog when harness.list is absent in unit tests
@@ -515,6 +526,20 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             if (models.length === 0) {
               blocking.push("No approved models available in catalog");
             }
+            // Same approved-catalog gate as `swarm.launch`: the preset coordinator model must be approved.
+            if (preset !== undefined) {
+              try {
+                resolveApprovedModel(
+                  models,
+                  preset.coordinatorModel ??
+                    preset.policy.coordinatorModel ??
+                    DEFAULT_MISSION_POLICY.coordinatorModel,
+                );
+              } catch (err) {
+                blocking.push(err instanceof Error ? err.message : String(err));
+              }
+            }
+            const budget = input.budget ?? preset?.budget;
 
             return {
               resolved: {
@@ -533,7 +558,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 "git.worktree.unpin",
                 "swarm.*",
               ],
-              models,
+              models: filterCatalogByBudget(models, budget),
               buildProfile: buildProfileSummary,
               risks,
               blocking,
@@ -553,6 +578,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               goal: input.goal ?? null,
               goalRef: input.goalRef ?? null,
               policyRev: input.policyRev ?? null,
+              budget: input.budget ?? null,
             });
 
             // Idempotency deduplication by (principal, key) BEFORE any side effects
@@ -638,12 +664,27 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               resolvedGoal = normalizeGoal(input.goal, preset.defaultGoal);
             }
 
-            const policy: MissionPolicy = {
+            const budget: MissionBudget | undefined = input.budget ?? preset.budget;
+            const basePolicy: MissionPolicy = {
               ...DEFAULT_MISSION_POLICY,
               ...preset.policy,
               ...(preset.coordinatorModel ? { coordinatorModel: preset.coordinatorModel } : {}),
               ...(preset.allowedModels ? { allowedModels: preset.allowedModels } : {}),
               ...(preset.buildProfileId !== undefined ? { buildProfileId: preset.buildProfileId } : {}),
+            };
+            // Same approved-catalog gate as swarm.add / swarm.model; fails before any side effect.
+            const launchCatalog = await loadCatalog(ctx);
+            const coordinatorModel = resolveApprovedModel(launchCatalog, basePolicy.coordinatorModel);
+            const policy: MissionPolicy = {
+              ...basePolicy,
+              coordinatorModel,
+              ...(budget === undefined
+                ? {}
+                : {
+                    budget,
+                    // The budget sets the default concurrency cap; a preset may only lower it.
+                    maxLiveMembers: Math.min(basePolicy.maxLiveMembers, BUDGET_MAX_LIVE_MEMBERS[budget]),
+                  }),
             };
             const policyJson = JSON.stringify(policy);
             const policyHash = sha256Hex(policyJson);
@@ -942,7 +983,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           recovery: "repeat",
           run(input, ctx) {
             const { db, missionId } = resolveAndAuthorize(ctx, "snapshot", { mission: input.mission });
-            return buildMissionSnapshot(db, missionId, now());
+            return buildMissionSnapshot(db, missionId, now(), input.detail ?? "compact");
           },
         }),
 
@@ -1252,26 +1293,23 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           recovery: "repeat",
           async run(input, ctx) {
             const { db, missionId } = resolveAndAuthorize(ctx, "models", { mission: input.mission });
+            // Items are always drawn from the same approved catalog that add/model/launch enforce.
             const catalog = await loadCatalog(ctx);
-            if (missionId && input.all !== true) {
-              const m = db.client
-                .select()
-                .from(swarmMissionsTable)
-                .where(eq(swarmMissionsTable.id, missionId))
-                .get();
-              if (m !== undefined) {
-                const pol = JSON.parse(m.policy) as Partial<MissionPolicy>;
-                if (pol.allowedModels && pol.allowedModels.length > 0) {
-                  const allowed = new Set(pol.allowedModels);
-                  return {
-                    items: catalog.filter(
-                      (c) => allowed.has(c.model) || allowed.has(`${c.harness}:${c.model}`),
-                    ),
-                  };
-                }
-              }
-            }
-            return { items: catalog };
+            const m = missionId
+              ? db.client.select().from(swarmMissionsTable).where(eq(swarmMissionsTable.id, missionId)).get()
+              : undefined;
+            if (m === undefined) return { items: catalog };
+            const pol = JSON.parse(m.policy) as Partial<MissionPolicy>;
+            const budget = missionBudget(m);
+            const meta = {
+              ...(budget === undefined ? {} : { budget }),
+              ...(pol.maxLiveMembers === undefined ? {} : { maxLiveMembers: pol.maxLiveMembers }),
+            };
+            if (input.all === true) return { items: catalog, ...meta };
+            const allowed = catalog.filter((c) => modelAllowedByPolicy(pol.allowedModels, c));
+            // The budget only hints the recommended profiles; never hide every allowed model.
+            const hinted = filterCatalogByBudget(allowed, budget);
+            return { items: hinted.length > 0 ? hinted : allowed, ...meta };
           },
         }),
 
@@ -1309,6 +1347,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 asOf: at,
                 rev: mission.rev,
               },
+              // Status stays compact; fetch bodies and details through these explicit pointers.
+              pointers: RETRIEVAL_POINTERS,
             };
           },
         }),
@@ -1319,7 +1359,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           recovery: "repeat-with-key",
           async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "add", { mission: input.mission });
-            const catalog = options.catalog !== undefined ? options.catalog : undefined;
+            const catalog = await loadCatalog(ctx);
             return db.transaction((tx) =>
               addMembersInTx({
                 tx,
@@ -1350,8 +1390,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmModel, {
           effect: "write",
           recovery: "repeat-with-key",
-          run(input, ctx) {
+          async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "model", { mission: input.mission });
+            const catalog = await loadCatalog(ctx);
             return db.transaction((tx) =>
               requestModelSwitchInTx({
                 tx,
@@ -1364,7 +1405,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 expectedGen: input.expectedGen,
                 to: input.to,
                 allowLossy: input.allowLossy,
-                catalog: options.catalog,
+                catalog,
                 now: now(),
               }),
             );
@@ -1457,7 +1498,12 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               db,
               missionId,
               actor,
-              since: input.since,
+              // `next` pages are continuation cursors; an explicit `since` wins over `cursor`.
+              since:
+                input.since ??
+                (input.cursor !== undefined && /^\d+$/.test(input.cursor)
+                  ? Number(input.cursor)
+                  : undefined),
               limit: input.limit,
               seqs: input.seqs,
               channel: input.channel,

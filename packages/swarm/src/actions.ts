@@ -21,6 +21,7 @@ import {
   MemberViewSchema,
   MetricsSnapshotSchema,
   MissionIdSchema,
+  MissionBudgetSchema,
   MissionRowSchema,
   MissionStateSchema,
   ModelSpecSchema,
@@ -56,6 +57,7 @@ export const swarmPreflight = actionRef("swarm.preflight", {
   input: z.strictObject({
     rootPin: RootPinSchema,
     profile: z.string().min(1).max(128).optional(),
+    budget: MissionBudgetSchema.optional(),
   }),
   output: z.strictObject({
     resolved: z.strictObject({
@@ -89,6 +91,7 @@ export const swarmLaunch = actionRef("swarm.launch", {
       goal: GoalInputSchema.optional(),
       goalRef: z.string().min(1).max(256).optional(),
       policyRev: z.number().int().positive().optional(),
+      budget: MissionBudgetSchema.optional(),
       key: IdempotencyKeySchema,
     })
     .refine((v) => !(v.goal !== undefined && v.goalRef !== undefined), {
@@ -125,6 +128,7 @@ export const swarmSnapshot = actionRef("swarm.snapshot", {
   description: "Fetch a bounded overview snapshot for a Swarm mission with section revisions and journal watermark.",
   input: z.strictObject({
     mission: MissionIdSchema,
+    detail: z.enum(["compact", "full"]).optional(),
   }),
   output: MissionRowSchema.extend({
     goal: GoalSchema,
@@ -151,6 +155,7 @@ export const swarmSnapshot = actionRef("swarm.snapshot", {
     decisionsPreview: z.array(DecisionViewSchema),
     workspacesPreview: z.array(WorkspaceViewSchema),
     nextBySection: z.record(z.string(), z.string().nullable()),
+    pointers: z.record(z.string(), z.string()).optional(),
   }),
 });
 
@@ -267,6 +272,8 @@ export const swarmModels = actionRef("swarm.models", {
   }),
   output: z.strictObject({
     items: z.array(CatalogModelSchema),
+    budget: MissionBudgetSchema.optional(),
+    maxLiveMembers: z.number().int().positive().optional(),
   }),
 });
 
@@ -282,6 +289,7 @@ export const swarmStatus = actionRef("swarm.status", {
     run: z.string().min(1).max(128).nullable().optional(),
     boardSeq: z.number().int().nonnegative(),
     roster: pageSchema(MemberViewSchema),
+    pointers: z.record(z.string(), z.string()).optional(),
   }),
 });
 

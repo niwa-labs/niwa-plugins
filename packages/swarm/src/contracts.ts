@@ -9,6 +9,20 @@ export const DEFAULT_PAGE_LIMIT = 32;
 export const MAX_PAGE_LIMIT = 100;
 export const WAKE_BUNDLE_MAX_POSTS = 16;
 export const WAKE_BUNDLE_MAX_BYTES = 12 * 1024;
+/** Inline-byte budget of one sequential `swarm.read` page (the cursor only advances over returned posts). */
+export const READ_PAGE_MAX_BYTES = 48 * 1024;
+
+/** Preview sizes of `swarm.snapshot`: compact by default, full only on explicit `detail: "full"`. */
+export const SNAPSHOT_PREVIEW_COMPACT = 4;
+export const SNAPSHOT_PREVIEW_FULL = 12;
+
+/** Where to fetch what the compact `swarm.status` / `swarm.snapshot` views leave out. */
+export const RETRIEVAL_POINTERS: Readonly<Record<string, string>> = {
+  board: "swarm.read",
+  threads: "swarm.thread",
+  artifacts: "swarm.artifact.read",
+  plan: "swarm.plan.get",
+};
 export const SUPERVISOR_ROTATE_COMMANDS = 512;
 export const SUPERVISOR_ROTATE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_WAIT_TIMEOUT_MS = 20_000;
@@ -196,8 +210,17 @@ export const ModelSpecSchema = z.strictObject({
   harness: z.string().min(1).max(128),
   model: z.string().min(1).max(128),
   effort: z.string().min(1).max(64).optional(),
+  /** Host session profile forwarded as `profile` on `session.start`. */
+  sessionProfile: z.string().min(1).max(128).optional(),
+  /** Explicit model vendor/generation (used for strict reviewer independence). */
+  vendor: z.string().min(1).max(64).optional(),
+  /** Harness-kind options block, e.g. `{ ncode: { mode, prompt } }` or `{ pi: {...} }`. */
+  options: z.record(z.string().min(1).max(64), z.unknown()).optional(),
 });
 export type ModelSpec = z.infer<typeof ModelSpecSchema>;
+
+export const MissionBudgetSchema = z.enum(["small", "medium", "large"]);
+export type MissionBudget = z.infer<typeof MissionBudgetSchema>;
 
 export const GoalSchema = z.strictObject({
   title: z.string().min(1).max(160),
@@ -269,6 +292,7 @@ export const MissionRowSchema = z.strictObject({
   created: z.number().int().nonnegative(),
   rev: z.number().int().nonnegative(),
   open_board: z.string().min(1).max(512),
+  budget: MissionBudgetSchema.optional(),
 });
 export type MissionRow = z.infer<typeof MissionRowSchema>;
 
@@ -576,6 +600,11 @@ export const CatalogModelSchema = z.strictObject({
   supportsResume: z.boolean(),
   supportsLiveSteer: z.boolean(),
   recommendedRoles: z.array(MemberRoleSchema),
+  sessionProfile: z.string().min(1).max(128).optional(),
+  vendor: z.string().min(1).max(64).optional(),
+  options: z.record(z.string().min(1).max(64), z.unknown()).optional(),
+  /** Budgets this model is recommended for (hint only; absent means all budgets). */
+  budgets: z.array(MissionBudgetSchema).optional(),
 });
 export type CatalogModel = z.infer<typeof CatalogModelSchema>;
 
@@ -591,6 +620,7 @@ export const PresetViewSchema = z.strictObject({
   coordinatorModel: ModelSpecSchema.optional(),
   allowedModels: z.array(z.string()).optional(),
   buildProfileId: z.string().min(1).max(128).nullable().optional(),
+  budget: MissionBudgetSchema.optional(),
 });
 export type PresetView = z.infer<typeof PresetViewSchema>;
 

@@ -1,6 +1,7 @@
 import { and, asc, eq, isNull } from "drizzle-orm";
 import type { PluginDb } from "@niwa-labs/plugin";
-import type { SwarmActor } from "./acl.ts";
+import { authenticatedReviewer } from "./acl.ts";
+import type { AuthenticatedReviewer, SwarmActor } from "./acl.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
 import { SwarmDeniedError, SwarmDomainError } from "./contracts.ts";
 import type {
@@ -17,6 +18,7 @@ import type {
 } from "./contracts.ts";
 import {
   swarmEdgesTable,
+  swarmGenerationsTable,
   swarmMembersTable,
   swarmMissionsTable,
   swarmNodesTable,
@@ -67,15 +69,33 @@ export function hasCycle(
   return visited !== nodes.size;
 }
 
-function modelFamilyOf(modelId: string): string {
-  const lower = modelId.toLowerCase();
-  if (lower.includes("claude") || lower.includes("opus") || lower.includes("sonnet") || lower.includes("haiku")) return "claude";
-  if (lower.includes("gemini") || lower.includes("neon") || lower.includes("carbon") || lower.includes("hydrogen")) return "gemini";
-  if (lower.includes("gpt") || lower.includes("codex") || lower.includes("o1") || lower.includes("o3") || lower.includes("o4")) return "openai";
-  if (lower.includes("deepseek")) return "deepseek";
-  if (lower.includes("grok")) return "grok";
-  if (lower.includes("minimax")) return "minimax";
-  return lower.split(/[/:_-]/)[0] ?? lower;
+/** Explicit `vendor` of a member's generation (current when `gen` is null); never inferred from model names. */
+function generationVendor(
+  tx: SwarmTx,
+  missionId: string,
+  member: string,
+  gen: number | null,
+): { found: boolean; vendor: string | undefined; model: string } {
+  const memberRow = tx
+    .select()
+    .from(swarmMembersTable)
+    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, member)))
+    .get();
+  if (memberRow === undefined) return { found: false, vendor: undefined, model: "unknown" };
+  const row = tx
+    .select()
+    .from(swarmGenerationsTable)
+    .where(
+      and(
+        eq(swarmGenerationsTable.m, missionId),
+        eq(swarmGenerationsTable.member, memberRow.id),
+        gen === null ? eq(swarmGenerationsTable.isCurrent, 1) : eq(swarmGenerationsTable.gen, gen),
+      ),
+    )
+    .get();
+  if (row === undefined) return { found: false, vendor: undefined, model: "unknown" };
+  const spec = JSON.parse(row.model) as { model?: string; vendor?: string };
+  return { found: true, vendor: spec.vendor?.trim().toLowerCase(), model: spec.model ?? "unknown" };
 }
 
 /** Validate independent review gate: writer != reviewer, matching candidate & reviewed digests, optional distinct model families. */
@@ -84,12 +104,14 @@ export function assertIndependentReviewGate(params: {
   missionId: string;
   policy: MissionPolicy;
   node: typeof swarmNodesTable.$inferSelect;
-  reviewer: string;
+  /** Authenticated reviewer (see `authenticatedReviewer`); never a payload-supplied name. */
+  reviewer: AuthenticatedReviewer;
   candidateDigest: string;
   reviewedDigest: string;
   evidenceRefs: readonly string[];
 }): void {
-  const { tx, missionId, policy, node, reviewer, candidateDigest, reviewedDigest, evidenceRefs } = params;
+  const { tx, missionId, policy, node, candidateDigest, reviewedDigest, evidenceRefs } = params;
+  const reviewer = params.reviewer.name;
   if (candidateDigest !== reviewedDigest) {
     throw new SwarmDomainError({
       status: "conflict",
@@ -119,24 +141,28 @@ export function assertIndependentReviewGate(params: {
     });
   }
   if (policy.requireDistinctModelFamilyForReview && node.owner !== null) {
-    const writerRow = tx
-      .select()
-      .from(swarmMembersTable)
-      .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, node.owner)))
-      .get();
-    const reviewerRow = tx
-      .select()
-      .from(swarmMembersTable)
-      .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, reviewer)))
-      .get();
-    if (writerRow !== undefined && reviewerRow !== undefined) {
-      const wm = JSON.parse(writerRow.model) as { model: string };
-      const rm = JSON.parse(reviewerRow.model) as { model: string };
-      if (modelFamilyOf(wm.model) === modelFamilyOf(rm.model)) {
+    const reviewerIsMember =
+      tx
+        .select()
+        .from(swarmMembersTable)
+        .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, reviewer)))
+        .get() !== undefined;
+    // Non-member reviewers (the human owner) have no model vendor to collide with.
+    if (reviewerIsMember) {
+      const author = generationVendor(tx, missionId, node.owner, null);
+      const verified = generationVendor(tx, missionId, reviewer, params.reviewer.generation);
+      if (!author.found || !verified.found || author.vendor === undefined || verified.vendor === undefined) {
+        throw new SwarmDomainError({
+          status: "blocked",
+          code: "review-vendor-unverifiable",
+          message: `Mission policy requires distinct model vendors; both writer "${node.owner}" and reviewer "${reviewer}" generations need an explicit vendor`,
+        });
+      }
+      if (author.vendor === verified.vendor) {
         throw new SwarmDomainError({
           status: "blocked",
           code: "same-model-family-review",
-          message: `Mission policy requires distinct model families for writer (${wm.model}) and reviewer (${rm.model})`,
+          message: `Mission policy requires distinct model vendors for writer (${author.model}) and reviewer (${verified.model})`,
         });
       }
     }
@@ -631,12 +657,13 @@ export function applyPlanPatchInTx(params: {
 
       case "accept": {
         const node = requireNodeInTx(tx, missionId, op.node, op.expectedRev);
+        const reviewer = authenticatedReviewer(actor, op.reviewer);
         assertIndependentReviewGate({
           tx,
           missionId,
           policy,
           node,
-          reviewer: op.reviewer,
+          reviewer,
           candidateDigest: op.candidateDigest,
           reviewedDigest: op.reviewedDigest,
           evidenceRefs: op.evidenceRefs,
@@ -647,14 +674,14 @@ export function applyPlanPatchInTx(params: {
             kind: "acceptance",
             ref,
             digest: op.reviewedDigest,
-            by: op.reviewer,
+            by: reviewer.name,
             at: now,
           });
         }
         tx.update(swarmNodesTable)
           .set({
             state: "accepted",
-            reviewer: op.reviewer,
+            reviewer: reviewer.name,
             digest: op.reviewedDigest,
             evidence: JSON.stringify(ev),
             rev: node.rev + 1,
@@ -768,10 +795,11 @@ export function reportWorkInTx(params: {
     }
   }
 
+  // Reviewer identity comes from the authenticated caller only; a payload `reviewer` is never trusted.
+  const reviewer = state === "accepted" ? authenticatedReviewer(actor, params.reviewer) : null;
+
   // Enforce independent review gate on acceptance!
-  if (state === "accepted") {
-    const reviewer =
-      params.reviewer ?? (actor.kind === "member" ? actor.memberName : actor.badge);
+  if (reviewer !== null) {
     const candidateDigest = node.digest ?? params.digest;
     const reviewedDigest = params.digest ?? node.digest;
     if (!candidateDigest || !reviewedDigest) {
@@ -818,8 +846,8 @@ export function reportWorkInTx(params: {
       state,
       ...(params.digest !== undefined ? { digest: params.digest } : {}),
       ...(params.waitingOn !== undefined ? { waits: JSON.stringify(params.waitingOn) } : {}),
-      ...(state === "accepted"
-        ? { reviewer: params.reviewer ?? (actor.kind === "member" ? actor.memberName : actor.badge) }
+      ...(reviewer !== null
+        ? { reviewer: reviewer.name }
         : {}),
       creditedRounds: nextCredited,
       evidence: JSON.stringify(evidence),
@@ -865,7 +893,7 @@ export function reportWorkInTx(params: {
         creditedRounds: 0,
         state: "ready",
         required: node.required,
-        owner: params.reviewer ?? (actor.kind === "member" && actor.memberName !== node.owner ? actor.memberName : null),
+        owner: actor.kind === "member" && actor.memberName !== node.owner ? actor.memberName : null,
         reviewer: null,
         paths: "[]",
         criteria: node.criteria,

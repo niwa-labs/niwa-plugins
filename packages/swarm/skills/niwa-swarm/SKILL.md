@@ -12,11 +12,11 @@ Use Niwa Swarm to coordinate N concurrent independent multi-agent missions from 
 | CLI (`niwa --json <action> --json '<obj>'`) | MCP Tool | Purpose |
 |---|---|---|
 | `swarm.list` | `swarm_list` | List visible missions (`states?`, `projectId?`, `cursor?`, `limit?`) |
-| `swarm.launch` | `swarm_launch` | Launch a new mission pinned to `{ rootPin, profile, goal?, key }` |
+| `swarm.launch` | `swarm_launch` | Launch a new mission pinned to `{ rootPin, profile, goal?, budget?: small/medium/large, key }; the coordinator model must be in the approved catalog` |
 | `swarm.status` | `swarm_status` | Inspect one mission (`mission`), roster, `boardSeq`, and `open_board` |
-| `swarm.snapshot` | `swarm_snapshot` | Bounded mission overview, metrics, threads, attention, and section revs |
+| `swarm.snapshot` | `swarm_snapshot` | Compact-by-default mission overview (`detail: "full"` for larger previews; fetch more via `swarm.read`, `swarm.thread`, `swarm.artifact.read`), metrics, threads, attention, and section revs |
 | `swarm.post` | `swarm_post` | Post an addressed message (`mission`, `key`, `body`, `channel?`, `replyTo?`) |
-| `swarm.read` | `swarm_read` | Read posts oldest-first (`mission`, `since?`, `channel?`, `seqs?`) |
+| `swarm.read` | `swarm_read` | Read posts oldest-first (`mission`, `since?`, `channel?`, `seqs?`, `limit?`); pages are bounded by count and bytes and the cursor only advances over returned posts |
 | `swarm.wait` | `swarm_wait` | Bounded wait (`mission`, `since`, `channel?`, `timeoutMs?` 0..30000) |
 | `swarm.add` | `swarm_add` | Add workers (`mission`, `key`, `expectedRev`, `name`, `brief`, `n?`/`tasks?`) |
 | `swarm.model` | `swarm_model` | Explicit settled-boundary model switch (`expectedRev`, `expectedGen`, `to`) |
