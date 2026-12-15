@@ -175,19 +175,25 @@ export default workflow(
                 }
 
                 // Idle-open persistent isolated session (prompt: "", context: "isolated", persistent: true)
+                // `session.start` forbids combining `profile` with `model` or `effort`; use `profile`
+                // whenever the catalog specifies one and no explicit effort override is requested.
+                const useProfile = p.model.sessionProfile !== undefined && p.model.effort === undefined;
                 const started = (await niwa.call(
                   "session.start",
                   {
                     // Harness-kind option blocks come first so they can never override core fields.
                     ...(p.model.options ?? {}),
-                    harness: p.model.harness,
+                    ...(useProfile
+                      ? { profile: p.model.sessionProfile }
+                      : {
+                          harness: p.model.harness,
+                          model: p.model.model,
+                          ...(p.model.effort ? { effort: p.model.effort } : {}),
+                        }),
                     prompt: "",
                     context: "isolated",
                     mode: "auto",
                     persistent: true,
-                    model: p.model.model,
-                    ...(p.model.effort ? { effort: p.model.effort } : {}),
-                    ...(p.model.sessionProfile ? { profile: p.model.sessionProfile } : {}),
                     ...(cwd ? { cwd } : {}),
                     ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
                     operation: p.startKey,
@@ -287,19 +293,23 @@ export default workflow(
                   cwd?: string;
                   visibleActions?: string[];
                 };
+                const useProfile = p.to.sessionProfile !== undefined && p.to.effort === undefined;
                 const started = (await niwa.call(
                   "session.start",
                   {
                     // Harness-kind option blocks come first so they can never override core fields.
                     ...(p.to.options ?? {}),
-                    harness: p.to.harness,
+                    ...(useProfile
+                      ? { profile: p.to.sessionProfile }
+                      : {
+                          harness: p.to.harness,
+                          model: p.to.model,
+                          ...(p.to.effort ? { effort: p.to.effort } : {}),
+                        }),
                     prompt: "",
                     context: "isolated",
                     mode: "auto",
                     persistent: true,
-                    model: p.to.model,
-                    ...(p.to.effort ? { effort: p.to.effort } : {}),
-                    ...(p.to.sessionProfile ? { profile: p.to.sessionProfile } : {}),
                     ...(p.cwd ? { cwd: p.cwd } : {}),
                     ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
                     operation: p.startKey,
