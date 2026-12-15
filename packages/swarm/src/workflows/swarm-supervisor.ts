@@ -58,6 +58,7 @@ export default workflow(
     }),
     uses: [
       "niwa.records.read",
+      "box.harness",
       "session.start",
       "session.turn-submit",
       "session.operation.get",
@@ -164,7 +165,7 @@ export default workflow(
                   treeId = wt.id;
                 }
 
-                // Idle-open persistent isolated session (prompt: "", context: "isolated")
+                // Idle-open persistent isolated session (prompt: "", context: "isolated", persistent: true)
                 const started = (await niwa.call(
                   "session.start",
                   {
@@ -172,6 +173,7 @@ export default workflow(
                     prompt: "",
                     context: "isolated",
                     mode: "auto",
+                    persistent: true,
                     model: p.model.model,
                     ...(p.model.effort ? { effort: p.model.effort } : {}),
                     ...(cwd ? { cwd } : {}),
@@ -280,6 +282,7 @@ export default workflow(
                     prompt: "",
                     context: "isolated",
                     mode: "auto",
+                    persistent: true,
                     model: p.to.model,
                     ...(p.to.effort ? { effort: p.to.effort } : {}),
                     ...(p.cwd ? { cwd: p.cwd } : {}),
