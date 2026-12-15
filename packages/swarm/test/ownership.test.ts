@@ -372,6 +372,11 @@ describe("Mandatory 3A area ownership, edit broker, build broker, helper bounds,
       // Supervisor drains & acks provision command to bind session + mark
       const dProv = await host.call(swarmDrain, { mission, epoch: 1, limit: 16 });
       const provCmd = dProv.commands.find((c) => c.id === addedLead.commands[0])!;
+      expect(provCmd.payload.repo).toBe(home.path);
+      expect(provCmd.payload.base).toBe("main");
+      expect(provCmd.payload.cwd).toBe(home.path);
+      expect(Array.isArray(provCmd.payload.visibleActions)).toBe(true);
+      expect(provCmd.payload.visibleActions).toContain("swarm.post");
       await host.call(swarmAck, {
         mission,
         epoch: 1,
@@ -425,6 +430,11 @@ describe("Mandatory 3A area ownership, edit broker, build broker, helper bounds,
         });
         const drained = await host.call(swarmDrain, { mission, epoch: 1, limit: 16 });
         const swCmd = drained.commands.find((c) => c.id === swAck.command)!;
+        expect(swCmd.payload.startKey).toBeTypeOf("string");
+        expect(swCmd.payload.oldSession).toBe("s-lead-g1");
+        expect(swCmd.payload.cwd).toBe(home.path);
+        expect(Array.isArray(swCmd.payload.visibleActions)).toBe(true);
+        expect(swCmd.payload.visibleActions).toContain("swarm.post");
         await host.call(swarmAck, {
           mission,
           epoch: 1,

@@ -88,6 +88,40 @@ export function memberDepth(
 /**
  * Add single worker, homogeneous group (`n`), or sharded workers (`tasks[]`) to a Swarm mission (Section 3.3).
  */
+const WORKER_VISIBLE_ACTIONS: readonly string[] = [
+  "swarm.status",
+  "swarm.snapshot",
+  "swarm.read",
+  "swarm.post",
+  "swarm.wait",
+  "swarm.thread",
+  "swarm.models",
+  "swarm.plan.get",
+  "swarm.work.claim",
+  "swarm.work.report",
+  "swarm.decision.propose",
+  "swarm.artifact.read",
+  "swarm.artifact.write",
+  "swarm.edit",
+];
+
+const COORDINATOR_EXTRA_ACTIONS: readonly string[] = [
+  "swarm.add",
+  "swarm.model",
+  "swarm.kill",
+  "swarm.plan.patch",
+  "swarm.decision.decide",
+  "swarm.build",
+  "swarm.land",
+  "swarm.finish",
+];
+
+export function visibleActionsForRole(role: MemberRole): string[] {
+  return role === "coordinator"
+    ? [...WORKER_VISIBLE_ACTIONS, ...COORDINATOR_EXTRA_ACTIONS]
+    : [...WORKER_VISIBLE_ACTIONS];
+}
+
 export function addMembersInTx(params: {
   tx: SwarmTx;
   artifacts: SwarmArtifactRegistry;
@@ -607,6 +641,15 @@ export function addMembersInTx(params: {
       }
     }
 
+    const memberWorkspaceRow =
+      memberWorkspaceId === rootWorkspace.id
+        ? rootWorkspace
+        : tx
+            .select()
+            .from(swarmWorkspacesTable)
+            .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, memberWorkspaceId)))
+            .get();
+
     // Enqueue provision command for supervisor
     const cmd = enqueueCommandInTx({
       tx,
@@ -624,6 +667,11 @@ export function addMembersInTx(params: {
         model: chosenModel,
         workspaceId: memberWorkspaceId,
         workspaceMode,
+        repo: rootWorkspace.pathRef,
+        base: rootWorkspace.base,
+        cwd: memberWorkspaceRow?.pathRef ?? rootWorkspace.pathRef,
+        ...(memberWorkspaceRow?.holder ? { holder: memberWorkspaceRow.holder } : {}),
+        visibleActions: visibleActionsForRole(role),
         briefSeq: briefPost.seq,
         briefText: target.briefText,
         startKey,
@@ -786,6 +834,25 @@ export function requestModelSwitchInTx(params: {
     });
   }
 
+  const currentGen = tx
+    .select()
+    .from(swarmGenerationsTable)
+    .where(
+      and(
+        eq(swarmGenerationsTable.m, missionId),
+        eq(swarmGenerationsTable.member, member.id),
+        eq(swarmGenerationsTable.gen, member.gen),
+      ),
+    )
+    .get();
+  const memberWorkspace = tx
+    .select()
+    .from(swarmWorkspacesTable)
+    .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, member.workspace)))
+    .get();
+  const nextGen = member.gen + 1;
+  const nextStartKey = `${missionId}:${member.id}:g${nextGen}`;
+
   const cmd = enqueueCommandInTx({
     tx,
     artifacts,
@@ -800,7 +867,11 @@ export function requestModelSwitchInTx(params: {
       memberId: member.id,
       memberName: member.name,
       fromGen: member.gen,
-      toGen: member.gen + 1,
+      toGen: nextGen,
+      startKey: nextStartKey,
+      ...(currentGen?.session ? { oldSession: currentGen.session } : {}),
+      ...(memberWorkspace?.pathRef ? { cwd: memberWorkspace.pathRef } : {}),
+      visibleActions: visibleActionsForRole(member.role as MemberRole),
       to,
       allowLossy: allowLossy === true,
       deferredUntilIdle: isSelfWorking,

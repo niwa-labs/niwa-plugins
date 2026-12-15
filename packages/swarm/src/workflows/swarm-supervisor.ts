@@ -76,6 +76,28 @@ export default workflow(
       "swarm.ack",
       "swarm.checkpoint",
       "swarm.tick",
+      "swarm.status",
+      "swarm.snapshot",
+      "swarm.read",
+      "swarm.post",
+      "swarm.wait",
+      "swarm.thread",
+      "swarm.models",
+      "swarm.plan.get",
+      "swarm.plan.patch",
+      "swarm.work.claim",
+      "swarm.work.report",
+      "swarm.decision.propose",
+      "swarm.decision.decide",
+      "swarm.artifact.read",
+      "swarm.artifact.write",
+      "swarm.edit",
+      "swarm.add",
+      "swarm.model",
+      "swarm.kill",
+      "swarm.build",
+      "swarm.land",
+      "swarm.finish",
     ],
   },
   async (input, niwa) => {
@@ -133,7 +155,7 @@ export default workflow(
                     {
                       repo: p.repo,
                       ...(p.base ? { base: p.base } : {}),
-                      description: `swarm ${mission} ${p.memberName}`,
+                      description: `swarm ${mission} ${p.memberName}`.slice(0, 60),
                       includeSandbox: true,
                       ...(p.holder ? { holder: p.holder } : {}),
                     },
@@ -150,6 +172,7 @@ export default workflow(
                     harness: p.model.harness,
                     prompt: "",
                     context: "isolated",
+                    mode: "auto",
                     model: p.model.model,
                     ...(p.model.effort ? { effort: p.model.effort } : {}),
                     ...(cwd ? { cwd } : {}),
@@ -159,13 +182,21 @@ export default workflow(
                   { key: `${baseKey}-start` },
                 )) as { session: string; mark?: string };
 
+                const memberPrompt = [
+                  `[Niwa Swarm] mission=${mission} member=@${p.memberName} role=${p.role}${cwd ? ` cwd=${cwd}` : ""}`,
+                  `Use Niwa MCP \`swarm.post\` (mission="${mission}", unique key, body starting with "@coordinator") to report progress, blockers, and final results (branch name, commit SHA, checks run).`,
+                  `Read board updates via \`swarm.read\` and park via \`swarm.wait\` if waiting on others.`,
+                  "",
+                  p.briefText,
+                ].join("\n");
+
                 // Submit initial brief via non-blocking session.turn-submit (zero Swarm retry logic!)
                 const submitted = (await niwa.call(
                   "session.turn-submit",
                   {
                     session: started.session,
                     operation: `${cmd.operationKey}:brief`,
-                    message: p.briefText,
+                    message: memberPrompt,
                   },
                   { key: `${baseKey}-submit` },
                 )) as { handle: { session: string; operation: string; turn?: number } };
@@ -248,6 +279,7 @@ export default workflow(
                     harness: p.to.harness,
                     prompt: "",
                     context: "isolated",
+                    mode: "auto",
                     model: p.to.model,
                     ...(p.to.effort ? { effort: p.to.effort } : {}),
                     ...(p.cwd ? { cwd: p.cwd } : {}),
