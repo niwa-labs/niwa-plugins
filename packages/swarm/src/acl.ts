@@ -1,4 +1,5 @@
 import { and, eq, or } from "drizzle-orm";
+import { runIdOfPrincipal } from "@niwa-labs/core";
 import type { Caller } from "@niwa-labs/core";
 import type { PluginDb } from "@niwa-labs/plugin";
 import { SwarmDeniedError } from "./contracts.ts";
@@ -208,7 +209,7 @@ export function resolveSwarmActor(
   }
 
   if (principal.kind === "run") {
-    const runId = String(principal.id);
+    const runId = runIdOfPrincipal(String(principal.id));
     if (opts?.mission !== undefined) {
       const mission = db.client
         .select()

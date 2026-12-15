@@ -791,7 +791,6 @@ export const swarmBind = actionRef("swarm.bind", {
     bound: z.literal(true),
     state: MissionStateSchema,
   }),
-  internal: true,
 });
 
 export const swarmDrain = actionRef("swarm.drain", {
@@ -814,7 +813,6 @@ export const swarmDrain = actionRef("swarm.drain", {
     nextDue: z.number().int().nonnegative().nullable().optional(),
     requests: z.array(z.string()),
   }),
-  internal: true,
 });
 
 export const swarmAck = actionRef("swarm.ack", {
@@ -834,7 +832,6 @@ export const swarmAck = actionRef("swarm.ack", {
     rev: z.number().int().nonnegative(),
     state: CommandStateSchema,
   }),
-  internal: true,
 });
 
 export const swarmCheckpoint = actionRef("swarm.checkpoint", {
@@ -851,7 +848,6 @@ export const swarmCheckpoint = actionRef("swarm.checkpoint", {
     policyHash: z.string().min(1).max(128),
     checkpointRef: z.string().min(1).max(256),
   }),
-  internal: true,
 });
 
 export const swarmTick = actionRef("swarm.tick", {
@@ -869,7 +865,6 @@ export const swarmTick = actionRef("swarm.tick", {
     dormant: z.boolean(),
     nextDue: z.number().int().nonnegative().nullable().optional(),
   }),
-  internal: true,
 });
 
 export const SWARM_ACTION_REFS = [

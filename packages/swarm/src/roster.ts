@@ -97,11 +97,10 @@ const WORKER_VISIBLE_ACTIONS: readonly string[] = [
   "swarm.thread",
   "swarm.models",
   "swarm.plan.get",
-  "swarm.work.claim",
   "swarm.work.report",
-  "swarm.decision.propose",
+  "swarm.decision",
   "swarm.artifact.read",
-  "swarm.artifact.write",
+  "swarm.artifact.import",
   "swarm.edit",
 ];
 
@@ -110,7 +109,6 @@ const COORDINATOR_EXTRA_ACTIONS: readonly string[] = [
   "swarm.model",
   "swarm.kill",
   "swarm.plan.patch",
-  "swarm.decision.decide",
   "swarm.build",
   "swarm.land",
   "swarm.finish",

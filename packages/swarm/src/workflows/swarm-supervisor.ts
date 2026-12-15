@@ -85,12 +85,10 @@ export default workflow(
       "swarm.models",
       "swarm.plan.get",
       "swarm.plan.patch",
-      "swarm.work.claim",
       "swarm.work.report",
-      "swarm.decision.propose",
-      "swarm.decision.decide",
+      "swarm.decision",
       "swarm.artifact.read",
-      "swarm.artifact.write",
+      "swarm.artifact.import",
       "swarm.edit",
       "swarm.add",
       "swarm.model",
@@ -180,7 +178,7 @@ export default workflow(
                     operation: p.startKey,
                   },
                   { key: `${baseKey}-start` },
-                )) as { session: string; mark?: string };
+                )) as { session: string; ref?: string; mark?: string };
 
                 const memberPrompt = [
                   `[Niwa Swarm] mission=${mission} member=@${p.memberName} role=${p.role}${cwd ? ` cwd=${cwd}` : ""}`,
@@ -203,6 +201,7 @@ export default workflow(
 
                 result = {
                   session: started.session,
+                  ...(started.ref ? { ref: started.ref } : {}),
                   ...(started.mark ? { mark: started.mark } : {}),
                   ...(treeId ? { treeId, cwd } : {}),
                   handle: submitted.handle,
@@ -287,7 +286,7 @@ export default workflow(
                     operation: p.startKey,
                   },
                   { key: `${baseKey}-start` },
-                )) as { session: string; mark?: string };
+                )) as { session: string; ref?: string; mark?: string };
                 if (p.oldSession !== undefined) {
                   await niwa.call(
                     "session.end",
@@ -295,7 +294,11 @@ export default workflow(
                     { key: `${baseKey}-end-old` },
                   );
                 }
-                result = { session: started.session, ...(started.mark ? { mark: started.mark } : {}) };
+                result = {
+                  session: started.session,
+                  ...(started.ref ? { ref: started.ref } : {}),
+                  ...(started.mark ? { mark: started.mark } : {}),
+                };
               }
 
               await niwa.call(

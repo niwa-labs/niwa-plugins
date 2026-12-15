@@ -7,7 +7,7 @@ import { gitRootResolve } from "@niwa-labs/git/records";
 import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
-import { harnessList } from "@niwa-labs/sessions/records";
+import { SessionMarked, harnessList } from "@niwa-labs/sessions/records";
 import { workflowStart } from "@niwa-labs/workflow/records";
 
 import { authorizeVerb, ensureMissionExists, resolveSwarmActor } from "./acl.ts";
@@ -431,10 +431,26 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         return { db, actor, missionId };
       };
 
+      const sessionMarksByRef = new Map<string, string>();
+      const recordSessionMarks = (records: readonly StoredRecord[]) => {
+        for (const rec of records) {
+          if (rec.type !== SessionMarked.name) continue;
+          const data = rec.data as { session?: unknown; mark?: unknown } | undefined;
+          if (typeof data?.session === "string" && typeof data?.mark === "string") {
+            sessionMarksByRef.set(data.session, data.mark);
+            if (sessionMarksByRef.size > 4096) {
+              const oldest = sessionMarksByRef.keys().next().value;
+              if (oldest !== undefined) sessionMarksByRef.delete(oldest);
+            }
+          }
+        }
+      };
+
       // --- Service lifecycle: commit observer + boot replay + orphan cleanup ---
       api.service((ctx) => {
         clock = () => ctx.now();
         const unsub = api.onCommit((records: readonly StoredRecord[]) => {
+          recordSessionMarks(records);
           waitBus.handleCommittedRecords(records);
           projector.projectRecords(records);
         });
@@ -868,8 +884,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   directory: resolvedRoot.local,
                 });
                 runId = String(started.run);
-              } catch {
-                // Supervisor can also bind asynchronously when workflow runtime starts
+              } catch (err) {
+                console.error(`[swarm] failed to start supervisor for ${missionId}:`, err instanceof Error ? err.message : String(err));
               }
             }
 
@@ -2303,7 +2319,6 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmBind, {
           effect: "record",
           recovery: "repeat",
-          internal: true,
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "bind", {
               mission: input.mission,
@@ -2380,7 +2395,6 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmDrain, {
           effect: "record",
           recovery: "repeat",
-          internal: true,
           run(input, ctx) {
             const { db, missionId } = resolveAndAuthorize(ctx, "drain", { mission: input.mission });
             return db.transaction((tx) => {
@@ -2463,7 +2477,6 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmAck, {
           effect: "record",
           recovery: "repeat",
-          internal: true,
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "ack", { mission: input.mission });
             return db.transaction((tx) => {
@@ -2495,7 +2508,11 @@ export function swarm(options: SwarmOptions = {}): Plugin {
 
                 if (cmd.kind === "provision" && typeof payload.memberId === "string") {
                   const session = typeof res.session === "string" ? res.session : null;
-                  const mark = typeof res.mark === "string" ? res.mark : null;
+                  const ref = typeof res.ref === "string" ? res.ref : null;
+                  let mark = typeof res.mark === "string" ? res.mark : null;
+                  if (mark === null && ref !== null) {
+                    mark = sessionMarksByRef.get(ref) ?? null;
+                  }
                   if (session !== null) {
                     tx.update(swarmGenerationsTable)
                       .set({ session, mark, status: "bound", launched: at })
@@ -2546,7 +2563,11 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                     .run();
                 } else if (cmd.kind === "switch-model" && typeof payload.memberId === "string") {
                   const session = typeof res.session === "string" ? res.session : `sess_${makeSwarmId("gen")}`;
-                  const mark = typeof res.mark === "string" ? res.mark : makeSwarmId("mark");
+                  const ref = typeof res.ref === "string" ? res.ref : null;
+                  let mark = typeof res.mark === "string" ? res.mark : null;
+                  if (mark === null && ref !== null) {
+                    mark = sessionMarksByRef.get(ref) ?? null;
+                  }
                   commitGenerationSwitchInTx({
                     tx,
                     artifacts,
@@ -2555,7 +2576,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                     fromGen: Number(payload.fromGen ?? 1),
                     toGen: Number(payload.toGen ?? 2),
                     newSession: session,
-                    newMark: mark,
+                    newMark: mark ?? makeSwarmId("mark"),
                     newModel: payload.to as ModelSpec,
                     handoffMode: "replayed",
                     actorId: actor.principalId,
@@ -2625,7 +2646,6 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmCheckpoint, {
           effect: "record",
           recovery: "repeat",
-          internal: true,
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "checkpoint", {
               mission: input.mission,
@@ -2713,7 +2733,6 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmTick, {
           effect: "record",
           recovery: "repeat",
-          internal: true,
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "tick", {
               mission: input.mission,
