@@ -57,6 +57,7 @@ export default workflow(
       summaryRef: z.string().nullable().optional(),
     }),
     uses: [
+      "niwa.records.read",
       "session.start",
       "session.turn-submit",
       "session.operation.get",
