@@ -503,6 +503,7 @@ export type AppListOutput = z.infer<typeof AppListOutput>;
 export const AppGetInput = z.object({
   id: AppId.describe("App identifier"),
   versions: z.boolean().optional().describe("Include version history list (default false)"),
+  versionDigest: AppVersion.optional().describe("Select a single release when reading version history"),
   versionLimit: z.number().int().min(1).max(100).optional().describe("Max version rows returned when versions=true"),
   includeReports: z.boolean().optional().describe("Include recent runtime reports (default false)"),
   reportLimit: z.number().int().min(1).max(100).optional().describe("Max reports returned when includeReports=true"),
@@ -510,6 +511,7 @@ export const AppGetInput = z.object({
 });
 
 export const AppActivateInput = z.object({
+  expectedHead: AppVersion.nullable().optional().describe("Only switch when the active digest still matches"),
   id: AppId.describe("App identifier"),
   version: AppVersion.describe("Existing approved 64-hex version digest to activate"),
   forceIncompatibleSchema: z
@@ -535,6 +537,7 @@ export const AppActivateOutput = z.object({
 export type AppActivateOutput = z.infer<typeof AppActivateOutput>;
 
 export const AppApproveInput = z.object({
+  expectedHead: AppVersion.nullable().optional().describe("Only switch when the active digest still matches"),
   id: AppId.describe("App identifier"),
   version: AppVersion.describe("Pending release digest to approve or reject"),
   approve: z.boolean().optional().describe("True to approve and activate (default true); false to reject"),

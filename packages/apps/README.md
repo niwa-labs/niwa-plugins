@@ -29,3 +29,30 @@ Reference apps live in `examples/`:
 - `examples/commitments-board` — single-file HTML board over `commitment.*` and `memory.*`.
 - `examples/workflow-launcher` — `.tsx` app using shared `react` and `@niwa-labs/ui-kit` over `workflow.*` and `niwa.state`.
 - `examples/pr-review` — app with a bundled sandboxed `workflows/review.ts` over `forge.*`.
+
+## Personal development view
+
+Import developmentApp from @niwa-labs/apps on a personal test host. Publish
+developmentApp() with app.publish, review the exact workflow.runs and
+workflow.inspect permissions and approve with expectedHead set to null.
+For a managed upgrade pass the last installed digest to developmentApp and
+app.approve. Skip removed or user-modified releases. Roll back using
+app.activate with the previous version and the expected current head.
+The view requires neither Rin nor Astra and is never published on import.
+
+Open /a/development/ as owner. Search considers the latest 80 accessible
+runs. The continuous meter shows the exact share of known phases completed.
+Without declared phases the view shows step rows without a meter.
+A branch never adds a phase. The rows show observed intervals,
+available under the interval disclosure on phones. The finished duration ends at
+the last visible step. No deadline or percentage is inferred. Partial results
+are labelled. The app reads up to four pages, then the exact completed
+workflow.check step for its verdict. Other successful scenarios do not imply
+a verified change. A commit reported by the script is labelled accordingly.
+No raw prompt, argument, result text or transcript is rendered. The app
+observes decisions and execution and links to the original entities. It
+does not select a strategy, start work or publish changes.
+
+Run bun test packages/apps/test/development.test.ts from the repository root.
+It uses a temporary host, registered workflow, two parallel checks, an owner
+question and a final workflow.check against independent fixture files.

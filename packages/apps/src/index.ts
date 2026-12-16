@@ -206,3 +206,5 @@ export function apps(options: AppsOptions = {}): Plugin {
     },
   );
 }
+
+export { developmentApp } from "./development.ts";

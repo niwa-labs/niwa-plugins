@@ -1130,12 +1130,13 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const versionRows = db.client
           .select()
           .from(appVersionsTable)
-          .where(eq(appVersionsTable.appId, String(id)))
+          .where(and(eq(appVersionsTable.appId, String(id)),
+            input.versionDigest ? eq(appVersionsTable.version, input.versionDigest) : undefined))
           .orderBy(desc(appVersionsTable.createdAt), asc(appVersionsTable.version))
           .limit(versionLimit)
           .all();
         versions = versionRows.map((ver) => projectVersionSummary(ver, removed ? null : row.head));
-        versionsTruncated = versions.length < versionsCount;
+        versionsTruncated = !input.versionDigest && versions.length < versionsCount;
       }
 
       const reportsCount =
@@ -1265,6 +1266,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       readonly version: AppVersion;
       readonly forceIncompatibleSchema?: boolean;
       readonly approving?: boolean;
+      readonly expectedHead?: AppVersion | null;
     },
   ): Promise<{
     readonly versionRow: AppVersionRow;
@@ -1282,6 +1284,8 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     if (appRow === undefined) {
       throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
     }
+
+    assertExpectedHead(id, args.expectedHead, appRow.head && appRow.removedAt === null ? AppVersion.parse(appRow.head) : undefined, appRow.generation);
 
     const versionRow = db.client
       .select()
@@ -1345,6 +1349,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
 
     const nextGeneration = ctx.db.transaction((tx) => {
       const freshApp = tx.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+      assertExpectedHead(id, args.expectedHead, freshApp?.head && freshApp.removedAt === null ? AppVersion.parse(freshApp.head) : undefined, freshApp?.generation ?? 0);
       const gen = (freshApp?.generation ?? 0) + 1;
 
       const prevApproved = new Set(parseJsonStringArray(freshApp?.approvedActionsJson ?? null) ?? []);
@@ -1468,6 +1473,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const res = await activateReleaseGeneration(ctx, db, {
           id: input.id,
           version: input.version,
+          expectedHead: input.expectedHead,
           forceIncompatibleSchema: input.forceIncompatibleSchema,
         });
         return {
@@ -1523,6 +1529,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const res = await activateReleaseGeneration(ctx, db, {
           id: input.id,
           version: input.version,
+          expectedHead: input.expectedHead,
           forceIncompatibleSchema: input.forceIncompatibleSchema,
           approving: true,
         });
