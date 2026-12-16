@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-cass",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Cross-agent session search (CASS) bridge plugin for Niwa",
   "license": "MIT",
   "type": "module",

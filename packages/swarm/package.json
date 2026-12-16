@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-swarm",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Multi-agent message-board swarm orchestration plugin for Niwa",
   "license": "MIT",
   "type": "module",

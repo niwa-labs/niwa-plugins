@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-evidence",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Verification evidence and proof ledger plugin for Niwa",
   "license": "MIT",
   "type": "module",

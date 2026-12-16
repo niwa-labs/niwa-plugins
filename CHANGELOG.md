@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1 — 2026-12-16
+
+- Update workspace lockfile to `@niwa-labs/niwa` `0.10.2` and verify all fifteen
+  `@niwa-labs/niwa-*` plugins against the latest core release.
+
 ## 0.6.0 — 2026-12-16
 
 - Rename all fifteen workspace plugins to `@niwa-labs/niwa-*` and migrate

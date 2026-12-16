@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-plan",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Structured development plan tracking plugin for Niwa",
   "license": "MIT",
   "type": "module",

@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-retry",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Resilient retry helpers and backoff plugin for Niwa",
   "license": "MIT",
   "type": "module",
