@@ -186,6 +186,22 @@
         "react-dom": "^19.3.1",
       },
     },
+    "packages/gate": {
+      "name": "@niwa-labs/gate",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/core": "*",
+        "@niwa-labs/decision": "*",
+        "@niwa-labs/git": "*",
+        "@niwa-labs/plugin": "*",
+        "@niwa-labs/requests": "*",
+        "@niwa-labs/sessions": "*",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "*",
+      },
+    },
     "packages/memory": {
       "name": "@niwa-labs/memory",
       "version": "0.5.1",
@@ -383,6 +399,8 @@
 
     "@niwa-labs/core": ["@niwa-labs/core@link:../niwa/packages/core", {}],
 
+    "@niwa-labs/decision": ["@niwa-labs/decision@link:../niwa/packages/decision", {}],
+
     "@niwa-labs/delegate": ["@niwa-labs/delegate@workspace:packages/delegate"],
 
     "@niwa-labs/evidence": ["@niwa-labs/evidence@workspace:packages/evidence"],
@@ -390,6 +408,8 @@
     "@niwa-labs/flow": ["@niwa-labs/flow@link:../niwa/packages/flow", {}],
 
     "@niwa-labs/forge": ["@niwa-labs/forge@workspace:packages/forge"],
+
+    "@niwa-labs/gate": ["@niwa-labs/gate@workspace:packages/gate"],
 
     "@niwa-labs/git": ["@niwa-labs/git@link:../niwa/packages/git", {}],
 

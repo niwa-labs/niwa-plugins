@@ -1,0 +1,22 @@
+{
+  "name": "@niwa-labs/gate",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./records": "./src/records.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/core": "*",
+    "@niwa-labs/decision": "*",
+    "@niwa-labs/git": "*",
+    "@niwa-labs/plugin": "*",
+    "@niwa-labs/requests": "*",
+    "@niwa-labs/sessions": "*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@niwa-labs/testing": "*"
+  }
+}
