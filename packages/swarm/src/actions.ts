@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { actionRef } from "@niwa-labs/core";
+import { WorktreeCleanupPolicy } from "@niwa-labs/git/records";
 import {
   AckSchema,
   ActivityEventSchema,
@@ -95,6 +96,7 @@ export const swarmLaunch = actionRef("swarm.launch", {
       goalRef: z.string().min(1).max(256).optional(),
       policyRev: z.number().int().positive().optional(),
       budget: MissionBudgetSchema.optional(),
+      cleanup: WorktreeCleanupPolicy.optional(),
       key: IdempotencyKeySchema,
     })
     .refine((v) => !(v.goal !== undefined && v.goalRef !== undefined), {
@@ -237,8 +239,11 @@ export const swarmCancel = actionRef("swarm.cancel", {
     key: IdempotencyKeySchema,
     expectedRev: z.number().int().nonnegative(),
     reason: z.string().min(1).max(500),
+    cleanup: WorktreeCleanupPolicy.optional(),
   }),
-  output: AckSchema,
+  output: AckSchema.extend({
+    removedWorktrees: z.array(z.string()).optional(),
+  }),
 });
 
 export const swarmCleanup = actionRef("swarm.cleanup", {
@@ -248,8 +253,11 @@ export const swarmCleanup = actionRef("swarm.cleanup", {
     key: IdempotencyKeySchema,
     expectedRev: z.number().int().nonnegative(),
     reason: z.string().min(1).max(500),
+    cleanup: WorktreeCleanupPolicy.optional(),
   }),
-  output: AckSchema,
+  output: AckSchema.extend({
+    removedWorktrees: z.array(z.string()).optional(),
+  }),
 });
 
 export const swarmTitle = actionRef("swarm.title", {
@@ -635,6 +643,7 @@ export const swarmFinish = actionRef("swarm.finish", {
     summaryRef: z.string().min(1).max(256),
     evidence: z.array(z.string().min(1).max(256)).min(1).max(128),
     planRev: z.number().int().nonnegative(),
+    cleanup: WorktreeCleanupPolicy.optional(),
   }),
   output: z.strictObject({
     mission: MissionIdSchema,
@@ -642,6 +651,7 @@ export const swarmFinish = actionRef("swarm.finish", {
     status: z.enum(["draining", "completed", "blocked"]),
     command: z.string().min(1).max(128).optional(),
     missingGates: z.array(z.string()).optional(),
+    removedWorktrees: z.array(z.string()).optional(),
   }),
 });
 

@@ -190,6 +190,8 @@ export {
 export { executeRestrictedEdit, EMPTY_FILE_DIGEST } from "./edit-broker.ts";
 export { hasCycle } from "./graph.ts";
 export { runMissionCleanup } from "./cleanup.ts";
+export type { CleanupResult } from "./cleanup.ts";
+export { missionCleanupPolicy } from "./roster.ts";
 export { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
 export { createSwarmSurface, swarmDecisionKey, swarmUiModule } from "./surface.ts";
 
@@ -558,6 +560,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 "git.worktree.create",
                 "git.worktree.pin",
                 "git.worktree.unpin",
+                "git.worktree.cleanup",
                 "swarm.*",
               ],
               models: filterCatalogByBudget(models, budget),
@@ -581,6 +584,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               goalRef: input.goalRef ?? null,
               policyRev: input.policyRev ?? null,
               budget: input.budget ?? null,
+              cleanup: input.cleanup ?? null,
             });
 
             // Idempotency deduplication by (principal, key) BEFORE any side effects
@@ -680,6 +684,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             const policy: MissionPolicy = {
               ...basePolicy,
               coordinatorModel,
+              cleanup: input.cleanup ?? basePolicy.cleanup ?? "on-land",
               ...(budget === undefined
                 ? {}
                 : {
@@ -1195,22 +1200,28 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 key: input.key,
                 expectedRev: input.expectedRev,
                 kind: "cancel",
-                payload: { reason: input.reason },
+                payload: {
+                  reason: input.reason,
+                  ...(input.cleanup === undefined ? {} : { cleanup: input.cleanup }),
+                },
                 now: now(),
                 sections: ["overview", "roster"],
                 entityIds: [missionId],
               }),
             );
+            let removedWorktrees: string[] | undefined;
             if (!ack.duplicate) {
-              await runMissionCleanup({
+              const cleanupRes = await runMissionCleanup({
                 api,
                 artifacts,
                 missionId,
                 targetOutcome: "cancelled",
                 reason: input.reason,
                 actorId: actor.principalId,
+                cleanup: input.cleanup,
                 now,
               });
+              removedWorktrees = cleanupRes.removedWorktrees;
             }
             const refreshed = ensureMissionExists(db, missionId);
             return {
@@ -1218,6 +1229,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               command: ack.command,
               state: refreshed.state === "cancelled" ? ("acknowledged" as const) : ack.state,
               rev: refreshed.rev,
+              ...(removedWorktrees === undefined ? {} : { removedWorktrees }),
             };
           },
         }),
@@ -1237,25 +1249,37 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 key: input.key,
                 expectedRev: input.expectedRev,
                 kind: "cleanup",
-                payload: { reason: input.reason },
+                payload: {
+                  reason: input.reason,
+                  ...(input.cleanup === undefined ? {} : { cleanup: input.cleanup }),
+                },
                 now: now(),
                 sections: ["overview"],
                 entityIds: [missionId],
               }),
             );
+            let removedWorktrees: string[] | undefined;
             if (!ack.duplicate) {
-              await runMissionCleanup({
+              const cleanupRes = await runMissionCleanup({
                 api,
                 artifacts,
                 missionId,
                 targetOutcome: "cancelled",
                 reason: input.reason,
                 actorId: actor.principalId,
+                cleanup: input.cleanup,
                 now,
               });
+              removedWorktrees = cleanupRes.removedWorktrees;
             }
             const refreshed = ensureMissionExists(db, missionId);
-            return { mission: missionId, command: ack.command, state: ack.state, rev: refreshed.rev };
+            return {
+              mission: missionId,
+              command: ack.command,
+              state: ack.state,
+              rev: refreshed.rev,
+              ...(removedWorktrees === undefined ? {} : { removedWorktrees }),
+            };
           },
         }),
 
@@ -2036,23 +2060,31 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 key: input.key,
                 expectedRev: input.expectedRev,
                 kind: "finish",
-                payload: { summaryRef: input.summaryRef, evidence: input.evidence, planRev: input.planRev },
+                payload: {
+                  summaryRef: input.summaryRef,
+                  evidence: input.evidence,
+                  planRev: input.planRev,
+                  ...(input.cleanup === undefined ? {} : { cleanup: input.cleanup }),
+                },
                 now: now(),
                 sections: ["overview"],
                 entityIds: [missionId],
               });
             });
 
+            let removedWorktrees: string[] | undefined;
             if (!ack.duplicate) {
-              await runMissionCleanup({
+              const cleanupRes = await runMissionCleanup({
                 api,
                 artifacts,
                 missionId,
                 targetOutcome: "completed",
                 reason: "Mission completed with all gates verified",
                 actorId: actor.principalId,
+                cleanup: input.cleanup,
                 now,
               });
+              removedWorktrees = cleanupRes.removedWorktrees;
             }
             const finalMission = ensureMissionExists(db, missionId);
             return {
@@ -2060,6 +2092,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               rev: finalMission.rev,
               status: finalMission.state === "completed" ? ("completed" as const) : ("draining" as const),
               command: ack.command,
+              ...(removedWorktrees === undefined ? {} : { removedWorktrees }),
             };
           },
         }),

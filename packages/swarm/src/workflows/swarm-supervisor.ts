@@ -80,6 +80,7 @@ export default workflow(
       "git.worktree.remove",
       "git.worktree.pin",
       "git.worktree.unpin",
+      "git.worktree.cleanup",
       "request.create",
       "request.cancel",
       "swarm.bind",

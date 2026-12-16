@@ -6,6 +6,7 @@
  * module pulls in no host runtime. Leaves `@niwa-labs/flow.swarm` completely untouched.
  */
 
+import type { WorktreeCleanupPolicy } from "@niwa-labs/git/records";
 import type { GoalInput, MissionRow, MissionState, RootPin } from "./contracts.ts";
 import { SwarmClosed } from "./records.ts";
 import { swarmLaunch, swarmStatus } from "./actions.ts";
@@ -37,6 +38,7 @@ export interface StartMissionOptions {
   readonly goal?: GoalInput;
   readonly goalRef?: string;
   readonly policyRev?: number;
+  readonly cleanup?: WorktreeCleanupPolicy;
 }
 
 export interface StartMissionResult {
@@ -61,6 +63,7 @@ export async function startMission(
       ...(opts.goal === undefined ? {} : { goal: opts.goal }),
       ...(opts.goalRef === undefined ? {} : { goalRef: opts.goalRef }),
       ...(opts.policyRev === undefined ? {} : { policyRev: opts.policyRev }),
+      ...(opts.cleanup === undefined ? {} : { cleanup: opts.cleanup }),
       key,
     },
     { key: `${key}-launch` },

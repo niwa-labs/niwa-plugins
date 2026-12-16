@@ -1,4 +1,5 @@
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import type { WorktreeCleanupPolicy } from "@niwa-labs/git/records";
 import type { PluginDb } from "@niwa-labs/plugin";
 import type { SwarmActor } from "./acl.ts";
 import { makeSwarmId, sha256Hex } from "./artifacts.ts";
@@ -57,7 +58,21 @@ export interface MissionPolicy {
   readonly allowedModels?: readonly string[];
   readonly buildProfileId?: string | null;
   readonly budget?: MissionBudget;
+  readonly cleanup?: WorktreeCleanupPolicy;
   readonly coordinatorModel: ModelSpec;
+}
+
+/** Cleanup policy persisted on the mission policy (`"on-land" | "always" | "keep"`), defaulting to `"on-land"`. */
+export function missionCleanupPolicy(
+  mission: Pick<typeof swarmMissionsTable.$inferSelect, "policy">,
+): WorktreeCleanupPolicy {
+  try {
+    const c = (JSON.parse(mission.policy) as { cleanup?: unknown }).cleanup;
+    if (c === "on-land" || c === "always" || c === "keep") return c;
+  } catch {
+    // Fallback to conservative default on malformed/legacy JSON
+  }
+  return "on-land";
 }
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {

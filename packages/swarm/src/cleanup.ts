@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { PluginApi } from "@niwa-labs/plugin";
-import { gitWorktreeGet, gitWorktreeUnpin } from "@niwa-labs/git/records";
+import { gitWorktreeCleanup, gitWorktreeGet, gitWorktreeUnpin } from "@niwa-labs/git/records";
+import type { WorktreeCleanupPolicy, WorktreeCleanupResult } from "@niwa-labs/git/records";
 import { sessionEnd, sessionInterrupt, sessionOperationCancel } from "@niwa-labs/sessions/records";
 import type { SwarmArtifactRegistry } from "./artifacts.ts";
 import { cancelPendingCommandsInTx } from "./commands.ts";
@@ -15,6 +16,7 @@ import {
 import { emitSwarmRecord } from "./events.ts";
 import { emitMissionRollupInTx } from "./projector.ts";
 import { SwarmClosed, SwarmStateChanged } from "./records.ts";
+import { missionCleanupPolicy } from "./roster.ts";
 import { releaseOwnershipClaimsInTx } from "./workspace.ts";
 
 export interface CleanupResult {
@@ -22,9 +24,23 @@ export interface CleanupResult {
   readonly finalState: "completed" | "cancelled" | "failed" | "closing";
   readonly endedSessions: string[];
   readonly releasedClaims: number;
+  readonly removedWorktrees: string[];
   readonly unpinnedWorktrees: string[];
   readonly retainedAssets: string[];
   readonly debt: string[];
+}
+
+const DIRTY_RETAINED_REASONS: ReadonlySet<string> = new Set([
+  "dirty",
+  "unlanded",
+  "head-mismatch",
+  "unverifiable",
+  "detached-head",
+]);
+
+function isUnregisteredActionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /unknown action|not registered|no action/i.test(msg);
 }
 
 /**
@@ -32,8 +48,9 @@ export interface CleanupResult {
  * 1. Closes admission (`closing`).
  * 2. Cancels pending commands & queued host operations, interrupts active turns, ends every owned physical generation.
  * 3. Releases ONLY this mission's ownership claims (NEVER another mission's!).
- * 4. Unpins clean managed worktrees; retains inherit checkouts & dirty/unlanded trees as `dirty-retained`.
- * 5. If any session end fails/is uncertain, retains ownership + `closing` state with cleanup debt for retry.
+ * 4. Cleans managed worktrees via `git.worktree.cleanup` according to policy (`"on-land" | "always" | "keep"`),
+ *    NEVER touching `"inherit"` checkouts, and retaining dirty/unlanded/mismatched trees as `dirty-retained`.
+ * 5. If any session end or worktree cleanup fails/is uncertain, retains ownership + `closing` state with cleanup debt for retry.
  */
 export async function runMissionCleanup(params: {
   api: PluginApi;
@@ -42,6 +59,7 @@ export async function runMissionCleanup(params: {
   targetOutcome: "completed" | "cancelled" | "failed";
   reason: string;
   actorId: string;
+  cleanup?: WorktreeCleanupPolicy;
   now: () => number;
 }): Promise<CleanupResult> {
   const { api, artifacts, missionId, targetOutcome, reason, actorId, now } = params;
@@ -58,11 +76,14 @@ export async function runMissionCleanup(params: {
       finalState: targetOutcome,
       endedSessions: [],
       releasedClaims: 0,
+      removedWorktrees: [],
       unpinnedWorktrees: [],
       retainedAssets: [],
       debt: [],
     };
   }
+
+  const policy: WorktreeCleanupPolicy = params.cleanup ?? missionCleanupPolicy(mission);
 
   // Step 1: Close admission immediately
   db.transaction((tx) => {
@@ -109,6 +130,7 @@ export async function runMissionCleanup(params: {
 
   const debt: string[] = [];
   const endedSessions: string[] = [];
+  const removedWorktrees: string[] = [];
   const unpinnedWorktrees: string[] = [];
   const retainedAssets: string[] = [];
 
@@ -195,12 +217,24 @@ export async function runMissionCleanup(params: {
     }),
   );
 
-  // Step 5: Unpin clean managed workspaces; protect inherit checkouts & dirty/unlanded trees!
+  // Step 5: Clean managed worktrees using shared git.worktree.cleanup policy; NEVER remove inherit checkouts!
   const workspaces = db.client
     .select()
     .from(swarmWorkspacesTable)
     .where(eq(swarmWorkspacesTable.m, missionId))
     .all();
+
+  const updateWorkspaceState = (wsId: string, state: "retained" | "removed" | "dirty-retained") => {
+    db.transaction((tx) => {
+      tx.update(swarmWorkspacesTable)
+        .set({ state })
+        .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, wsId)))
+        .run();
+    });
+  };
+
+  const cleanupActionRegistered =
+    typeof api.actionMeta === "function" ? api.actionMeta(gitWorktreeCleanup.name) !== undefined : true;
 
   for (const ws of workspaces) {
     if (ws.mode === "inherit") {
@@ -208,7 +242,55 @@ export async function runMissionCleanup(params: {
       retainedAssets.push(`workspace:${ws.id} (inherit checkout preserved)`);
       continue;
     }
-    if (ws.treeId !== null) {
+    if (ws.treeId === null) continue;
+
+    let handledViaPolicy = false;
+    if (cleanupActionRegistered) {
+      try {
+        const res: WorktreeCleanupResult = await api.call(gitWorktreeCleanup, {
+          id: ws.treeId,
+          policy,
+          landed: ws.landedRef !== null,
+          ...(ws.holder === null ? {} : { holder: ws.holder }),
+          unpinOnRetain: false,
+        });
+        handledViaPolicy = true;
+
+        if (res.unpinned === true) {
+          unpinnedWorktrees.push(ws.treeId);
+        }
+
+        if (res.removed) {
+          removedWorktrees.push(ws.treeId);
+          updateWorkspaceState(ws.id, "removed");
+        } else {
+          const retainedReason = res.retainedReason ?? "unverifiable";
+          if (retainedReason === "already-removed") {
+            updateWorkspaceState(ws.id, "removed");
+          } else if (retainedReason === "policy-keep") {
+            updateWorkspaceState(ws.id, "retained");
+            retainedAssets.push(`worktree:${ws.treeId} (retained by policy: keep)`);
+          } else if (retainedReason === "pinned") {
+            updateWorkspaceState(ws.id, "retained");
+            retainedAssets.push(`worktree:${ws.treeId} (retained: pinned)`);
+          } else if (DIRTY_RETAINED_REASONS.has(retainedReason)) {
+            updateWorkspaceState(ws.id, "dirty-retained");
+            retainedAssets.push(`worktree:${ws.treeId} (retained: ${retainedReason})`);
+          } else {
+            updateWorkspaceState(ws.id, "dirty-retained");
+            retainedAssets.push(`worktree:${ws.treeId} (retained: ${retainedReason})`);
+          }
+        }
+      } catch (err) {
+        if (!isUnregisteredActionError(err)) {
+          debt.push(`cleanup ${ws.treeId}: ${err instanceof Error ? err.message : String(err)}`);
+          handledViaPolicy = true;
+        }
+      }
+    }
+
+    // Legacy fallback ONLY when `git.worktree.cleanup` is unregistered (e.g. minimal unit test mock)
+    if (!handledViaPolicy) {
       let dirtyOrAhead = ws.landedRef === null;
       try {
         const info = await api.call(gitWorktreeGet, { id: ws.treeId });
@@ -216,27 +298,23 @@ export async function runMissionCleanup(params: {
       } catch {
         // Unable to verify clean -> conservatively retain!
       }
-      if (dirtyOrAhead) {
+      if (dirtyOrAhead && policy !== "keep") {
         retainedAssets.push(`worktree:${ws.treeId} (unlanded/dirty retained)`);
-        db.transaction((tx) => {
-          tx.update(swarmWorkspacesTable)
-            .set({ state: "dirty-retained" })
-            .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, ws.id)))
-            .run();
-        });
+        updateWorkspaceState(ws.id, "dirty-retained");
       } else if (ws.holder !== null) {
         try {
           await api.call(gitWorktreeUnpin, { id: ws.treeId, holder: ws.holder });
           unpinnedWorktrees.push(ws.treeId);
-          db.transaction((tx) => {
-            tx.update(swarmWorkspacesTable)
-              .set({ state: "retained" })
-              .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, ws.id)))
-              .run();
-          });
+          updateWorkspaceState(ws.id, "retained");
+          if (policy === "keep") {
+            retainedAssets.push(`worktree:${ws.treeId} (retained by policy: keep)`);
+          }
         } catch (err) {
           debt.push(`unpin ${ws.treeId}: ${err instanceof Error ? err.message : String(err)}`);
         }
+      } else if (policy === "keep") {
+        updateWorkspaceState(ws.id, "retained");
+        retainedAssets.push(`worktree:${ws.treeId} (retained by policy: keep)`);
       }
     }
   }
@@ -254,6 +332,7 @@ export async function runMissionCleanup(params: {
       finalState: "closing",
       endedSessions,
       releasedClaims,
+      removedWorktrees,
       unpinnedWorktrees,
       retainedAssets,
       debt,
@@ -291,8 +370,10 @@ export async function runMissionCleanup(params: {
           mission: missionId,
           outcome: targetOutcome,
           reason,
+          cleanupPolicy: policy,
           endedSessions,
           releasedClaims,
+          removedWorktrees,
           unpinnedWorktrees,
           retainedAssets,
           closedAt: at,
@@ -362,6 +443,7 @@ export async function runMissionCleanup(params: {
     finalState: targetOutcome,
     endedSessions,
     releasedClaims,
+    removedWorktrees,
     unpinnedWorktrees,
     retainedAssets,
     debt: [],
