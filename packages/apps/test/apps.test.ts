@@ -88,6 +88,49 @@ async function startAppsWorld(opts?: { readonly triggers?: boolean }): Promise<A
   };
 }
 
+test("owner-only apps stay out of listings, counts, metadata and direct access for callers with Apps grants", async () => {
+  const { host, sessionClient } = await startAppsWorld();
+  const id = appId("owner-app");
+  const publicId = appId("shared-app");
+  const title = "Private planning details";
+  const input = { id, title, html: "<h1>Private data</h1>", pinned: true };
+  const viewer = await sessionClient("app-viewer", ["app.*"]);
+  await expect(viewer.call(appPublish, { ...input, ownerOnly: true })).rejects.toThrow("Only the owner");
+  const owned = await host.call(appPublish, { ...input, expectedHead: null, ownerOnly: true });
+  await host.call(appPublish, { id: publicId, html: "<h1>Shared app</h1>", pinned: true });
+  await host.call(appReport, { id, version: owned.version, message: "Private report details" });
+  expect((await host.call(appGet, { id, includeReports: true })).title).toBe(title);
+  expect((await host.call(appList, { pinnedOnly: true })).total).toBe(2);
+  const page = await viewer.call(appList, { includeRemoved: true, pinnedOnly: true, limit: 1 });
+  expect(page.total).toBe(1);
+  expect(page.apps.map(({ id }) => id)).toEqual([publicId]);
+  expect(page.nextCursor).toBeUndefined();
+  expect((await viewer.call(appGet, { id: publicId })).id).toBe(publicId);
+  await expect(viewer.call(appGet, { id, versionDigest: owned.version, includeReports: true })).rejects.toThrow("there is no app");
+  await expect(viewer.call(appOpen, { id })).rejects.toThrow("there is no app");
+  await expect(viewer.call(appRemove, { id })).rejects.toThrow("there is no app");
+  await expect(viewer.call(appPublish, input)).rejects.toThrow("there is no app");
+  await expect(host.call(appPublish, { ...input, ownerOnly: false })).rejects.toThrow("fixed at creation");
+  await host.call(appPublish, { ...input, html: "<h1>Next private release</h1>", expectedHead: owned.version });
+  expect((await viewer.call(appList, {})).total).toBe(1);
+  const publication = (await host.records.read({ types: [AppPublished] })).find((row) =>
+    AppPublished.schema.parse(row.data).id === id,
+  );
+  expect(publication?.data).toHaveProperty("title", id);
+  await host.call(appOpen, { id, path: "/private-record" });
+  const [opened] = await host.records.read({ types: [AppOpened] });
+  expect(opened?.data).not.toHaveProperty("path");
+
+  const dir = makeTempDir("niwa-apps-owner-wf-");
+  mkdirSync(join(dir, "workflows"));
+  writeFileSync(join(dir, "index.html"), "<h1>Private data</h1>");
+  writeFileSync(join(dir, "workflows", "private-workflow.ts"), "export default {}");
+  await expect(host.call(appPublish, { id, dir, expectedHead: null })).rejects.toThrow("head");
+  await expect(host.call(appPublish, { id: appId("another-owner-app"), dir, ownerOnly: true })).rejects.toThrow(
+    "cannot register shared workflows",
+  );
+});
+
 test("Level 0 html string publishes without filesystem access and writes atomic manifest", async () => {
   const { host, home, clock } = await startAppsWorld();
   const html = "<!doctype html><html><head><title>Todo &amp; Notes</title></head><body><h1>Hi</h1></body></html>";

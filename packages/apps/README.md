@@ -14,6 +14,15 @@ Apps are static bundles (single HTML files, multi-file static or `.ts`/`.tsx` fo
 - `app.report` — record a client runtime error (`app.reported`).
 - `app.remove` — remove an app (`purge: true` also deletes bundle versions, stored files, and `app:<id>` KV keys).
 
+Use `ownerOnly: true` on the first publish to reserve an app for the
+authenticated host owner. The catalogue, its counts, direct URLs and the
+surface projections respect the restriction even if a delegate can read
+other Apps. The setting is fixed for that app and stays in force across
+updates and rollbacks. Existing apps and apps published without the setting
+retain their usual grants. Audit records for owner-only apps omit display
+metadata and report details. These apps can call allowed workflow actions,
+but cannot register bundled workflows in the shared workflow catalogue.
+
 ## Records
 
 - `app.published`

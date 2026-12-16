@@ -35,6 +35,7 @@ export interface AppSurfaceRow {
   readonly head: string | null;
   readonly generation: number;
   readonly pinned: boolean;
+  readonly ownerOnly: boolean;
   readonly removed: boolean;
   readonly updatedAt: number;
   readonly workflowsCount: number;
@@ -141,6 +142,7 @@ function readAppRows(api: PluginApi, ids?: readonly string[]): AppSurfaceRow[] {
       head: row.head,
       generation: row.generation,
       pinned: row.pinned !== 0,
+      ownerOnly: row.ownerOnly !== 0,
       removed: row.removedAt !== null,
       updatedAt: row.updatedAt,
       workflowsCount: wfCounts.get(row.id) ?? 0,
@@ -177,10 +179,11 @@ export function createAppsSource(api: PluginApi): Source<string, AppSurfaceRow, 
       return { rows, rev: `apps:${String(at.seq)}`, observedAt: at.at };
     },
     visible(auth: ReadContext, row: AppSurfaceRow): SafeAppSurfaceRow | null {
+      const redactText = auth.audience === "publicLine" || auth.audience === "model";
+      if (row.ownerOnly && (!auth.isOwner || redactText)) return null;
       if (!auth.isOwner && !auth.canCall("app.list") && !auth.canCall("app.get", row.id)) {
         return null;
       }
-      const redactText = auth.audience === "publicLine" || auth.audience === "model";
       return {
         id: row.id,
         title: redactText ? row.id : row.title,

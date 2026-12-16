@@ -167,6 +167,21 @@ test("apps offers SURFACE_SOURCE, GLANCE_SLICE, and UI_MODULE with keyed invalid
   // 5. Unprivileged viewer without `app.list` / `app.get` receives `null` (auth-before-count!).
   const unprivAuth = makeAuth({ isOwner: false, audience: "delegate", allowedActions: [] });
   expect(takenSource!.visible(unprivAuth, row)).toBeNull();
+
+  await host.call(appPublish, {
+    id: "owner-app",
+    title: "Owner-only result",
+    html: "<h1>Owner's results</h1>",
+    pinned: true,
+    ownerOnly: true,
+  });
+  const { rows } = await takenSource!.lookup!(["owner-app"], { seq: 11, at: clock.now() });
+  const privateRow = rows[0]!;
+  const appReader = makeAuth({ isOwner: false, audience: "delegate", allowedActions: ["app.get", "app.list"] });
+  expect(takenSource!.visible(appReader, privateRow)).toBeNull();
+  expect(takenSource!.visible(makeAuth({ audience: "model" }), privateRow)).toBeNull();
+  expect(takenSource!.visible(ownerAuth, privateRow)?.title).toBe("Owner-only result");
+  expect(takenSource!.visible(appReader, row)?.title).toBe("Private Daily Board");
 });
 
 test("appsUiModule manifest matches src/ui/index.tsx screens, owns 'app', and builds cleanly for browser ESM", async () => {

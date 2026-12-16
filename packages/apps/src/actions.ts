@@ -8,6 +8,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-or
 import { z } from "zod";
 
 import {
+  DeniedError,
   NotSent,
   action,
   decodeCursor,
@@ -125,6 +126,16 @@ function requireDb(db: PluginDb | undefined): PluginDb {
     throw new NotSent("apps are stored in the database, and the host is not serving it");
   }
   return db;
+}
+
+function isAppOwner(caller: Caller): boolean {
+  return caller.kind === "host" || (caller.kind === "client" && caller.principal?.kind === "owner");
+}
+
+function assertAppVisibility(row: { ownerOnly: number } | undefined, id: AppId, caller: Caller): void {
+  if (row?.ownerOnly && !isAppOwner(caller)) {
+    throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
+  }
 }
 
 function appUrl(id: AppId, path?: string): string {
@@ -361,6 +372,14 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const homeDir = home();
         const timestamp = Math.trunc(now());
         const existingApp = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+        assertAppVisibility(existingApp, id, ctx.caller);
+        if (input.ownerOnly && !isAppOwner(ctx.caller)) {
+          throw new DeniedError("Only the owner may create an owner-only app");
+        }
+        const ownerOnly = existingApp ? existingApp.ownerOnly === 1 : input.ownerOnly === true;
+        if (existingApp && input.ownerOnly !== undefined && ownerOnly !== input.ownerOnly) {
+          throw new Error("App visibility is fixed at creation");
+        }
         const currentHead =
           existingApp !== undefined && existingApp.removedAt === null && existingApp.head !== null
             ? AppVersion.parse(existingApp.head)
@@ -393,6 +412,9 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const hashed = hashBundleFiles(collected.files);
         const version = hashed.version;
         const discoveredWorkflows = discoverBundleWorkflows(collected.files);
+        if (ownerOnly && discoveredWorkflows.length !== 0) {
+          throw new Error("Owner-only apps cannot register shared workflows");
+        }
         const callerAuthor = resolveAuthor(ctx.caller, api.journal?.());
 
         // Check idempotent re-publish of the exact same active release.
@@ -569,6 +591,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
                   approvedActionsJson: null,
                   approvedExternalJson: null,
                   pinned: meta.pinned ? 1 : 0,
+                  ownerOnly: ownerOnly ? 1 : 0,
                   removedAt: null,
                   createdAt: timestamp,
                   updatedAt: timestamp,
@@ -632,13 +655,13 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
               ...(txHead === undefined ? {} : { previousVersion: txHead }),
               generation: latestApp?.generation ?? 0,
               status: "pendingApproval",
-              title: meta.title,
-              ...(meta.description === undefined ? {} : { description: meta.description }),
-              ...(callerAuthor === undefined ? {} : { author: callerAuthor }),
-              ...(input.note === undefined ? {} : { note: input.note }),
-              workflows: workflowsMap,
-              entry: meta.entry,
-              ...(meta.external === undefined ? {} : { external: meta.external }),
+              title: ownerOnly ? String(id) : meta.title,
+              ...(ownerOnly || meta.description === undefined ? {} : { description: meta.description }),
+              ...(ownerOnly || callerAuthor === undefined ? {} : { author: callerAuthor }),
+              ...(ownerOnly || input.note === undefined ? {} : { note: input.note }),
+              workflows: ownerOnly ? {} : workflowsMap,
+              entry: ownerOnly ? "index.html" : meta.entry,
+              ...(ownerOnly || meta.external === undefined ? {} : { external: meta.external }),
               pinned: meta.pinned,
             });
           });
@@ -716,6 +739,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
                 approvedActionsJson,
                 approvedExternalJson,
                 pinned: meta.pinned ? 1 : 0,
+                ownerOnly: ownerOnly ? 1 : 0,
                 removedAt: null,
                 createdAt: timestamp,
                 updatedAt: timestamp,
@@ -845,13 +869,13 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
             ...(txHead === undefined ? {} : { previousVersion: txHead }),
             generation: nextGeneration,
             status: "active",
-            title: meta.title,
-            ...(meta.description === undefined ? {} : { description: meta.description }),
-            ...(callerAuthor === undefined ? {} : { author: callerAuthor }),
-            ...(input.note === undefined ? {} : { note: input.note }),
-            workflows: workflowsMap,
-            entry: meta.entry,
-            ...(meta.external === undefined ? {} : { external: meta.external }),
+            title: ownerOnly ? String(id) : meta.title,
+            ...(ownerOnly || meta.description === undefined ? {} : { description: meta.description }),
+            ...(ownerOnly || callerAuthor === undefined ? {} : { author: callerAuthor }),
+            ...(ownerOnly || input.note === undefined ? {} : { note: input.note }),
+            workflows: ownerOnly ? {} : workflowsMap,
+            entry: ownerOnly ? "index.html" : meta.entry,
+            ...(ownerOnly || meta.external === undefined ? {} : { external: meta.external }),
             pinned: meta.pinned,
           });
 
@@ -891,12 +915,13 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     recovery: "repeat",
     effect: "read",
     world: "niwa",
-    run: (input) => {
+    run: (input, ctx) => {
       const db = requireDb(api.db);
       const includeRemoved = input.includeRemoved ?? false;
       const pinnedOnly = input.pinnedOnly ?? false;
       const limit = input.limit ?? DEFAULT_LIST_LIMIT;
-      const filterHash = hashCursorFilter({ includeRemoved, pinnedOnly });
+      const owner = isAppOwner(ctx.caller);
+      const filterHash = hashCursorFilter(owner ? { includeRemoved, pinnedOnly } : { includeRemoved, pinnedOnly, owner });
       const cursorKey =
         input.cursor === undefined
           ? undefined
@@ -909,6 +934,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const baseConditions = [];
       if (!includeRemoved) baseConditions.push(isNull(appsTable.removedAt));
       if (pinnedOnly) baseConditions.push(eq(appsTable.pinned, 1));
+      if (!owner) baseConditions.push(eq(appsTable.ownerOnly, 0));
 
       const countQuery = db.client.select({ count: sql<number>`count(*)` }).from(appsTable);
       const total =
@@ -1045,11 +1071,12 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     recovery: "repeat",
     effect: "read",
     world: "niwa",
-    run: (input): AppDetail => {
+    run: (input, ctx): AppDetail => {
       const db = requireDb(api.db);
       const id = input.id;
       const detail = input.detail ?? "summary";
       const row = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+      assertAppVisibility(row, id, ctx.caller);
       if (row === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -1281,6 +1308,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     const timestamp = Math.trunc(now());
 
     const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+    assertAppVisibility(appRow, id, ctx.caller);
     if (appRow === undefined) {
       throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
     }
@@ -1502,6 +1530,8 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const db = requireDb(api.db);
       const approve = input.approve !== false;
       return locks.run(String(input.id), async () => {
+        const appRow = db.client.select({ ownerOnly: appsTable.ownerOnly }).from(appsTable).where(eq(appsTable.id, String(input.id))).get();
+        assertAppVisibility(appRow, input.id, ctx.caller);
         if (!approve) {
           const versionRow = db.client
             .select()
@@ -1552,6 +1582,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     run: async (input, ctx) => {
       const db = requireDb(api.db);
       const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(input.id))).get();
+      assertAppVisibility(appRow, input.id, ctx.caller);
       if (appRow === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(input.id)}"`);
       }
@@ -1609,6 +1640,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       return locks.run(String(id), async () => {
         const timestamp = Math.trunc(now());
         const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+        assertAppVisibility(appRow, id, ctx.caller);
         if (appRow === undefined) {
           throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
         }
@@ -1705,6 +1737,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const db = requireDb(api.db);
       const id = input.id;
       const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+      assertAppVisibility(appRow, id, ctx.caller);
       if (appRow === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -1716,7 +1749,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const version = AppVersion.parse(appRow.head);
       await ctx.emit(AppOpened, {
         id,
-        ...(path === undefined ? {} : { path }),
+        ...(appRow.ownerOnly || path === undefined ? {} : { path }),
       });
 
       return {
@@ -1743,7 +1776,8 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const source = input.source === undefined ? undefined : sanitizeReportText(input.source, 256);
       const timestamp = Math.trunc(now());
 
-      const appRow = db.client.select({ id: appsTable.id }).from(appsTable).where(eq(appsTable.id, String(id))).get();
+      const appRow = db.client.select({ ownerOnly: appsTable.ownerOnly }).from(appsTable).where(eq(appsTable.id, String(id))).get();
+      assertAppVisibility(appRow, id, ctx.caller);
       if (appRow === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -1805,12 +1839,12 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           id,
           version,
           kind,
-          code,
-          message,
-          ...(stack === undefined ? {} : { stack }),
-          ...(source === undefined ? {} : { source }),
-          ...(input.line === undefined ? {} : { line: input.line }),
-          ...(input.col === undefined ? {} : { col: input.col }),
+          code: appRow.ownerOnly ? kind : code,
+          message: appRow.ownerOnly ? "Owner-only app report" : message,
+          ...(appRow.ownerOnly || stack === undefined ? {} : { stack }),
+          ...(appRow.ownerOnly || source === undefined ? {} : { source }),
+          ...(appRow.ownerOnly || input.line === undefined ? {} : { line: input.line }),
+          ...(appRow.ownerOnly || input.col === undefined ? {} : { col: input.col }),
           occurrences: 1,
         });
 

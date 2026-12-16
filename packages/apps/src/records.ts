@@ -445,6 +445,7 @@ export const AppPublishInput = z
     dataSchema: AppDataSchemaSchema.optional().describe("Optional KV data schema version pinned to this release"),
     allowIncompatibleSchema: z.boolean().optional().describe("Explicitly permit switching across incompatible data schemas"),
     pinned: z.boolean().optional().describe("Pin the app in Cockpit gallery/navigation"),
+    ownerOnly: z.boolean().optional().describe("Set owner-only visibility when creating an app. Later releases inherit it."),
     note: z.string().trim().min(1).max(500).optional().describe("Release note for this version"),
   })
   .superRefine((input, ctx) => {
