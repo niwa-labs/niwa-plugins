@@ -94,7 +94,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   // Zone I: needs no host; at most the contracts entry of core.
   "@niwa-labs/script": { ...lib(), entries: [".", "./api"] },
   "@niwa-labs/flow": lib({ "@niwa-labs/script": "*" }),
-  "@niwa-labs/harness": lib({ ...CONTRACTS, "@niwa-labs/sandbox": "*" }),
+  "@niwa-labs/harness": { ...lib({ ...CONTRACTS, "@niwa-labs/sandbox": "*" }), entries: [".", "./options"] },
   "@niwa-labs/acp": lib({ ...CONTRACTS, "@niwa-labs/harness": "*" }),
   "@niwa-labs/harness-agy": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
   "@niwa-labs/harness-claude": lib(KIND_DEPS),
@@ -357,6 +357,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     ...leaf(
       "composition",
       {
+        "@niwa-labs/harness": ["./options"],
         "@niwa-labs/sessions": RECORDS,
         "@niwa-labs/workflow": RECORDS,
         "@niwa-labs/flow": "*",
@@ -380,6 +381,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     ...leaf(
       "composition",
       {
+        "@niwa-labs/harness": ["./options"],
         "@niwa-labs/upstream-map": "*",
         "@niwa-labs/surface": "*",
         ...SCRIPT_TYPES,
