@@ -13,15 +13,15 @@
 
 import { and, asc, eq, gt, inArray, or } from "drizzle-orm";
 import { z } from "zod";
-import { IntegrityError, ValidationError, decodeCursor, encodeCursor, hashCursorFilter, recordId } from "@niwa-labs/core";
-import type { ActionContext, RecordType } from "@niwa-labs/core";
+import { IntegrityError, ValidationError, decodeCursor, encodeCursor, hashCursorFilter, recordId } from "@niwa-labs/niwa/core";
+import type { ActionContext, RecordType } from "@niwa-labs/niwa/core";
 
 /** Outcome of probing an in-flight merge or cancellation against GitLab. */
 export type MergeProbeResult<T> =
   | { readonly status: "completed"; readonly value: T }
   | { readonly status: "failed"; readonly error: string }
   | { readonly status: "unknown" };
-import type { DrizzleDb, PluginDb } from "@niwa-labs/plugin";
+import type { DrizzleDb, PluginDb } from "@niwa-labs/niwa/plugin";
 
 import { forgePrMergeCancel } from "./actions.ts";
 import type { MergeOutcome, PendingMerge } from "./actions.ts";

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
-import type { PluginApi } from "@niwa-labs/plugin";
+import type { PluginApi } from "@niwa-labs/niwa/plugin";
 
 import {
   HANDOFF_PROMPT_MARKER,

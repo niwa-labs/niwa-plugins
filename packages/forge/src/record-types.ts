@@ -13,7 +13,7 @@
  * text of a comment is read with `forge.comment.read`, whose result is the step's own.
  */
 
-import { record } from "@niwa-labs/core";
+import { record } from "@niwa-labs/niwa/core";
 import { z } from "zod";
 
 import { ForgeHost, ProjectPath, RefName } from "./targets.ts";

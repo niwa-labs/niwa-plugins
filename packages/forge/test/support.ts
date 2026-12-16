@@ -4,12 +4,12 @@
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { grant, principalOf } from "@niwa-labs/core";
-import type { Action, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { connect, createNiwa, tempHome } from "@niwa-labs/testing";
-import type { NiwaApi } from "@niwa-labs/testing";
+import { grant, principalOf } from "@niwa-labs/niwa/core";
+import type { Action, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { connect, createNiwa, tempHome } from "@niwa-labs/niwa/testing";
+import type { NiwaApi } from "@niwa-labs/niwa/testing";
 
 import { forge, secret } from "../src/index.ts";
 import type { ForgeOptions } from "../src/index.ts";

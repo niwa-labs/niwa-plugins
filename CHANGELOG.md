@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0 — 2026-12-16
+
+- Rename all fifteen workspace plugins to `@niwa-labs/niwa-*` and migrate
+  imports to `@niwa-labs/niwa/*` subpaths with `@niwa-labs/niwa` and
+  `drizzle-orm` declared as peer dependencies for public Bun-first npm
+  distribution via GitHub Actions OIDC trusted publishing.
+- Add `@niwa-labs/niwa-gate` for opt-in three-tier shell command approval with
+  an embedded bash parser, and `@niwa-labs/niwa-initiative` for scoped
+  autonomous duties, free observation, reflection, and companion Apps.
+- Upgrade `@niwa-labs/niwa-swarm` with shared worktree cleanup policies, long
+  `swarm.wait` timeouts with attention and event wakeups, vendor-based review
+  enforcement, approved catalogs, mission budgets, and persistent worker starts.
+- Harden `@niwa-labs/niwa-apps` with owner-only private app visibility, version
+  guards, a personal development view, and `@niwa-labs/niwa/ui-kit` browser
+  allowlisting.
+
 ## 0.5.1 — 2026-12-14
 
 - Support host-configured `autoApprovedActions` in `@niwa-labs/apps` so

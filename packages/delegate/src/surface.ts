@@ -1,5 +1,5 @@
 /**
- * Surface source, glance slice (`delegate.decisions`), and UI module manifest for `@niwa-labs/delegate`.
+ * Surface source, glance slice (`delegate.decisions`), and UI module manifest for `@niwa-labs/niwa-delegate`.
  *
  * Pure server module (zero React or browser UI imports).
  */
@@ -7,7 +7,7 @@
 import { fileURLToPath } from "node:url";
 import { inArray } from "drizzle-orm";
 import { z } from "zod";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   defineSlice,
   defineSource,
@@ -20,7 +20,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import { delegateDecisionsTable } from "./index.ts";
 import { DecisionMade, DecisionRevoked, type DecisionKind } from "./records.ts";

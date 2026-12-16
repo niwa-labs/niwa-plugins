@@ -1,6 +1,6 @@
-import { action, DeniedError, type ActionDb, type Caller } from "@niwa-labs/core";
-import type { PluginApi } from "@niwa-labs/plugin";
-import { timerSleepRequest, TimerSlept } from "@niwa-labs/timer/records";
+import { action, DeniedError, type ActionDb, type Caller } from "@niwa-labs/niwa/core";
+import type { PluginApi } from "@niwa-labs/niwa/plugin";
+import { timerSleepRequest, TimerSlept } from "@niwa-labs/niwa/timer/records";
 import { Linked, Delivery, type Duty, type Scope, initiativeDelegate, initiativeRefresh } from "./records.ts";
 import { get, check, submit, type Episode } from "./duty.ts";
 import { read, id } from "./store.ts";

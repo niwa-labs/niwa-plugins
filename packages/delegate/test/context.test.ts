@@ -3,9 +3,9 @@
 
 import { expect, test } from "bun:test";
 
-import { action } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import { createNiwa, tempHome } from "@niwa-labs/testing";
+import { action } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { createNiwa, tempHome } from "@niwa-labs/niwa/testing";
 
 import { contextSource } from "../src/records.ts";
 import type { ContextRequest } from "../src/records.ts";

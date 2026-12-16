@@ -1,6 +1,6 @@
 /** What the evidence screen makes of attestations and of the requirement a person asks about. */
 
-import type { Address } from "@niwa-labs/core";
+import type { Address } from "@niwa-labs/niwa/core";
 
 import type { Attestation, Claim, Requirement, Uncovered } from "../records.ts";
 

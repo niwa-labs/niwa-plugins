@@ -1,4 +1,4 @@
-# @niwa-labs/commitments
+# @niwa-labs/niwa-commitments
 
 A plugin for commitments: what was promised, by when, delivery, and whether it was kept.
 
@@ -20,9 +20,9 @@ A plugin for commitments: what was promised, by when, delivery, and whether it w
   a card with a cancel button for the viewer who may use it (`./cockpit`).
 
 A script waits for or reads one commitment with the data typed, through the builders of
-`@niwa-labs/commitments/records`: `await wait(commitmentKept(id), { timeout: "2h" })`, and likewise
+`@niwa-labs/niwa-commitments/records`: `await wait(commitmentKept(id), { timeout: "2h" })`, and likewise
 `commitmentMissed`, `commitmentDelivered`, `commitmentCancelled`, `commitmentDeclined`, `commitmentMade`
 and `commitmentProposed`.
 
-The deadline is a sleep of `@niwa-labs/timer`, asked through `timer.sleep.request`; the inbox is
-`@niwa-labs/agent`'s, so a host with commitments installs both.
+The deadline is a sleep of `@niwa-labs/niwa/timer`, asked through `timer.sleep.request`; the inbox is
+`@niwa-labs/niwa/agent`'s, so a host with commitments installs both.

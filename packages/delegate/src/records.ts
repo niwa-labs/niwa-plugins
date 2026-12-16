@@ -7,9 +7,9 @@
  * bounds; and what nobody may decide it forwards to the owner, whose answer becomes his decision.
  */
 
-import { Address, AnswerSchema, EntityDescription, IdText, QuestionSchema, actionRef, idSchema, record } from "@niwa-labs/core";
-import type { Id } from "@niwa-labs/core";
-import { QuestionName, RequestId } from "@niwa-labs/requests/records";
+import { Address, AnswerSchema, EntityDescription, IdText, QuestionSchema, actionRef, idSchema, record } from "@niwa-labs/niwa/core";
+import type { Id } from "@niwa-labs/niwa/core";
+import { QuestionName, RequestId } from "@niwa-labs/niwa/requests/records";
 import { z } from "zod";
 
 import { JournalPosition } from "./context.ts";

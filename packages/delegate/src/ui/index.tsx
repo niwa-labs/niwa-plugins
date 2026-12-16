@@ -1,5 +1,5 @@
 /**
- * Trusted product screen for `@niwa-labs/delegate` (`delegate.decisions`):
+ * Trusted product screen for `@niwa-labs/niwa-delegate` (`delegate.decisions`):
  * standing policy decisions, filtering by area/revoked, detail inspection, and owner revocation.
  */
 
@@ -12,8 +12,8 @@ import {
   useNiwa,
   type ScreenComponentProps,
   type UiModuleBundle,
-} from "@niwa-labs/ui";
-import { Alert, Button, Card, CopyValue, EmptyState } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Alert, Button, Card, CopyValue, EmptyState } from "@niwa-labs/niwa/ui-kit";
 
 import type { DecisionListItem } from "../records.ts";
 

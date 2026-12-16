@@ -1,4 +1,4 @@
-import { actionRef, record } from "@niwa-labs/core";
+import { actionRef, record } from "@niwa-labs/niwa/core";
 import { z } from "zod";
 
 export const Key = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);

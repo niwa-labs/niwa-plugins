@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { z } from "zod";
 
-import { OptionIdSchema, action, owner } from "@niwa-labs/core";
-import type { Answer, Question, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { RequestAnswered, requestAsk, requestGet } from "@niwa-labs/requests/records";
+import { OptionIdSchema, action, owner } from "@niwa-labs/niwa/core";
+import type { Answer, Question, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { RequestAnswered, requestAsk, requestGet } from "@niwa-labs/niwa/requests/records";
 import {
   REVERSE_QUESTION,
   SessionReverseAsked,
@@ -14,9 +14,9 @@ import {
   sessionEnd,
   sessionRead,
   sessionStart,
-} from "@niwa-labs/sessions/records";
-import { createNiwa, eventually, requests, tempHome } from "@niwa-labs/testing";
-import type { Host } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/sessions/records";
+import { createNiwa, eventually, requests, tempHome } from "@niwa-labs/niwa/testing";
+import type { Host } from "@niwa-labs/niwa/testing";
 
 import {
   GATE_DECISION_SPEC,
@@ -77,7 +77,7 @@ function filePermission(
 }
 
 /**
- * Lightweight test harness plugin that mimics `@niwa-labs/sessions` reverse requests
+ * Lightweight test harness plugin that mimics `@niwa-labs/niwa/sessions` reverse requests
  * and records `SessionStarted` + `SessionReverseAsked` -> `RequestCreated` (linked by cause).
  */
 function makeMockSessionsPlugin(opts?: {

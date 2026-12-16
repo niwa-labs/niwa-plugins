@@ -3,11 +3,11 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { recordId } from "@niwa-labs/core";
-import type { Action, ActionContext, Address, Caller, OperationId, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { PluginApi } from "@niwa-labs/plugin";
-import { baseStack, createNiwa, tempHome } from "@niwa-labs/testing";
+import { recordId } from "@niwa-labs/niwa/core";
+import type { Action, ActionContext, Address, Caller, OperationId, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { PluginApi } from "@niwa-labs/niwa/plugin";
+import { baseStack, createNiwa, tempHome } from "@niwa-labs/niwa/testing";
 
 import { commitments } from "../src/index.ts";
 

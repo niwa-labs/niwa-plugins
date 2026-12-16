@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { plugin } from "@niwa-labs/plugin";
+import { plugin } from "@niwa-labs/niwa/plugin";
 import {
   SessionAdmissionChanged,
   SessionToolDelta,
   SessionTurnSettled,
-} from "@niwa-labs/sessions/records";
-import { grant, principalOf } from "@niwa-labs/core";
-import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/sessions/records";
+import { grant, principalOf } from "@niwa-labs/niwa/core";
+import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import {
   computeRealizedCpm,
   swarm,

@@ -1,7 +1,7 @@
 /**
- * Pure-server surface source, glance slice, and UI module manifest for `@niwa-labs/triage`.
+ * Pure-server surface source, glance slice, and UI module manifest for `@niwa-labs/niwa-triage`.
  *
- * Strictly React-free: imports only `@niwa-labs/surface/contract` and server-side triage types.
+ * Strictly React-free: imports only `@niwa-labs/niwa/surface/contract` and server-side triage types.
  * Keyed by report `id`, invalidating only that report's id on `triage.reported`, and projecting
  * the latest diagnosis per subject with summary redaction for `publicLine`.
  */
@@ -27,7 +27,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import {
   TriageCategory,

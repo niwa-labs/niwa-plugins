@@ -9,8 +9,8 @@
  * the two in step.
  */
 
-import { Address, actionRef } from "@niwa-labs/core";
-import type { ActionRef } from "@niwa-labs/core";
+import { Address, actionRef } from "@niwa-labs/niwa/core";
+import type { ActionRef } from "@niwa-labs/niwa/core";
 import { z } from "zod";
 
 /** A position in the journal: the sequence number of a record. */

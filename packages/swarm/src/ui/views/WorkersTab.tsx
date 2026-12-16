@@ -1,6 +1,6 @@
 import { Avatar } from "./Mascot.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { target, useNavigation, useNiwa } from "@niwa-labs/ui";
+import { target, useNavigation, useNiwa } from "@niwa-labs/niwa/ui";
 import {
   ChatComposer,
   GuardButton,
@@ -12,7 +12,7 @@ import {
   useGuardedAction,
   type ToolCallState,
   type WorkState,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 import {
   callSwarm,
   formatError,

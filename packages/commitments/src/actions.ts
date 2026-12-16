@@ -2,9 +2,9 @@
  * Pure browser-safe Zod schemas and typed action references of the commitments module.
  */
 
-import { Address, EntityDescription, IdText, actionRef, idSchema } from "@niwa-labs/core";
-import type { Id } from "@niwa-labs/core";
-import { RequestId } from "@niwa-labs/requests/records";
+import { Address, EntityDescription, IdText, actionRef, idSchema } from "@niwa-labs/niwa/core";
+import type { Id } from "@niwa-labs/niwa/core";
+import { RequestId } from "@niwa-labs/niwa/requests/records";
 import { z } from "zod";
 
 export const AgentName = z

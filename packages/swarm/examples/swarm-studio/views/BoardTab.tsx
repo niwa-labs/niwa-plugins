@@ -1,6 +1,6 @@
 import { Avatar } from "./Mascot.tsx";
 import { useEffect, useMemo, useState } from "react";
-import { Markdown } from "@niwa-labs/ui-kit";
+import { Markdown } from "@niwa-labs/niwa/ui-kit";
 import {
   call,
   formatError,

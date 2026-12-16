@@ -1,12 +1,12 @@
 import { and, eq, inArray, or } from "drizzle-orm";
-import type { Address, JournalReader, RecordType, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { Address, JournalReader, RecordType, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/niwa/core";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   RequestAnswered,
   RequestCancelledRecord,
   RequestCreated,
   RequestExpiredRecord,
-} from "@niwa-labs/requests/records";
+} from "@niwa-labs/niwa/requests/records";
 import {
   SessionEnded,
   SessionMarked,
@@ -14,7 +14,7 @@ import {
   SessionStarted,
   SessionTurnEnded,
   SessionTurnSettled,
-} from "@niwa-labs/sessions/records";
+} from "@niwa-labs/niwa/sessions/records";
 import type { z } from "zod";
 import type { SwarmTx } from "./artifacts.ts";
 import { TERMINAL_MISSION_STATES } from "./contracts.ts";

@@ -1,6 +1,6 @@
 /**
- * Trusted `UI_MODULE` bundle for `@niwa-labs/apps` built strictly on `@niwa-labs/ui`
- * and `@niwa-labs/ui-kit` (zero legacy `@niwa-labs/cockpit-sdk`).
+ * Trusted `UI_MODULE` bundle for `@niwa-labs/niwa-apps` built strictly on `@niwa-labs/niwa/ui`
+ * and `@niwa-labs/niwa/ui-kit` (zero legacy `@niwa-labs/cockpit-sdk`).
  *
  * Screens:
  * - `apps.gallery`: published Niwa Apps gallery with All/Pinned filter, search, version rollback, and removal.
@@ -22,8 +22,8 @@ import {
   type DiscussDraftInput,
   type ScreenComponentProps,
   type UiModuleBundle,
-} from "@niwa-labs/ui";
-import { Badge, Button, Input, Spinner, formatAgo } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Badge, Button, Input, Spinner, formatAgo } from "@niwa-labs/niwa/ui-kit";
 
 import type { AppDetail, AppListOutput, AppSummary } from "../records.ts";
 

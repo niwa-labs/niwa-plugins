@@ -10,7 +10,7 @@ import { realpathSync } from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { eventually, requests, timers, workflow } from "@niwa-labs/testing";
+import { eventually, requests, timers, workflow } from "@niwa-labs/niwa/testing";
 
 import { forgeRepoSync, forgeRepoWatch } from "../src/index.ts";
 import { sha } from "./fake-gitlab.ts";
@@ -133,12 +133,12 @@ test("the check of a script holds the data of a builder's wait to the record's s
 
 /**
  * Register a script written where the package is installed, as a delivery script in a repository that
- * depends on forge is: the stored copy imports `@niwa-labs/forge/flow` by the name of the package.
+ * depends on forge is: the stored copy imports `@niwa-labs/niwa-forge/flow` by the name of the package.
  */
 async function registeredByName(host: ForgeHost, name: string, lines: readonly string[]): Promise<string> {
   const dir = join(host.home, "by-name");
   await mkdir(join(dir, "node_modules", "@niwa-labs"), { recursive: true });
-  await symlink(realpathSync(join(import.meta.dir, "..")), join(dir, "node_modules", "@niwa-labs", "forge"), "dir").catch(() => undefined);
+  await symlink(realpathSync(join(import.meta.dir, "..")), join(dir, "node_modules", "@niwa-labs", "niwa-forge"), "dir").catch(() => undefined);
   const file = join(dir, name);
   await writeFile(file, lines.join("\n"));
   return (await call(host, "workflow.register", { file })).id;
@@ -147,7 +147,7 @@ async function registeredByName(host: ForgeHost, name: string, lines: readonly s
 test("a stored script imports forge's flow helpers by the name of the package", async () => {
   const host = await served();
   const id = await registeredByName(host, "land.ts", [
-    'import { durationMs, land } from "@niwa-labs/forge/flow";',
+    'import { durationMs, land } from "@niwa-labs/niwa-forge/flow";',
     'export default workflow({ description: "Land with the forge helpers", output: z.json() }, async () => ({ minute: durationMs("1m"), land: typeof land }));',
   ]);
   const { run } = await call(host, "workflow.start", { id });
@@ -159,7 +159,7 @@ test("an automatic landing in a stored script ends when the merge is recorded, n
   const mr = openMr(host);
   await sync(host);
   const id = await registeredByName(host, "land-auto.ts", [
-    'import { land } from "@niwa-labs/forge/flow";',
+    'import { land } from "@niwa-labs/niwa-forge/flow";',
     `const repo = ${REPO};`,
     'export default workflow({ description: "Land when the pipeline passes", uses: ["niwa.records.read", "forge.pr.merge@gitlab.example.com/acme/billing/pr/7", "forge.pr.read@gitlab.example.com/acme/billing/pr/7"], output: z.json() }, async () =>',
     `  land("land", { pr: { repo, number: 7 }, expectHead: ${JSON.stringify(sha("topic-1"))}, method: "merge", auto: true }));`,
@@ -178,7 +178,7 @@ test("a stored script waits until a pull request is merged or closed, whichever 
   const mr = openMr(host);
   await sync(host);
   const id = await registeredByName(host, "ended.ts", [
-    'import { untilPrEnded } from "@niwa-labs/forge/flow";',
+    'import { untilPrEnded } from "@niwa-labs/niwa-forge/flow";',
     `const repo = ${REPO};`,
     'export default workflow({ description: "Wait for the end of a pull request", uses: ["niwa.records.read"], output: z.json() }, async () =>',
     '  untilPrEnded("ended", { pr: { repo, number: 7 }, timeout: "1h" }));',

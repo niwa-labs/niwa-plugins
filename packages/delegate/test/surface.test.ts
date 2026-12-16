@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { recordId, seq, streamId, timestamp } from "@niwa-labs/core";
-import type { Caller, ClientId, Principal, PrincipalId, StoredRecord } from "@niwa-labs/core";
-import type { ReadContext, ReadSnapshot } from "@niwa-labs/surface/contract";
-import { baseStack, connectAsOwner, createNiwa, tempHome } from "@niwa-labs/testing";
+import { recordId, seq, streamId, timestamp } from "@niwa-labs/niwa/core";
+import type { Caller, ClientId, Principal, PrincipalId, StoredRecord } from "@niwa-labs/niwa/core";
+import type { ReadContext, ReadSnapshot } from "@niwa-labs/niwa/surface/contract";
+import { baseStack, connectAsOwner, createNiwa, tempHome } from "@niwa-labs/niwa/testing";
 
 import { DecisionMade, DecisionRevoked, delegate, delegateDecisionsTable } from "../src/index.ts";
 import { createDelegateSurfaces } from "../src/surface.ts";

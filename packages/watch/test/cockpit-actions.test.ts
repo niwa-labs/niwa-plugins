@@ -1,9 +1,9 @@
 // The watch plugin offers its trusted UI module to the surface catalog.
 
 import { expect, test } from "bun:test";
-import { plugin } from "@niwa-labs/plugin";
-import { UI_MODULE, type UiModule } from "@niwa-labs/surface/contract";
-import { createNiwa, tempHome } from "@niwa-labs/testing";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { UI_MODULE, type UiModule } from "@niwa-labs/niwa/surface/contract";
+import { createNiwa, tempHome } from "@niwa-labs/niwa/testing";
 
 import { watch } from "../src/index.ts";
 

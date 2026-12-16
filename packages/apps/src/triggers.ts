@@ -14,10 +14,10 @@
 
 import { and, eq, isNull } from "drizzle-orm";
 
-import { stableJson } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
-import type { PluginApi, ServiceContext } from "@niwa-labs/plugin";
-import { workflowStart } from "@niwa-labs/workflow/records";
+import { stableJson } from "@niwa-labs/niwa/core";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
+import type { PluginApi, ServiceContext } from "@niwa-labs/niwa/plugin";
+import { workflowStart } from "@niwa-labs/niwa/workflow/records";
 
 import {
   appGenerationsTable,
@@ -83,7 +83,7 @@ interface ArmedTimer {
 }
 
 /**
- * Runtime trigger coordinator for `@niwa-labs/apps`.
+ * Runtime trigger coordinator for `@niwa-labs/niwa-apps`.
  * Manages both journal-event triggers (`onCommit`) and periodic schedule triggers (`service.schedule`).
  */
 export class AppTriggerEngine {

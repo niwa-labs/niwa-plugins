@@ -1,6 +1,6 @@
-/** Browser UI module bundle for `@niwa-labs/watch`. */
+/** Browser UI module bundle for `@niwa-labs/niwa-watch`. */
 
-import type { UiModuleBundle } from "@niwa-labs/ui";
+import type { UiModuleBundle } from "@niwa-labs/niwa/ui";
 
 import { watchAnomaliesScreen } from "./anomalies-screen.tsx";
 

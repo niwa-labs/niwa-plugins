@@ -6,9 +6,9 @@
 
 import { z } from "zod";
 
-import { resolveQuery } from "@niwa-labs/core";
-import type { JournalReader, StoredRecord } from "@niwa-labs/core";
-import { Subject, runSubject, tryRunSubject, trySessionSubject } from "@niwa-labs/watch/records";
+import { resolveQuery } from "@niwa-labs/niwa/core";
+import type { JournalReader, StoredRecord } from "@niwa-labs/niwa/core";
+import { Subject, runSubject, tryRunSubject, trySessionSubject } from "@niwa-labs/niwa-watch/records";
 
 import type { TriageTrigger, TriageVerdict } from "./records.ts";
 

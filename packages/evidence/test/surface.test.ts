@@ -3,8 +3,8 @@
 import { existsSync } from "node:fs";
 import { expect, test } from "bun:test";
 
-import { grant, principalOf, type ClientId } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
+import { grant, principalOf, type ClientId } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
 import {
   GLANCE_SLICE,
   ItemSchema,
@@ -18,8 +18,8 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
-import { connect, createNiwa, tempHome } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/surface/contract";
+import { connect, createNiwa, tempHome } from "@niwa-labs/niwa/testing";
 
 import { evidence, evidenceAttest } from "../src/index.ts";
 import { parsePrSubject, type EvidenceSubjectRow } from "../src/surface.ts";

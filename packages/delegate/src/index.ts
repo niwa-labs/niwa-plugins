@@ -32,11 +32,11 @@ import {
   recordId,
   stableJson,
   timestamp,
-} from "@niwa-labs/core";
-import type { Address, Answer, HandlerContext, JournalReader, OptionFlavor, Question, Seq, StoredRecord } from "@niwa-labs/core";
-import { bindingOf, plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/core";
+import type { Address, Answer, HandlerContext, JournalReader, OptionFlavor, Question, Seq, StoredRecord } from "@niwa-labs/niwa/core";
+import { bindingOf, plugin } from "@niwa-labs/niwa/plugin";
+import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 import {
   REQUEST_TYPES,
   RequestAnswered,
@@ -49,8 +49,8 @@ import {
   requestAsk,
   requestCancel,
   requestResolve,
-} from "@niwa-labs/requests/records";
-import type { RequestState } from "@niwa-labs/requests/records";
+} from "@niwa-labs/niwa/requests/records";
+import type { RequestState } from "@niwa-labs/niwa/requests/records";
 import { z } from "zod";
 
 import {

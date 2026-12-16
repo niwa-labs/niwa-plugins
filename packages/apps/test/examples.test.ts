@@ -4,10 +4,10 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
-import { action, actionName, actionRef } from "@niwa-labs/core";
-import { kvGet, kvSet } from "@niwa-labs/kv/records";
-import { createNiwa, kv, plugin, tempHome, testClock, workflow } from "@niwa-labs/testing";
-import { workflowCheck } from "@niwa-labs/workflow/records";
+import { action, actionName, actionRef } from "@niwa-labs/niwa/core";
+import { kvGet, kvSet } from "@niwa-labs/niwa/kv/records";
+import { createNiwa, kv, plugin, tempHome, testClock, workflow } from "@niwa-labs/niwa/testing";
+import { workflowCheck } from "@niwa-labs/niwa/workflow/records";
 
 import { appActivate, appGet, appKvNamespace, appPublish, apps } from "../src/index.ts";
 
@@ -20,9 +20,9 @@ afterEach(async () => {
   }
 });
 
-// Minimal forge read actions matching `@niwa-labs/forge`'s exact strict wire contracts so
+// Minimal forge read actions matching `@niwa-labs/niwa-forge`'s exact strict wire contracts so
 // `examples/pr-review/workflows/review.ts` can be checked and executed end-to-end without
-// violating `@niwa-labs/apps` -> `@niwa-labs/forge` package boundaries.
+// violating `@niwa-labs/niwa-apps` -> `@niwa-labs/niwa-forge` package boundaries.
 const RepoName = z.strictObject({
   host: z.string().min(1),
   path: z.string().min(1),
@@ -221,7 +221,7 @@ test("Level 1 workflow-launcher publishes cleanly and bundles app.tsx with share
     entrypoints: [join(dir, "app.tsx")],
     target: "browser",
     format: "esm",
-    external: ["react", "react-dom", "react-dom/client", "react/jsx-runtime", "@niwa-labs/ui-kit"],
+    external: ["react", "react-dom", "react-dom/client", "react/jsx-runtime", "@niwa-labs/niwa/ui-kit"],
     jsx: { runtime: "automatic", importSource: "react", development: false },
   });
   expect(built.success, built.logs.map((l) => l.message).join("\n")).toBe(true);
@@ -229,7 +229,7 @@ test("Level 1 workflow-launcher publishes cleanly and bundles app.tsx with share
   const imports = new Bun.Transpiler({ loader: "js" }).scanImports(code).map((i) => i.path);
   expect(imports).toContain("react");
   expect(imports).toContain("react-dom/client");
-  expect(imports).toContain("@niwa-labs/ui-kit");
+  expect(imports).toContain("@niwa-labs/niwa/ui-kit");
   expect(imports).toContain("react/jsx-runtime");
   // Relative helper `./schema-utils.ts` is bundled inline.
   expect(code).not.toContain("./schema-utils");

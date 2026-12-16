@@ -2,15 +2,15 @@
 
 import { useCallback, useEffect, useState, type ReactElement } from "react";
 
-import { isPrRef } from "@niwa-labs/surface/contract";
+import { isPrRef } from "@niwa-labs/niwa/surface/contract";
 import {
   defineScreen,
   useAction,
   useLive,
   useNiwa,
   type ScreenComponentProps,
-} from "@niwa-labs/ui";
-import { Button, CopyValue, DataValue, EmptyState, PageHeading, PageSection, StateRing } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Button, CopyValue, DataValue, EmptyState, PageHeading, PageSection, StateRing } from "@niwa-labs/niwa/ui-kit";
 
 import type { Attestation, ListedAttestation, Requirement, Uncovered } from "../records.ts";
 import {

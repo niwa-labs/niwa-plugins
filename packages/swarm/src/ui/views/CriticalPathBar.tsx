@@ -5,7 +5,7 @@ import {
   type ExecutionPhase,
   type PhasePlanPhase,
   type WorkState,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 import type {
   LaneMetric,
   MetricsSnapshot,

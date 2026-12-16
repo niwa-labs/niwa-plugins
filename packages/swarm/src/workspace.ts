@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import { sha256Hex } from "./artifacts.ts";
 import type { SwarmTx } from "./artifacts.ts";
 import { SwarmDomainError } from "./contracts.ts";

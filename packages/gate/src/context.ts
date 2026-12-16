@@ -8,7 +8,7 @@
  */
 
 import type { z } from "zod";
-import type { sessionRead } from "@niwa-labs/sessions/records";
+import type { sessionRead } from "@niwa-labs/niwa/sessions/records";
 
 export const TIER2_LIMITS = {
   commandMaxChars: 2000,

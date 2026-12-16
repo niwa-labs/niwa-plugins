@@ -7,12 +7,12 @@
 import path from "node:path";
 import type { z } from "zod";
 
-import { isToolSubject } from "@niwa-labs/core";
-import type { Address, HandlerContext, JournalReader, Question, StoredRecord, ToolSubject } from "@niwa-labs/core";
-import { WorktreeCreated, WorktreeRemoved, gitRootMatch } from "@niwa-labs/git/records";
-import type { RequestCreated } from "@niwa-labs/requests/records";
-import { SessionReverseAsked, SessionStarted, sessionGet } from "@niwa-labs/sessions/records";
-import type { SessionRef } from "@niwa-labs/sessions/records";
+import { isToolSubject } from "@niwa-labs/niwa/core";
+import type { Address, HandlerContext, JournalReader, Question, StoredRecord, ToolSubject } from "@niwa-labs/niwa/core";
+import { WorktreeCreated, WorktreeRemoved, gitRootMatch } from "@niwa-labs/niwa/git/records";
+import type { RequestCreated } from "@niwa-labs/niwa/requests/records";
+import { SessionReverseAsked, SessionStarted, sessionGet } from "@niwa-labs/niwa/sessions/records";
+import type { SessionRef } from "@niwa-labs/niwa/sessions/records";
 
 import { isPathInsideRoots } from "./parser/index.ts";
 

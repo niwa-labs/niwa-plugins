@@ -4,8 +4,8 @@
 
 import { expect, test } from "bun:test";
 
-import { resolveQuery } from "@niwa-labs/core";
-import type { TypeQuery } from "@niwa-labs/core";
+import { resolveQuery } from "@niwa-labs/niwa/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
 
 import {
   ChecksObserved,

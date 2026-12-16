@@ -2,8 +2,8 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { plugin } from "@niwa-labs/plugin";
-import { UI_MODULE, type UiModule } from "@niwa-labs/surface/contract";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { UI_MODULE, type UiModule } from "@niwa-labs/niwa/surface/contract";
 
 import { forgePrMerge, forgePrMergeCancel, forgePrMergePending, forgeRepoWatch } from "../src/index.ts";
 import { cancelInput } from "../src/ui/pulls.ts";

@@ -1,7 +1,7 @@
 /**
- * Pure-server surface sources, glance slices, and UI module manifest for `@niwa-labs/forge`.
+ * Pure-server surface sources, glance slices, and UI module manifest for `@niwa-labs/niwa-forge`.
  *
- * Strictly React-free: imports only `@niwa-labs/surface/contract` and server-side forge modules.
+ * Strictly React-free: imports only `@niwa-labs/niwa/surface/contract` and server-side forge modules.
  * Every PR update invalidates only the affected `(repo, number)` composite key (`<host>/<path>#<number>`)
  * and `lookup(keys, at)` queries only those exact rows from `forge_prs`, `forge_pr_pipelines`,
  * `forge_merges`, `forge_pr_reviews`, and `forge_pr_comments`.
@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   defineSlice,
   defineSource,
@@ -30,7 +30,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import type { PrPipeline, PrState, RepoStatus } from "./actions.ts";
 import {

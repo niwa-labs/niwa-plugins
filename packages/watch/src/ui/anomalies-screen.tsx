@@ -9,8 +9,8 @@ import {
   useNavigation,
   useNiwa,
   type ScreenComponentProps,
-} from "@niwa-labs/ui";
-import { Button, CopyValue, EmptyState, PageHeading, PageSection, StateRing } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Button, CopyValue, EmptyState, PageHeading, PageSection, StateRing } from "@niwa-labs/niwa/ui-kit";
 
 import type { Reading, WatchKind, WatchState, WatchStateCounts } from "../records.ts";
 import { decisionText, decisionTypes } from "./decisions.ts";

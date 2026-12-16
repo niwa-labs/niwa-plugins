@@ -1,9 +1,9 @@
 // The evidence plugin offers its UI_MODULE with related PR section to the surface catalog.
 
 import { expect, test } from "bun:test";
-import { plugin } from "@niwa-labs/plugin";
-import { UI_MODULE, type UiModule } from "@niwa-labs/surface/contract";
-import { createNiwa, tempHome } from "@niwa-labs/testing";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { UI_MODULE, type UiModule } from "@niwa-labs/niwa/surface/contract";
+import { createNiwa, tempHome } from "@niwa-labs/niwa/testing";
 
 import { evidence } from "../src/index.ts";
 

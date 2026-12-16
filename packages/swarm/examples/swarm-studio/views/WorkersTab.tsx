@@ -11,7 +11,7 @@ import {
   useGuardedAction,
   type ToolCallState,
   type WorkState,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 import {
   call,
   formatError,

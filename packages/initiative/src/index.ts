@@ -1,7 +1,7 @@
 import { installLinks, type Handoff } from "./links.ts";
-import { action, actionName, type Address, DeniedError, type Caller, type StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import { TimerSlept, timerSleepRequest } from "@niwa-labs/timer/records";
+import { action, actionName, type Address, DeniedError, type Caller, type StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { TimerSlept, timerSleepRequest } from "@niwa-labs/niwa/timer/records";
 import {
   Scope,
   Duty,

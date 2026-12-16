@@ -1,5 +1,5 @@
 /**
- * Action implementations for `@niwa-labs/apps`:
+ * Action implementations for `@niwa-labs/niwa-apps`:
  * `app.publish`, `app.list`, `app.get`, `app.activate`, `app.approve`,
  * `app.workflow.start`, `app.remove`, `app.open`, `app.report`.
  */
@@ -16,12 +16,12 @@ import {
   hashCursorFilter,
   previewText,
   stableJson,
-} from "@niwa-labs/core";
-import type { Action, Caller, JournalReader } from "@niwa-labs/core";
-import { kvDelete, kvList } from "@niwa-labs/kv/records";
-import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
-import { SessionMarked, SessionStarted } from "@niwa-labs/sessions/records";
-import { workflowStart } from "@niwa-labs/workflow/records";
+} from "@niwa-labs/niwa/core";
+import type { Action, Caller, JournalReader } from "@niwa-labs/niwa/core";
+import { kvDelete, kvList } from "@niwa-labs/niwa/kv/records";
+import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
+import { SessionMarked, SessionStarted } from "@niwa-labs/niwa/sessions/records";
+import { workflowStart } from "@niwa-labs/niwa/workflow/records";
 
 import { APP_SDK_VERSION, buildReleaseDocument } from "./builder.ts";
 import {
@@ -353,7 +353,7 @@ function computeAppEffectivePolicy(
   };
 }
 
-/** Build all actions of `@niwa-labs/apps`. */
+/** Build all actions of `@niwa-labs/niwa-apps`. */
 export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any>[] {
   const { api, home, now, triggerEngine } = deps;
   const resolveAuthor = deps.resolveAuthor ?? resolveSessionAuthor;

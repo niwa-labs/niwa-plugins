@@ -5,7 +5,7 @@
 // (zero Swarm-owned retry or quota logic!), and clean `continueAsNew` rotation every 512 commands
 // or 2 MiB of replay input.
 
-import type { ScriptApi, WaitAnySource } from "@niwa-labs/script";
+import type { ScriptApi, WaitAnySource } from "@niwa-labs/niwa/script";
 
 declare const workflow: ScriptApi["workflow"];
 declare const z: ScriptApi["z"];

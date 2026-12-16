@@ -1,5 +1,5 @@
 /**
- * Structured types for zero-dependency shell command parsing in `@niwa-labs/gate`.
+ * Structured types for zero-dependency shell command parsing in `@niwa-labs/niwa-gate`.
  */
 
 export interface ShellAnalysisContext {

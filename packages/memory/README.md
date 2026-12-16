@@ -1,10 +1,10 @@
-# @niwa-labs/memory
+# @niwa-labs/niwa-memory
 
 A plugin for agent memory: notes with sources and confirmation, pages, a top layer, consolidation and intake of session digests.
 
 ```ts
-import { agents } from "@niwa-labs/agent";
-import { memory } from "@niwa-labs/memory";
+import { agents } from "@niwa-labs/niwa/agent";
+import { memory } from "@niwa-labs/niwa-memory";
 
 const sessionsModule = sessions({ harnesses });
 const agentsModule = agents({ agents: [rin] });

@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
 
-import { isCallTarget, record } from "@niwa-labs/core";
-import type { Action, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin, PluginApi } from "@niwa-labs/plugin";
-import { createNiwa, eventually, tempHome, testClock } from "@niwa-labs/testing";
-import type { TestClock } from "@niwa-labs/testing";
+import { isCallTarget, record } from "@niwa-labs/niwa/core";
+import type { Action, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin, PluginApi } from "@niwa-labs/niwa/plugin";
+import { createNiwa, eventually, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import type { TestClock } from "@niwa-labs/niwa/testing";
 
 import { watch } from "../src/index.ts";
 import { Subject, WatchRecovered, WatchStuck, runSubject, sessionSubject, subjectTarget, watchGet, watchList } from "../src/records.ts";

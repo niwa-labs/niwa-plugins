@@ -9,7 +9,7 @@
  */
 
 import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 
 import {
   Condition,

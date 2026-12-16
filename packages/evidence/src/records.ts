@@ -12,8 +12,8 @@
  * `mergeSha`, `pipeline`), so a pipeline record can be attested as it is.
  */
 
-import { Address, actionRef, queryOf, record } from "@niwa-labs/core";
-import type { TypeQuery } from "@niwa-labs/core";
+import { Address, actionRef, queryOf, record } from "@niwa-labs/niwa/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
 import { z } from "zod";
 
 /** A full commit id: a SHA-1 (40 hex characters) or a SHA-256 (64) object id. */

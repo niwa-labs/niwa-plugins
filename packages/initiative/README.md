@@ -12,8 +12,8 @@ the personal Rin composition gets its instance there. A corporate host needs
 neither Rin nor personal data.
 
 ```ts
-import { initiative } from "@niwa-labs/initiative";
-import { TimerFired } from "@niwa-labs/timer/records";
+import { initiative } from "@niwa-labs/niwa-initiative";
+import { TimerFired } from "@niwa-labs/niwa/timer/records";
 
 const owner = { namespace: "fixture", user: "alice" };
 const review = initiative({
@@ -112,8 +112,8 @@ evidence. To analyze unfamiliar patterns, attach an observer in the host
 composition. See Observation v2 in CONTRACT.md for the typed callbacks.
 
 ```ts
-import {sessionObserver, type Observer} from "@niwa-labs/initiative"
-import {actionName} from "@niwa-labs/core"
+import {sessionObserver, type Observer} from "@niwa-labs/niwa-initiative"
+import {actionName} from "@niwa-labs/niwa/core"
 
 const observer: Observer = {
   authorize: canReadSource,

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useNiwa } from "@niwa-labs/ui";
+import { useNiwa } from "@niwa-labs/niwa/ui";
 import type { MemberView, MissionSnapshot } from "../contracts.ts";
 import { snapshotActivity, streamSlots, watchActivity, type Activity } from "../live-activity.ts";
 import { mascot, memberMood, type Mood } from "../mascot.ts";

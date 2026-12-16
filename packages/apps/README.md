@@ -1,4 +1,4 @@
-# @niwa-labs/apps
+# @niwa-labs/niwa-apps
 
 Publishes and hosts versioned interactive web apps directly on the Niwa host.
 
@@ -36,12 +36,12 @@ but cannot register bundled workflows in the shared workflow catalogue.
 Reference apps live in `examples/`:
 
 - `examples/commitments-board` — single-file HTML board over `commitment.*` and `memory.*`.
-- `examples/workflow-launcher` — `.tsx` app using shared `react` and `@niwa-labs/ui-kit` over `workflow.*` and `niwa.state`.
+- `examples/workflow-launcher` — `.tsx` app using shared `react` and `@niwa-labs/niwa/ui-kit` over `workflow.*` and `niwa.state`.
 - `examples/pr-review` — app with a bundled sandboxed `workflows/review.ts` over `forge.*`.
 
 ## Personal development view
 
-Import developmentApp from @niwa-labs/apps on a personal test host. Publish
+Import developmentApp from @niwa-labs/niwa-apps on a personal test host. Publish
 developmentApp() with app.publish, review the exact workflow.runs and
 workflow.inspect permissions and approve with expectedHead set to null.
 For a managed upgrade pass the last installed digest to developmentApp and

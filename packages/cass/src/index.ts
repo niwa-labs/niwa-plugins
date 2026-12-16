@@ -1,7 +1,7 @@
 /**
- * Optional `cass` cross-session history search accelerator plugin (`@niwa-labs/cass`).
+ * Optional `cass` cross-session history search accelerator plugin (`@niwa-labs/niwa-cass`).
  *
- * Offers `HISTORY_ACCELERATOR` to `@niwa-labs/history` and `@niwa-labs/sessions`. When `cass` is
+ * Offers `HISTORY_ACCELERATOR` to `@niwa-labs/niwa/history` and `@niwa-labs/niwa/sessions`. When `cass` is
  * installed and its index is ready, cross-session search delegates supported, canonically
  * root-matched harnesses (`claude`, `codex`, `pi`, `grok`, `opencode`) to `cass` while leaving all
  * unsupported harnesses (`minimax`/`ncode`/`mcode`, `agy`, `zcode`, `deepseek`, custom profiles),
@@ -11,8 +11,8 @@
 
 import { existsSync } from "node:fs";
 
-import { action } from "@niwa-labs/core";
-import { HISTORY_ACCELERATOR, plugin } from "@niwa-labs/plugin";
+import { action } from "@niwa-labs/niwa/core";
+import { HISTORY_ACCELERATOR, plugin } from "@niwa-labs/niwa/plugin";
 import type {
   HistoryAcceleratorCoverage,
   HistoryAcceleratorHit,
@@ -21,7 +21,7 @@ import type {
   HistoryAcceleratorSearchResult,
   HistoryStorageDescriptor,
   Plugin,
-} from "@niwa-labs/plugin";
+} from "@niwa-labs/niwa/plugin";
 
 import {
   CassClient,

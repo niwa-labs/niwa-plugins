@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/testing";
-import { grant, principalOf } from "@niwa-labs/core";
+import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import { grant, principalOf } from "@niwa-labs/niwa/core";
 import {
   grantExternalAccess,
   openBoardPath,

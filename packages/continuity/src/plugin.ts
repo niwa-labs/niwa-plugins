@@ -1,5 +1,5 @@
 /**
- * Standalone `@niwa-labs/continuity` Niwa plugin wiring all 40 `continuity.*` actions,
+ * Standalone `@niwa-labs/niwa-continuity` Niwa plugin wiring all 40 `continuity.*` actions,
  * SQLite migrations, zero-attach reconciliation, dual-clock idle distillation,
  * Living Blackboard workstreams, 3-valued conditional return triggers, 4 MVP detectors,
  * and 3-stage sleep consolidation (`Light -> REM -> Deep`) with atomic memory apply.
@@ -9,13 +9,13 @@
 
 import { randomBytes } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, lte } from "drizzle-orm";
-import { action, stableJson } from "@niwa-labs/core";
-import type { ActionContext, Caller, Principal, StoredRecord, SyncResult } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin, PluginApi, ServiceContext } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
-import { sleepKey, timerSleepRequest } from "@niwa-labs/timer/records";
-import { SwarmRollup } from "@niwa-labs/swarm/records";
+import { action, stableJson } from "@niwa-labs/niwa/core";
+import type { ActionContext, Caller, Principal, StoredRecord, SyncResult } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin, PluginApi, ServiceContext } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
+import { sleepKey, timerSleepRequest } from "@niwa-labs/niwa/timer/records";
+import { SwarmRollup } from "@niwa-labs/niwa-swarm/records";
 import { createContinuitySurfaces } from "./surface.ts";
 
 import {

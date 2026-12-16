@@ -1,5 +1,5 @@
 /**
- * Trusted product screen for `@niwa-labs/plan` (`plan.active`):
+ * Trusted product screen for `@niwa-labs/niwa-plan` (`plan.active`):
  * active plans ordered open-first, progress bar, revision diff against `rev - 1`, and version switcher.
  */
 
@@ -12,8 +12,8 @@ import {
   useNiwa,
   type ScreenComponentProps,
   type UiModuleBundle,
-} from "@niwa-labs/ui";
-import { Alert, Button, CopyValue, EmptyState, StateRing } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Alert, Button, CopyValue, EmptyState, StateRing } from "@niwa-labs/niwa/ui-kit";
 
 import type { PlanItem, PlanSummary, PlanView } from "../records.ts";
 import {

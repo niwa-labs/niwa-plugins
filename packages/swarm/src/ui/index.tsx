@@ -7,13 +7,13 @@ import {
   useTheme,
   type ScreenComponentProps,
   type UiModuleBundle,
-} from "@niwa-labs/ui";
+} from "@niwa-labs/niwa/ui";
 import {
   GuardButton,
   GuardNotice,
   TooltipProvider,
   useGuardedAction,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 import {
   callSwarm,
   evictMissionMemoryState,

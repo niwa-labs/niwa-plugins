@@ -1,10 +1,10 @@
 /**
- * Surface domain sources, glance slices, and trusted UI module manifest for `@niwa-labs/swarm`.
+ * Surface domain sources, glance slices, and trusted UI module manifest for `@niwa-labs/niwa-swarm`.
  *
  * Pure server module (zero React or browser UI imports):
  * - `swarm.missions`: keyed by mission id; invalidates only the affected mission on `swarm.*` commits.
  * - `swarm.decisions`: keyed by `${mission}:${id}`; shares canonical `decisionKey = "request:<id>"`
- *   with `@niwa-labs/requests` so owner requests created by Swarm deduplicate cleanly across views.
+ *   with `@niwa-labs/niwa/requests` so owner requests created by Swarm deduplicate cleanly across views.
  * - `swarm.stalls`: keyed by `${mission}:${key}`; surfaces unresolved monitor incidents, circular waits,
  *   and active stall/failure attention items.
  * - `swarmUiModule()`: declares trusted Studio screens `swarm.missions` and `swarm.mission` (`owns: "mission"`).
@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   boundProgressTree,
   computeKimiCpm,
@@ -38,7 +38,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import { resolveSwarmActor, type SwarmActor } from "./acl.ts";
 import type { DecisionOption, Goal, MissionRow } from "./contracts.ts";
@@ -71,7 +71,7 @@ const REQUEST_OUTCOME_TYPES = new Set<string>([
 
 /**
  * Canonical decision deduplication key for Swarm decisions.
- * Matches `@niwa-labs/requests` (`request:<id>`) whenever backed by an owner request.
+ * Matches `@niwa-labs/niwa/requests` (`request:<id>`) whenever backed by an owner request.
  */
 export function swarmDecisionKey(mission: string, id: string, request?: string | null): string {
   return request ? `request:${request}` : `swarm-decision:${mission}:${id}`;
@@ -543,7 +543,7 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
     }
   }
 
-  // Realized work segments -> pure Kimi CPM via shared `@niwa-labs/surface/contract` helper.
+  // Realized work segments -> pure Kimi CPM via shared `@niwa-labs/niwa/surface/contract` helper.
   const workSegments: KimiSegmentInput[] = [];
   const roundsByNode = new Map<string, number>();
   const turnsByNode = new Map<string, number>();
@@ -1406,7 +1406,7 @@ export function createSwarmSurface(deps: {
   };
 }
 
-/** Static trusted `UiModule` manifest for `@niwa-labs/swarm`. */
+/** Static trusted `UiModule` manifest for `@niwa-labs/niwa-swarm`. */
 export function swarmUiModule(): UiModule {
   return defineUiModule({
     id: "swarm",

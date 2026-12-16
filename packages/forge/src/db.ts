@@ -1,5 +1,5 @@
 /**
- * Indexed Drizzle ORM tables for `@niwa-labs/forge`:
+ * Indexed Drizzle ORM tables for `@niwa-labs/niwa-forge`:
  * - `forge_repos`: watched repositories and their initial event cursors.
  * - `forge_prs` & `forge_pr_pipelines`: observed pull request state, versions, and latest pipelines.
  * - `forge_seen`: per-repository last event cursor, pipeline states, and job states.
@@ -10,9 +10,9 @@ import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { ValidationError, decodeCursor, encodeCursor, hashCursorFilter } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
-import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
+import { ValidationError, decodeCursor, encodeCursor, hashCursorFilter } from "@niwa-labs/niwa/core";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
+import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
 
 import type { ObservedPr, PrPipeline, PrState } from "./actions.ts";
 import { MAX_PIPELINES_SHOWN, PIPELINES_SHOWN } from "./prs.ts";

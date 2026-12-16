@@ -1,6 +1,6 @@
-/** Browser UI module bundle for `@niwa-labs/evidence`. */
+/** Browser UI module bundle for `@niwa-labs/niwa-evidence`. */
 
-import type { UiModuleBundle } from "@niwa-labs/ui";
+import type { UiModuleBundle } from "@niwa-labs/niwa/ui";
 
 import { evidenceGatesScreen } from "./gates-screen.tsx";
 

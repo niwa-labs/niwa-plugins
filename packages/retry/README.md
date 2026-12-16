@@ -1,9 +1,9 @@
 # Session retry
 
-Install `retryPlugin()` from `@niwa-labs/retry` alongside the sessions and timers plugins. In a workflow, import the typed effect from `@niwa-labs/retry/flow`.
+Install `retryPlugin()` from `@niwa-labs/niwa-retry` alongside the sessions and timers plugins. In a workflow, import the typed effect from `@niwa-labs/niwa-retry/flow`.
 
 ```ts
-import { retry } from "@niwa-labs/retry/flow";
+import { retry } from "@niwa-labs/niwa-retry/flow";
 
 const turn = await conversation.send("Finish the review", {
   effects: [retry({ maxAttempts: 3 })],

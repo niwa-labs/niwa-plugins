@@ -5,8 +5,8 @@ import { existsSync } from "node:fs";
 import { afterEach, expect, test } from "bun:test";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
-import { grant, principalOf, type ClientId } from "@niwa-labs/core";
-import { plugin, type PluginDb } from "@niwa-labs/plugin";
+import { grant, principalOf, type ClientId } from "@niwa-labs/niwa/core";
+import { plugin, type PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   GLANCE_SLICE,
   ItemSchema,
@@ -21,7 +21,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import {
   FORGE_MIGRATIONS,

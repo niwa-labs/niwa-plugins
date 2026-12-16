@@ -1,4 +1,4 @@
-# `@niwa-labs/triage`
+# `@niwa-labs/niwa-triage`
 
 Shadow triage plugin for diagnosing stuck sessions and paused workflow runs without mutating them.
 

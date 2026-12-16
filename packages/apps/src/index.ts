@@ -1,5 +1,5 @@
 /**
- * `@niwa-labs/apps` — published sandboxed interactive web apps hosted on Niwa.
+ * `@niwa-labs/niwa-apps` — published sandboxed interactive web apps hosted on Niwa.
  *
  * Key properties (Astra §2.7 + Owner Override #1):
  * - Zero-ceremony single plain HTML file (`app.publish({ id, html, expectedHead })`, own KV by default)
@@ -16,10 +16,10 @@
 
 import { isNotNull, isNull, sql } from "drizzle-orm";
 
-import type { Caller, JournalReader } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
+import type { Caller, JournalReader } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 
 import { buildAppsActions, resolveSessionAuthor } from "./actions.ts";
 import { APP_SDK_VERSION, BUILT_DOCUMENT_REL_PATH, buildReleaseDocument, validateAssembledAppHtml } from "./builder.ts";
@@ -87,7 +87,7 @@ export { AppTriggerEngine, type TriggerDispatchOutcome } from "./triggers.ts";
 export { appsErrorsSlice, appsPinnedSlice, appsUiModule, createAppsSource } from "./surface.ts";
 export { resolveSessionAuthor };
 
-/** Optional configuration for the `@niwa-labs/apps` plugin (`host.ts`). */
+/** Optional configuration for the `@niwa-labs/niwa-apps` plugin (`host.ts`). */
 export interface AppsOptions {
   /** Override host home directory for bundle storage (defaults to `api.home()`). */
   readonly home?: string;
@@ -116,7 +116,7 @@ export interface AppsOptions {
   readonly onTriggerEngine?: (engine: AppTriggerEngine) => void;
 }
 
-/** The `@niwa-labs/apps` plugin. */
+/** The `@niwa-labs/niwa-apps` plugin. */
 export function apps(options: AppsOptions = {}): Plugin {
   const fullAccessPlugins = [...(options.fullAccessPlugins ?? [])];
   const autoApprovedActions =

@@ -9,7 +9,7 @@
  */
 
 import { and, asc, desc, eq, gt, inArray, lte, or } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 
 import {
   canonicalSha256,
@@ -61,7 +61,7 @@ import {
 } from "./schema.ts";
 import { toSourceView, resolveScopeFromVerifiedRoot } from "./sources.ts";
 import type { z } from "zod";
-import type { SwarmRollup } from "@niwa-labs/swarm/records";
+import type { SwarmRollup } from "@niwa-labs/niwa-swarm/records";
 
 export interface StoredWorkstreamSummary {
   readonly delta: Line | null;

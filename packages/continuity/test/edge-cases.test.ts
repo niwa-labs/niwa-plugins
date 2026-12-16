@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 
-import { memoryBatchCommit } from "@niwa-labs/memory/records";
-import { unreadable, unsendable } from "@niwa-labs/testing";
+import { memoryBatchCommit } from "@niwa-labs/niwa-memory/records";
+import { unreadable, unsendable } from "@niwa-labs/niwa/testing";
 import {
   continuityDreamCandidatesTable,
   continuityDreamOpsTable,

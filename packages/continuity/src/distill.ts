@@ -10,8 +10,8 @@
 
 import { and, asc, desc, eq, inArray, lte } from "drizzle-orm";
 import { z } from "zod";
-import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
-import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/sessions/records";
+import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
+import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
 
 import {
   Actor,

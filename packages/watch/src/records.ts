@@ -9,8 +9,8 @@
 
 import { z } from "zod";
 
-import { actionRef, queryOf, record } from "@niwa-labs/core";
-import type { TypeQuery } from "@niwa-labs/core";
+import { actionRef, queryOf, record } from "@niwa-labs/niwa/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
 
 /** What a subject is doing, as the journal shows it. */
 export const WatchState = z.enum([

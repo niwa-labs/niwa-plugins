@@ -7,7 +7,7 @@
  */
 
 import { and, asc, desc, eq, inArray, lte } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 
 import {
   canonicalSha256,

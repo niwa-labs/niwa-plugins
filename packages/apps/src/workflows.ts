@@ -10,10 +10,10 @@ import { join } from "node:path";
 
 import { and, eq } from "drizzle-orm";
 
-import { EntityDescription, DESCRIPTION_MAX, DESCRIPTION_MIN } from "@niwa-labs/core";
-import type { ActionContext } from "@niwa-labs/core";
-import type { PluginDb } from "@niwa-labs/plugin";
-import { workflowCheck, workflowGet, workflowRegister } from "@niwa-labs/workflow/records";
+import { EntityDescription, DESCRIPTION_MAX, DESCRIPTION_MIN } from "@niwa-labs/niwa/core";
+import type { ActionContext } from "@niwa-labs/niwa/core";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
+import { workflowCheck, workflowGet, workflowRegister } from "@niwa-labs/niwa/workflow/records";
 
 import { appWorkflowArtifactsTable } from "./db.ts";
 import { AppRefusal, AppWorkflowCheckError } from "./errors.ts";

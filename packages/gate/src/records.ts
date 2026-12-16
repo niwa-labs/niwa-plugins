@@ -1,14 +1,14 @@
 /**
- * The records entry of `@niwa-labs/gate`: journal record contracts, Tier 2
+ * The records entry of `@niwa-labs/niwa-gate`: journal record contracts, Tier 2
  * Decision Engine spec, Tier 3 reviewer verdict schema, and typed action
  * references (`gate.evaluate`, `gate.stats`). No host runtime or side effects.
  */
 
 import { z } from "zod";
-import { actionRef, record } from "@niwa-labs/core";
-import { defineDecision } from "@niwa-labs/decision/records";
-import { RequestId } from "@niwa-labs/requests/records";
-import { SessionRefSchema } from "@niwa-labs/sessions/records";
+import { actionRef, record } from "@niwa-labs/niwa/core";
+import { defineDecision } from "@niwa-labs/niwa/decision/records";
+import { RequestId } from "@niwa-labs/niwa/requests/records";
+import { SessionRefSchema } from "@niwa-labs/niwa/sessions/records";
 
 export const GateTierSchema = z.enum(["tier1", "tier2", "tier3"]);
 export type GateTier = z.output<typeof GateTierSchema>;
@@ -27,7 +27,7 @@ export const GateReviewerVerdictSchema = z.object({
 });
 export type GateReviewerVerdict = z.output<typeof GateReviewerVerdictSchema>;
 
-/** Emitted whenever `@niwa-labs/gate` finishes evaluating a reverse permission request. */
+/** Emitted whenever `@niwa-labs/niwa-gate` finishes evaluating a reverse permission request. */
 export const GateEvaluated = record(
   "gate.evaluated",
   z.object({
@@ -56,13 +56,13 @@ export const GateEscalated = record(
   }),
 );
 
-/** All journal record types declared by `@niwa-labs/gate`. */
+/** All journal record types declared by `@niwa-labs/niwa-gate`. */
 export const GATE_TYPES = [GateEvaluated, GateEscalated] as const;
 
 /**
  * Typed Decision Engine specification for Tier 2 gray-zone command evaluation.
  *
- * Host compositions bind this spec with `@niwa-labs/decision`'s `bind(GATE_DECISION_SPEC, engine)`
+ * Host compositions bind this spec with `@niwa-labs/niwa/decision`'s `bind(GATE_DECISION_SPEC, engine)`
  * so Tier 2 runs one-shot local classification with zero tool calls.
  */
 export const GATE_DECISION_SPEC = defineDecision({
@@ -108,7 +108,7 @@ export const GATE_DECISION_SPEC = defineDecision({
 /** Deterministic dry-run evaluation of a shell command against Tier 1 policy. */
 export const gateEvaluate = actionRef("gate.evaluate", {
   description:
-    "Dry-run evaluate a shell command against `@niwa-labs/gate` Tier 1 deterministic policy and return parsed segments and decision.",
+    "Dry-run evaluate a shell command against `@niwa-labs/niwa-gate` Tier 1 deterministic policy and return parsed segments and decision.",
   input: z.strictObject({
     command: z.string().min(1).describe("Shell command string to analyze"),
     cwd: z.string().min(1).optional().describe("Starting working directory (defaults to worktreeRoot or process cwd)"),
@@ -139,7 +139,7 @@ export const gateEvaluate = actionRef("gate.evaluate", {
 
 /** Aggregate approval and escalation counts across Tier 1, Tier 2, and Tier 3. */
 export const gateStats = actionRef("gate.stats", {
-  description: "Return `@niwa-labs/gate` evaluation counts grouped by tier and decision.",
+  description: "Return `@niwa-labs/niwa-gate` evaluation counts grouped by tier and decision.",
   input: z.object({}),
   output: z.object({
     total: z.number().int().nonnegative(),

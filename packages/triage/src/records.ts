@@ -9,9 +9,9 @@
 
 import { z } from "zod";
 
-import { actionRef, queryOf, record } from "@niwa-labs/core";
-import type { TypeQuery } from "@niwa-labs/core";
-import { Subject, subjectTarget } from "@niwa-labs/watch/records";
+import { actionRef, queryOf, record } from "@niwa-labs/niwa/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
+import { Subject, subjectTarget } from "@niwa-labs/niwa-watch/records";
 
 /** Unique id of a triage report: `triage-<hex>`. */
 export const TriageIdSchema = z

@@ -1,22 +1,40 @@
 {
-  "name": "@niwa-labs/gate",
-  "version": "0.1.0",
+  "name": "@niwa-labs/niwa-gate",
+  "version": "0.6.0",
+  "description": "Three-tier shell command safety gate plugin for Niwa",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://niwa.sh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/niwa-labs/niwa-plugins.git",
+    "directory": "packages/gate"
+  },
+  "bugs": {
+    "url": "https://github.com/niwa-labs/niwa-plugins/issues"
+  },
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./records": "./src/records.ts"
   },
   "dependencies": {
-    "@niwa-labs/core": "*",
-    "@niwa-labs/decision": "*",
-    "@niwa-labs/git": "*",
-    "@niwa-labs/plugin": "*",
-    "@niwa-labs/requests": "*",
-    "@niwa-labs/sessions": "*",
     "zod": "^4.6.7"
   },
+  "peerDependencies": {
+    "@niwa-labs/niwa": "^0.10.0"
+  },
   "devDependencies": {
-    "@niwa-labs/testing": "*"
+    "@niwa-labs/niwa": "^0.10.0"
   }
 }

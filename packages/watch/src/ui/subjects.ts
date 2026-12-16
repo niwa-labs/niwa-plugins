@@ -1,6 +1,6 @@
 /** What the watch screen makes of the subjects and of the records that flag them. */
 
-import type { WorkState } from "@niwa-labs/ui-kit";
+import type { WorkState } from "@niwa-labs/niwa/ui-kit";
 
 import type { Reading, StuckKind, WatchState } from "../records.ts";
 

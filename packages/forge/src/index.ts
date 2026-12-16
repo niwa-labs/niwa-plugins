@@ -33,10 +33,10 @@ import {
   packPageWithinBytes,
   previewText,
   sliceFieldUtf8,
-} from "@niwa-labs/core";
-import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/core";
+import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 
 import {
   forgeChecksRead,
@@ -219,7 +219,7 @@ export function forge(options: ForgeOptions): Plugin {
     api.db.migrate(FORGE_MIGRATIONS);
     api.declare(...FORGE_TYPES);
     // A delivery script imports the flow helpers and builders by the name of this package: a stored copy finds it here.
-    api.offer(SCRIPT_PACKAGE, { name: "@niwa-labs/forge", root: fileURLToPath(new URL("..", import.meta.url)) });
+    api.offer(SCRIPT_PACKAGE, { name: "@niwa-labs/niwa-forge", root: fileURLToPath(new URL("..", import.meta.url)) });
     if (options.pushReaction !== undefined) {
       api.offer(BUILTIN_WORKFLOW, {
         name: "push-reaction",

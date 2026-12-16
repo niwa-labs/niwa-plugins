@@ -40,7 +40,7 @@ const PI_SESSION_FILE =
   /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/;
 const PI_NOT_A_SESSION = [".pass1.jsonl", "run-history.jsonl"];
 
-/** Type guard for formats supported cleanly by `@niwa-labs/cass`. */
+/** Type guard for formats supported cleanly by `@niwa-labs/niwa-cass`. */
 export function isSupportedCassFormat(format: string): format is SupportedCassFormat {
   return format in FORMAT_TO_CASS_AGENT;
 }

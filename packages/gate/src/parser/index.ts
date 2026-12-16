@@ -1,5 +1,5 @@
 /**
- * Zero-dependency POSIX shell analyzer for `@niwa-labs/gate`.
+ * Zero-dependency POSIX shell analyzer for `@niwa-labs/niwa-gate`.
  *
  * Parses a raw shell command into structured segments with:
  *   1. Clean `env` flag & transparent wrapper stripping (`env -u`, `env -i`, `env -C`, `env --unset=`)

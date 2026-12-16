@@ -1,11 +1,11 @@
 /**
- * Additive SQLite migrations for `@niwa-labs/continuity` (Specification Section 7).
+ * Additive SQLite migrations for `@niwa-labs/niwa-continuity` (Specification Section 7).
  *
  * Strictly creates only `continuity_*` tables, indexes, and FTS5 virtual tables without
  * altering any other plugin's tables or database mode.
  */
 
-import type { PluginMigration } from "@niwa-labs/plugin";
+import type { PluginMigration } from "@niwa-labs/niwa/plugin";
 
 export const CONTINUITY_MIGRATIONS: readonly PluginMigration[] = [
   {

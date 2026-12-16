@@ -1,6 +1,6 @@
-/** Browser UI module bundle for `@niwa-labs/triage`. */
+/** Browser UI module bundle for `@niwa-labs/niwa-triage`. */
 
-import type { UiModuleBundle } from "@niwa-labs/ui";
+import type { UiModuleBundle } from "@niwa-labs/niwa/ui";
 
 import { triageDiagnosesScreen } from "./diagnoses-screen.tsx";
 

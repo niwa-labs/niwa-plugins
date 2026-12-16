@@ -105,7 +105,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   "@niwa-labs/harness-codex": lib(KIND_DEPS),
   "@niwa-labs/harness-pi": lib(KIND_DEPS),
   "@niwa-labs/harness-zcode": lib(KIND_DEPS),
-  "@niwa-labs/harness-opencode": lib(KIND_DEPS),
+  "@niwa-labs/harness-opencode": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
   "@niwa-labs/digest": lib({ "@niwa-labs/harness": "*" }),
   "@niwa-labs/sandbox": { ...lib(), entries: [".", "./profiles"] },
   "@niwa-labs/signal": lib(CONTRACTS),
@@ -263,59 +263,59 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
 };
 
 const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
-  "@niwa-labs/apps": extraPlugin({
+  "@niwa-labs/niwa-apps": extraPlugin({
     "@niwa-labs/kv": RECORDS,
     "@niwa-labs/sessions": RECORDS,
     "@niwa-labs/workflow": RECORDS,
   }),
-  "@niwa-labs/cass": extraPlugin(),
-  "@niwa-labs/continuity": extraPlugin({
-    "@niwa-labs/commitments": RECORDS,
+  "@niwa-labs/niwa-cass": extraPlugin(),
+  "@niwa-labs/niwa-continuity": extraPlugin({
+    "@niwa-labs/niwa-commitments": RECORDS,
     "@niwa-labs/history": RECORDS,
-    "@niwa-labs/memory": RECORDS,
+    "@niwa-labs/niwa-memory": RECORDS,
     "@niwa-labs/sessions": RECORDS,
-    "@niwa-labs/swarm": RECORDS,
+    "@niwa-labs/niwa-swarm": RECORDS,
     "@niwa-labs/timer": RECORDS,
   }),
-  "@niwa-labs/forge": extraPlugin({}, PLUGIN_FLOW),
-  "@niwa-labs/gate": extraPlugin({
+  "@niwa-labs/niwa-forge": extraPlugin({}, PLUGIN_FLOW),
+  "@niwa-labs/niwa-gate": extraPlugin({
     "@niwa-labs/decision": RECORDS,
     "@niwa-labs/git": RECORDS,
     "@niwa-labs/requests": RECORDS,
     "@niwa-labs/sessions": RECORDS,
   }),
-  "@niwa-labs/initiative": extraPlugin({ "@niwa-labs/timer": RECORDS, "@niwa-labs/apps": RECORDS }),
-  "@niwa-labs/watch": extraPlugin(),
-  "@niwa-labs/triage": extraPlugin({
+  "@niwa-labs/niwa-initiative": extraPlugin({ "@niwa-labs/timer": RECORDS, "@niwa-labs/niwa-apps": RECORDS }),
+  "@niwa-labs/niwa-watch": extraPlugin(),
+  "@niwa-labs/niwa-triage": extraPlugin({
     "@niwa-labs/requests": RECORDS,
     "@niwa-labs/sessions": RECORDS,
-    "@niwa-labs/watch": RECORDS,
+    "@niwa-labs/niwa-watch": RECORDS,
     "@niwa-labs/workflow": RECORDS,
   }),
-  "@niwa-labs/retry": extraPlugin({ "@niwa-labs/sessions": RECORDS, "@niwa-labs/timer": RECORDS }, [".", "./flow"]),
-  "@niwa-labs/evidence": extraPlugin(),
-  "@niwa-labs/plan": extraPlugin(),
+  "@niwa-labs/niwa-retry": extraPlugin({ "@niwa-labs/sessions": RECORDS, "@niwa-labs/timer": RECORDS }, [".", "./flow"]),
+  "@niwa-labs/niwa-evidence": extraPlugin(),
+  "@niwa-labs/niwa-plan": extraPlugin(),
   // Memory answers delegate's request for context, whose types live in delegate's records; delegate
   // never imports memory.
-  "@niwa-labs/memory": extraPlugin({
+  "@niwa-labs/niwa-memory": extraPlugin({
     "@niwa-labs/requests": RECORDS,
     "@niwa-labs/agent": RECORDS,
-    "@niwa-labs/delegate": RECORDS,
+    "@niwa-labs/niwa-delegate": RECORDS,
     ...SCRIPT_TYPES,
   }),
-  "@niwa-labs/commitments": extraPlugin({
+  "@niwa-labs/niwa-commitments": extraPlugin({
     "@niwa-labs/agent": RECORDS,
     "@niwa-labs/requests": RECORDS,
     "@niwa-labs/tasks": RECORDS,
     "@niwa-labs/timer": RECORDS,
     ...SCRIPT_TYPES,
   }),
-  "@niwa-labs/delegate": extraPlugin({
+  "@niwa-labs/niwa-delegate": extraPlugin({
     "@niwa-labs/requests": RECORDS,
     "@niwa-labs/workflow": RECORDS,
     ...SCRIPT_TYPES,
   }),
-  "@niwa-labs/swarm": extraPlugin(
+  "@niwa-labs/niwa-swarm": extraPlugin(
     {
       "@niwa-labs/sessions": RECORDS,
       "@niwa-labs/workflow": RECORDS,
@@ -330,15 +330,15 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
   // Compositions assemble their modules, so they import factories directly.
   // Rin also reads the records of the base plugins her attention follows, arms her timer, and offers
   // her own page to the cockpit.
-  "@niwa-labs/rin": {
+  "@niwa-labs/niwa-rin": {
     ...leaf(
       "composition",
       {
         "@niwa-labs/agent": "*",
-        "@niwa-labs/memory": "*",
-        "@niwa-labs/initiative": "*",
-        "@niwa-labs/commitments": "*",
-        "@niwa-labs/delegate": "*",
+        "@niwa-labs/niwa-memory": "*",
+        "@niwa-labs/niwa-initiative": "*",
+        "@niwa-labs/niwa-commitments": "*",
+        "@niwa-labs/niwa-delegate": "*",
         "@niwa-labs/history": "*",
         "@niwa-labs/messages": RECORDS,
         "@niwa-labs/requests": "*",
@@ -355,7 +355,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
   },
   // pstack's playbooks use the workflow session SDK and flow libraries. Its fixtures use session record contracts.
   // The composition installs forge, watch, evidence and plan.
-  "@niwa-labs/pstack": {
+  "@niwa-labs/niwa-pstack": {
     ...leaf(
       "composition",
       {
@@ -364,10 +364,10 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
         "@niwa-labs/workflow": RECORDS,
         "@niwa-labs/flow": "*",
         "@niwa-labs/flow-eval": "*",
-        "@niwa-labs/forge": "*",
-        "@niwa-labs/watch": "*",
-        "@niwa-labs/evidence": "*",
-        "@niwa-labs/plan": "*",
+        "@niwa-labs/niwa-forge": "*",
+        "@niwa-labs/niwa-watch": "*",
+        "@niwa-labs/niwa-evidence": "*",
+        "@niwa-labs/niwa-plan": "*",
         "@niwa-labs/flow-code": "*",
         "@niwa-labs/upstream-map": "*",
         "@niwa-labs/surface": "*",
@@ -379,7 +379,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     ),
     optionalEntries: [COCKPIT_ENTRY, UI_ENTRY, SURFACE_ENTRY],
   },
-  "@niwa-labs/mcode-stack": {
+  "@niwa-labs/niwa-mcode-stack": {
     ...leaf(
       "composition",
       {
@@ -396,19 +396,34 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
   },
 };
 
+const UMBRELLA_SUBPATH_TO_PKG: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.keys(NIWA_CORE_GRAPH).map((pkgName) => [pkgName.slice("@niwa-labs/".length), pkgName]),
+);
+
+const UMBRELLA_OPTIONAL_ENTRIES: readonly string[] = [
+  "./tsconfig",
+  ...Object.entries(NIWA_CORE_GRAPH).flatMap(([pkgName, spec]) => {
+    const base = pkgName.slice("@niwa-labs/".length);
+    const all = [...spec.entries, ...(spec.optionalEntries ?? [])];
+    return all.map((entry) => (entry === "." ? `./${base}` : `./${base}/${entry.slice(2)}`));
+  }),
+];
+
 const UMBRELLA_DEPS: Record<string, EntryAllowance> = Object.fromEntries(
-  Object.entries(NIWA_CORE_GRAPH)
-    .filter(([name]) => name !== "@niwa-labs/testing")
-    .map(([name]) => [name, "*"]),
+  Object.keys(NIWA_CORE_GRAPH).map((name) => [name, "*"]),
 );
 
 export const GRAPH: Readonly<Record<string, PackageSpec>> = {
   ...NIWA_CORE_GRAPH,
   ...OTHER_REPOS_GRAPH,
-  "@niwa-labs/niwa": leaf("umbrella", UMBRELLA_DEPS),
+  "@niwa-labs/niwa": {
+    ...leaf("umbrella", UMBRELLA_DEPS),
+    optionalEntries: UMBRELLA_OPTIONAL_ENTRIES,
+  },
 };
 
 export const TESTING_PACKAGE = "@niwa-labs/testing";
+export const NIWA_UMBRELLA = "@niwa-labs/niwa";
 
 export type SourceFile = { path: string; source: string };
 
@@ -449,6 +464,26 @@ export function parseSpecifier(specifier: string): { name: string; entry: string
   return null;
 }
 
+/**
+ * Resolves an import specifier against the package graph.
+ * Public `@niwa-labs/niwa/<module>[/<subpath>]` imports map onto the underlying Niwa module in the
+ * graph while still being satisfied by a `"@niwa-labs/niwa"` manifest dependency.
+ */
+function resolveImport(specifier: string): { declaredName: string; name: string; entry: string } | null {
+  const parsed = parseSpecifier(specifier);
+  if (parsed === null) return null;
+  if (parsed.name === NIWA_UMBRELLA && parsed.entry !== ".") {
+    const subParts = parsed.entry.slice(2).split("/");
+    const head = subParts[0];
+    const mapped = head === undefined ? undefined : UMBRELLA_SUBPATH_TO_PKG[head];
+    if (mapped !== undefined) {
+      const tail = subParts.slice(1).join("/");
+      return { declaredName: NIWA_UMBRELLA, name: mapped, entry: tail === "" ? "." : `./${tail}` };
+    }
+  }
+  return { declaredName: parsed.name, name: parsed.name, entry: parsed.entry };
+}
+
 export function importsOf(source: string): string[] {
   return ts.preProcessFile(source, true, true).importedFiles.map((f) => f.fileName);
 }
@@ -485,6 +520,10 @@ function isCockpitLibrary(specifier: string): boolean {
     specifier.startsWith("@niwa-labs/ui/") ||
     specifier === "@niwa-labs/ui-kit" ||
     specifier.startsWith("@niwa-labs/ui-kit/") ||
+    specifier === "@niwa-labs/niwa/ui" ||
+    specifier.startsWith("@niwa-labs/niwa/ui/") ||
+    specifier === "@niwa-labs/niwa/ui-kit" ||
+    specifier.startsWith("@niwa-labs/niwa/ui-kit/") ||
     /^react(-dom)?(\/|$)/.test(specifier) ||
     specifier.startsWith("@tanstack/react-")
   );
@@ -502,6 +541,10 @@ function entryAllowed(allowance: EntryAllowance | undefined, entry: string): boo
 /** Zone I may reach the foundation only through the contracts entry of core. */
 function zoneException(from: PackageSpec, to: string, entry: string): boolean {
   return from.zone === "independent" && to === "@niwa-labs/core" && entry === ".";
+}
+
+function isValidExternalRange(range: string): boolean {
+  return range === "*" || /^(?:\^|>=)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\s+<\d+\.\d+\.\d+)?$/.test(range);
 }
 
 export function checkPackages(
@@ -536,16 +579,24 @@ export function checkPackages(
       }
     }
 
+    const usesNiwaCore =
+      spec.repo !== "niwa" &&
+      Object.keys(spec.deps).some((dep) => graph[dep]?.repo === "niwa");
+
     const declared = declaredDeps(pkg.manifest);
     for (const [dep, range] of Object.entries(declared)) {
       if (parseSpecifier(dep) === null) continue;
       const isTesting = dep === TESTING_PACKAGE && pkg.manifest.devDependencies?.[dep] !== undefined;
-      if (spec.deps[dep] === undefined && !isTesting) {
+      const isUmbrellaDep = dep === NIWA_UMBRELLA && usesNiwaCore;
+      if (spec.deps[dep] === undefined && !isTesting && !isUmbrellaDep) {
         report(manifestPath, "manifest-dependency", `${name} declares ${dep}, which the graph does not allow`);
       }
-      const want = local.has(dep) ? "workspace:*" : "*";
-      if (range !== want) {
-        report(manifestPath, "manifest-dependency", `${name} must declare ${dep} as "${want}"`);
+      if (local.has(dep)) {
+        if (range !== "workspace:*") {
+          report(manifestPath, "manifest-dependency", `${name} must declare ${dep} as "workspace:*"`);
+        }
+      } else if (!isValidExternalRange(range)) {
+        report(manifestPath, "manifest-dependency", `${name} must declare ${dep} as "*" or a valid semver range`);
       }
     }
 
@@ -567,45 +618,52 @@ export function checkPackages(
         if (spec.kind === "plugin" && !cockpitFile && !isTestFile(file.path) && isCockpitLibrary(specifier)) {
           report(file.path, "cockpit-entry", `${specifier} may be imported only by the cockpit module of ${name}`);
         }
-        const parsed = parseSpecifier(specifier);
-        if (parsed === null || parsed.name === name) continue;
-        const target = graph[parsed.name];
+        const resolved = resolveImport(specifier);
+        if (resolved === null || resolved.name === name) continue;
+        const target = graph[resolved.name];
         if (target === undefined) {
-          report(file.path, "unknown-package", `${parsed.name} is not in the package graph`);
+          report(file.path, "unknown-package", `${resolved.name} is not in the package graph`);
           continue;
         }
         const allEntries = [...target.entries, ...(target.optionalEntries ?? [])];
-        if (!allEntries.includes(parsed.entry)) {
-          report(file.path, "internal-file", `${specifier} is not an exported entry of ${parsed.name}`);
+        if (!allEntries.includes(resolved.entry)) {
+          report(file.path, "internal-file", `${specifier} is not an exported entry of ${resolved.name}`);
           continue;
         }
-        if (declared[parsed.name] === undefined) {
-          report(file.path, "undeclared", `${name} imports ${parsed.name} without declaring it in package.json`);
+        const isDeclared =
+          declared[resolved.declaredName] !== undefined ||
+          declared[resolved.name] !== undefined;
+        if (!isDeclared) {
+          report(file.path, "undeclared", `${name} imports ${resolved.declaredName} without declaring it in package.json`);
         }
-        if (parsed.name === TESTING_PACKAGE && isTestFile(file.path)) continue;
+        if (resolved.name === TESTING_PACKAGE && isTestFile(file.path)) continue;
+        if (resolved.name === TESTING_PACKAGE && spec.kind === "umbrella") {
+          const inside = relative(pkg.dir, file.path).split(sep).join("/");
+          if (inside === "src/exports/testing/index.ts") continue;
+        }
 
         if (target.zone === "leaf" && spec.kind !== "umbrella") {
-          report(file.path, "zone", `${parsed.name} is a leaf; only the umbrella may import it`);
-        } else if (ZONE_RANK[target.zone] > ZONE_RANK[spec.zone] && !zoneException(spec, parsed.name, parsed.entry)) {
-          report(file.path, "zone", `${name} (${spec.zone}) must not import ${parsed.name} (${target.zone})`);
+          report(file.path, "zone", `${resolved.name} is a leaf; only the umbrella may import it`);
+        } else if (ZONE_RANK[target.zone] > ZONE_RANK[spec.zone] && !zoneException(spec, resolved.name, resolved.entry)) {
+          report(file.path, "zone", `${name} (${spec.zone}) must not import ${resolved.name} (${target.zone})`);
         }
 
-        if (!entryAllowed(spec.deps[parsed.name], parsed.entry)) {
+        if (!entryAllowed(spec.deps[resolved.name], resolved.entry)) {
           report(file.path, "graph", `${name} may not import ${specifier} per the package graph`);
         }
 
         if (target.kind === "plugin" && (spec.kind === "plugin" || spec.kind === "script-library")) {
           const scripted = spec.kind === "script-library" || isFlowFile(pkg.dir, file.path);
-          const reads = parsed.entry === "." && (ROOT_READERS[parsed.name] ?? []).includes(name);
-          const surfaceContract = parsed.name === "@niwa-labs/surface" && parsed.entry === SURFACE_CONTRACT_ENTRY;
+          const reads = resolved.entry === "." && (ROOT_READERS[resolved.name] ?? []).includes(name);
+          const surfaceContract = resolved.name === "@niwa-labs/surface" && resolved.entry === SURFACE_CONTRACT_ENTRY;
           const ok =
-            parsed.entry === "./records" ||
+            resolved.entry === "./records" ||
             surfaceContract ||
             reads ||
-            (scripted && parsed.entry === "./flow");
+            (scripted && resolved.entry === "./flow");
           if (!ok) {
             const allowed = scripted ? "/records or /flow" : "/records";
-            report(file.path, "plugin-entry", `${name} must import plugin ${parsed.name} only through ${allowed}`);
+            report(file.path, "plugin-entry", `${name} must import plugin ${resolved.name} only through ${allowed}`);
           }
         }
       }

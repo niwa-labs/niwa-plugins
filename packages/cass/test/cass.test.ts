@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 
-import { actionRef, timestamp } from "@niwa-labs/core";
-import { baseStack, createNiwa } from "@niwa-labs/testing";
+import { actionRef, timestamp } from "@niwa-labs/niwa/core";
+import { baseStack, createNiwa } from "@niwa-labs/niwa/testing";
 
 import {
   CassClient,
@@ -33,7 +33,7 @@ afterEach(() => {
   }
 });
 
-// Minimal ActionRef to invoke `session.search` in end-to-end tests without importing `@niwa-labs/sessions`.
+// Minimal ActionRef to invoke `session.search` in end-to-end tests without importing `@niwa-labs/niwa/sessions`.
 const sessionSearchRef = actionRef("session.search", {
   description: "Search across sessions",
   input: z.object({

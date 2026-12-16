@@ -12,8 +12,8 @@
 
 import { z } from "zod";
 
-import { keyUnder, stableJson } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
+import { keyUnder, stableJson } from "@niwa-labs/niwa/core";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
 
 import { Subject, runSubject, sessionSubject, tryRunSubject, trySessionSubject } from "./records.ts";
 import type { Reading, StuckKind, WatchRecoveredData, WatchStuckData } from "./records.ts";

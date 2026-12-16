@@ -4,13 +4,13 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { action, grant, principalOf, record, stableJson } from "@niwa-labs/core";
-import type { Address, Caller, Question, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { RequestCreated, RequestId, holdAnswerCheck, requestAnswer, requestAsk, requestCancel, requestGet, requestResolve } from "@niwa-labs/requests/records";
-import { baseStack, connect, connectAsOwner, createNiwa, eventually, requests, tempHome, testClock } from "@niwa-labs/testing";
-import type { NiwaApi, TestClock } from "@niwa-labs/testing";
+import { action, grant, principalOf, record, stableJson } from "@niwa-labs/niwa/core";
+import type { Address, Caller, Question, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { RequestCreated, RequestId, holdAnswerCheck, requestAnswer, requestAsk, requestCancel, requestGet, requestResolve } from "@niwa-labs/niwa/requests/records";
+import { baseStack, connect, connectAsOwner, createNiwa, eventually, requests, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import type { NiwaApi, TestClock } from "@niwa-labs/niwa/testing";
 import { z } from "zod";
 
 import { delegate } from "../src/index.ts";

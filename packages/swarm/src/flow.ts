@@ -1,12 +1,12 @@
 /**
- * Replay-safe workflow script helpers exported from `@niwa-labs/swarm/flow`:
+ * Replay-safe workflow script helpers exported from `@niwa-labs/niwa-swarm/flow`:
  * `startMission`, `inspectMission`, `awaitMission` (Section 3.1).
  *
  * Uses workflow script globals (`call`, `wait`, `now`) read dynamically at call time so this
  * module pulls in no host runtime. Leaves `@niwa-labs/flow.swarm` completely untouched.
  */
 
-import type { WorktreeCleanupPolicy } from "@niwa-labs/git/records";
+import type { WorktreeCleanupPolicy } from "@niwa-labs/niwa/git/records";
 import type { GoalInput, MissionRow, MissionState, RootPin } from "./contracts.ts";
 import { SwarmClosed } from "./records.ts";
 import { swarmLaunch, swarmStatus } from "./actions.ts";

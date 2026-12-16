@@ -1,14 +1,19 @@
-# @niwa-labs/gate
+# @niwa-labs/niwa-gate
 
-Opt-in three-tier command and tool approval plugin for Niwa reverse permission requests (`session.reverse`).
+Opt-in three-tier shell and file command approval gate plugin for [Niwa](https://github.com/niwa-labs/niwa).
 
-## Cascade
+Subscribes to reverse permission requests and cascades through:
 
-1. **Tier 1 (Deterministic Policy, 0 ms):** Zero-dependency POSIX shell analyzer (`env` flag stripping, balanced subshell `( ... )` tracking, sequential `cd` / `git -C` cwd tracking, safe git author config recognition, and redirect / `tee` target extraction) paired with worktree boundary and secret-path protection.
-2. **Tier 2 (Local Decision Engine):** One-shot, tool-free classification via `@niwa-labs/decision` (`GATE_DECISION_SPEC`) for gray-zone commands using a data-calibrated telescopic context window.
-3. **Tier 3 (Strong Reviewer):** Ephemeral read-only session (`visible: ["session.read", "session.get"]`, `tools: "niwa-only"`) for high-risk or Tier 2 escalated requests, with guaranteed `session.end` cleanup and fail-closed fallback (`GateEscalated`) to the human owner.
+1. **Tier 1 (Deterministic Policy)** — zero-dependency POSIX shell parser and path policy with instant allow/deny/escalate decisions.
+2. **Tier 2 (Local Decision Engine)** — single-shot gray-zone classification via `@niwa-labs/niwa/decision`.
+3. **Tier 3 (Strong Reviewer)** — read-only review session for high-risk or escalated commands, always failing closed to the human owner.
 
-## Entries
+## Install
 
-- `.` — `gate(options?)` plugin factory plus parser, policy, context, decision, and reviewer exports.
-- `./records` — `GateEvaluated`, `GateEscalated`, `GATE_TYPES`, `GATE_DECISION_SPEC`, `GateReviewerVerdictSchema`, `gateEvaluate`, and `gateStats`.
+```sh
+bun add @niwa-labs/niwa @niwa-labs/niwa-gate
+```
+
+## License
+
+[MIT](LICENSE)

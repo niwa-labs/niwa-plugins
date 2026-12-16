@@ -1,8 +1,8 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import type { PluginApi } from "@niwa-labs/plugin";
-import { gitWorktreeCleanup, gitWorktreeGet, gitWorktreeUnpin } from "@niwa-labs/git/records";
-import type { WorktreeCleanupPolicy, WorktreeCleanupResult } from "@niwa-labs/git/records";
-import { sessionEnd, sessionInterrupt, sessionOperationCancel } from "@niwa-labs/sessions/records";
+import type { PluginApi } from "@niwa-labs/niwa/plugin";
+import { gitWorktreeCleanup, gitWorktreeGet, gitWorktreeUnpin } from "@niwa-labs/niwa/git/records";
+import type { WorktreeCleanupPolicy, WorktreeCleanupResult } from "@niwa-labs/niwa/git/records";
+import { sessionEnd, sessionInterrupt, sessionOperationCancel } from "@niwa-labs/niwa/sessions/records";
 import type { SwarmArtifactRegistry } from "./artifacts.ts";
 import { cancelPendingCommandsInTx } from "./commands.ts";
 import type { MissionState } from "./contracts.ts";

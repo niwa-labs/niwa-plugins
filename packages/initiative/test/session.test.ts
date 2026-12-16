@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
-import { actionName } from "@niwa-labs/core";
-import { createNiwa, tempHome, connectAsOwner, sessions, fakeHarness, FAKE_HARNESS, openBoxes } from "@niwa-labs/testing";
+import { actionName } from "@niwa-labs/niwa/core";
+import { createNiwa, tempHome, connectAsOwner, sessions, fakeHarness, FAKE_HARNESS, openBoxes } from "@niwa-labs/niwa/testing";
 import { sessionObserver } from "../src/index.ts";
 
 test("the observer uses an isolated Niwa session.ask and ends it after the answer", async () => {

@@ -1,6 +1,6 @@
 import { and, eq, desc } from "drizzle-orm";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import type { ActionDbTransaction as Tx } from "@niwa-labs/core";
+import type { ActionDbTransaction as Tx } from "@niwa-labs/niwa/core";
 import type { Scope } from "./records.ts";
 export type { Tx };
 

@@ -2,7 +2,7 @@
 // continuation, comment/pipeline/job/repo/pending pagination, and job log backward paging.
 
 import { afterEach, expect, test } from "bun:test";
-import { workflow } from "@niwa-labs/testing";
+import { workflow } from "@niwa-labs/niwa/testing";
 
 import {
   forgeCommentCreate,

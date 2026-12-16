@@ -1,7 +1,7 @@
 /**
- * Pure-server surface source, glance slice, and UI module manifest for `@niwa-labs/evidence`.
+ * Pure-server surface source, glance slice, and UI module manifest for `@niwa-labs/niwa-evidence`.
  *
- * Strictly React-free: imports only `@niwa-labs/surface/contract` and server-side evidence types.
+ * Strictly React-free: imports only `@niwa-labs/niwa/surface/contract` and server-side evidence types.
  * Keyed by `subject`, invalidating only affected subjects on `evidence.attested`.
  */
 
@@ -25,7 +25,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import { Attested, type Attestation, type Claim } from "./records.ts";
 

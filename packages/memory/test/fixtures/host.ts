@@ -2,15 +2,15 @@
 // the module share. The memory is given a binding the check steers, so a call made from the check speaks
 // as the address the check names.
 
-import { action, actionName, actionRef, owner, recordId } from "@niwa-labs/core";
-import type { Action, ActionContext, ActionName, Address, OperationId, RecordType, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
+import { action, actionName, actionRef, owner, recordId } from "@niwa-labs/niwa/core";
+import type { Action, ActionContext, ActionName, Address, OperationId, RecordType, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
 import { z } from "zod";
-import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
-import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AGENT_TYPES, BriefingSectionOutput, PromptSectionInput, PromptSectionOutput, agentBriefing, agentGet } from "@niwa-labs/agent/records";
-import type { AgentDefinitionInput } from "@niwa-labs/agent/records";
-import { baseStack, createNiwa, gate, tempHome, testClock } from "@niwa-labs/testing";
-import type { Host, TestClock } from "@niwa-labs/testing";
+import type { CallerBinding, Plugin } from "@niwa-labs/niwa/plugin";
+import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AGENT_TYPES, BriefingSectionOutput, PromptSectionInput, PromptSectionOutput, agentBriefing, agentGet } from "@niwa-labs/niwa/agent/records";
+import type { AgentDefinitionInput } from "@niwa-labs/niwa/agent/records";
+import { baseStack, createNiwa, gate, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import type { Host, TestClock } from "@niwa-labs/niwa/testing";
 
 import { memory } from "../../src/index.ts";
 import type { MemoryOptions } from "../../src/index.ts";

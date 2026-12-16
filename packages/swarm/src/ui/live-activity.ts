@@ -1,4 +1,4 @@
-import type { NiwaClient } from "@niwa-labs/ui";
+import type { NiwaClient } from "@niwa-labs/niwa/ui";
 import { streamSessionLive, type SessionStreamEvent } from "./client.ts";
 import type { MemberView } from "./contracts.ts";
 import { bubbleText } from "./text.ts";

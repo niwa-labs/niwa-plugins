@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
 
-import { action, record } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/sessions/records";
-import { createNiwa, eventually, tempHome, testClock } from "@niwa-labs/testing";
-import type { TestClock } from "@niwa-labs/testing";
-import { WatchStuck, runSubject, sessionSubject } from "@niwa-labs/watch/records";
-import { RunPaused } from "@niwa-labs/workflow/records";
+import { action, record } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
+import { createNiwa, eventually, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import type { TestClock } from "@niwa-labs/niwa/testing";
+import { WatchStuck, runSubject, sessionSubject } from "@niwa-labs/niwa-watch/records";
+import { RunPaused } from "@niwa-labs/niwa/workflow/records";
 
 import {
   DiagnosticAgentError,

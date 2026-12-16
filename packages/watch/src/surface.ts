@@ -1,7 +1,7 @@
 /**
- * Pure-server surface source, glance slice, and UI module manifest for `@niwa-labs/watch`.
+ * Pure-server surface source, glance slice, and UI module manifest for `@niwa-labs/niwa-watch`.
  *
- * Strictly React-free: imports only `@niwa-labs/surface/contract` and server-side watch modules.
+ * Strictly React-free: imports only `@niwa-labs/niwa/surface/contract` and server-side watch modules.
  * Keyed by watch `Subject` (`session:<harness> <native>` or `run:<id>`), invalidating on
  * `watch.stuck`, `watch.recovered`, tracked source records, and service ticks via `listen()`.
  */
@@ -9,7 +9,7 @@
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
-import type { StoredRecord } from "@niwa-labs/core";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
 import {
   defineSlice,
   defineSource,
@@ -29,7 +29,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import type { Model, Settings } from "./readings.ts";
 import {

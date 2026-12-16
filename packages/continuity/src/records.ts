@@ -1,12 +1,12 @@
 /**
- * Public `/records` entry for `@niwa-labs/continuity`.
+ * Public `/records` entry for `@niwa-labs/niwa-continuity`.
  *
  * Exports the 12 metadata-only Section 8 journal records, all typed `continuity.*` action
  * references, and pure Zod contract schemas/types — no runtime, database, or server code.
  */
 
 import { z } from "zod";
-import { actionRef, record } from "@niwa-labs/core";
+import { actionRef, record } from "@niwa-labs/niwa/core";
 
 import {
   CapsuleQuality,

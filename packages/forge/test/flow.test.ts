@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { resolveQuery } from "@niwa-labs/core";
+import { resolveQuery } from "@niwa-labs/niwa/core";
 
 import { forgePipelineRead, forgePrMerge, forgePrRead } from "../src/actions.ts";
 import { durationMs, land, untilHeadMoved, untilPipeline, untilPrEnded } from "../src/flow.ts";

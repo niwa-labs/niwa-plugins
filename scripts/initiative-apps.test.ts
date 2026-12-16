@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { createNiwa, tempHome, baseStack, connectAsOwner } from "@niwa-labs/testing";
+import { createNiwa, tempHome, baseStack, connectAsOwner } from "@niwa-labs/niwa/testing";
 import { apps, appPublish, appApprove, appOpen, appGet, appRemove, appList } from "../packages/apps/src/index.ts";
 import {
   initiative,

@@ -17,14 +17,14 @@ import { and, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { action, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
-import { WatchStuck, runSubject } from "@niwa-labs/watch/records";
-import type { Subject } from "@niwa-labs/watch/records";
-import { RunPaused } from "@niwa-labs/workflow/records";
+import { action, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
+import { WatchStuck, runSubject } from "@niwa-labs/niwa-watch/records";
+import type { Subject } from "@niwa-labs/niwa-watch/records";
+import { RunPaused } from "@niwa-labs/niwa/workflow/records";
 
 import {
   DEFAULT_AGENT_TIMEOUT_MS,

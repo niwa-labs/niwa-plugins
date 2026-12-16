@@ -3,8 +3,8 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { createNiwa } from "@niwa-labs/testing";
-import type { OperationId } from "@niwa-labs/core";
+import { createNiwa } from "@niwa-labs/niwa/testing";
+import type { OperationId } from "@niwa-labs/niwa/core";
 
 import { CancelStarted, MergeStarted, forge, secret, forgePrMerge, forgePrMergeCancel, forgePrMergePending, forgePrRead } from "../src/index.ts";
 import { checkCancel, checkMerge } from "../src/merge.ts";

@@ -1,6 +1,6 @@
 /** Pure view helpers for the memory product screen: top layer grouping, standing labels, and share questions. */
 
-import type { requestOpen } from "@niwa-labs/requests/records";
+import type { requestOpen } from "@niwa-labs/niwa/requests/records";
 import type { z } from "zod";
 
 import { SHARE_QUESTION, shareReferenceOf } from "../share-question.ts";

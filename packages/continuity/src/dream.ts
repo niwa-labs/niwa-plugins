@@ -6,14 +6,14 @@
 
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
-import type { Principal } from "@niwa-labs/core";
-import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
+import type { Principal } from "@niwa-labs/niwa/core";
+import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   memoryBatchCommit,
   memoryList,
   memoryPageGet,
   memoryPageList,
-} from "@niwa-labs/memory/records";
+} from "@niwa-labs/niwa-memory/records";
 import type {
   BatchCommitInput,
   BatchCommitReceipt,
@@ -23,7 +23,7 @@ import type {
   NoteSummary,
   PageName,
   PageView,
-} from "@niwa-labs/memory/records";
+} from "@niwa-labs/niwa-memory/records";
 
 import {
   canonicalSha256,
@@ -94,7 +94,7 @@ export interface DreamMemoryPort {
   commitBatch(input: BatchCommitInput, ownerPrincipal?: Principal): Promise<BatchCommitReceipt>;
 }
 
-/** Default public-port adapter reading/committing memory strictly through `@niwa-labs/memory/records` actions. */
+/** Default public-port adapter reading/committing memory strictly through `@niwa-labs/niwa-memory/records` actions. */
 export function createHostMemoryPort(api: PluginApi): DreamMemoryPort {
   return {
     get canCommit() {

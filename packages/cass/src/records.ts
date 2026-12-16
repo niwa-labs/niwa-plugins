@@ -1,10 +1,10 @@
 /**
- * Action contracts for `@niwa-labs/cass`.
+ * Action contracts for `@niwa-labs/niwa-cass`.
  */
 
 import { z } from "zod";
 
-import { actionRef } from "@niwa-labs/core";
+import { actionRef } from "@niwa-labs/niwa/core";
 
 /** One connector reported by `cass diag --json`. */
 export const CassConnectorSchema = z.object({

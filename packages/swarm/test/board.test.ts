@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
-import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/testing";
-import { grant, principalOf } from "@niwa-labs/core";
+import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import { grant, principalOf } from "@niwa-labs/niwa/core";
 import {
   parseBoardTokens,
   swarm,

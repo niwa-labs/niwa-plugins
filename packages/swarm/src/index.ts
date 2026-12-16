@@ -1,14 +1,14 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { and, asc, desc, eq, gt, isNull } from "drizzle-orm";
-import { action } from "@niwa-labs/core";
-import type { Action, ActionContext, Caller, StoredRecord } from "@niwa-labs/core";
-import { gitRootResolve } from "@niwa-labs/git/records";
-import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
-import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
-import { harnessList } from "@niwa-labs/sessions/records";
-import { workflowStart } from "@niwa-labs/workflow/records";
+import { action } from "@niwa-labs/niwa/core";
+import type { Action, ActionContext, Caller, StoredRecord } from "@niwa-labs/niwa/core";
+import { gitRootResolve } from "@niwa-labs/niwa/git/records";
+import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
+import { harnessList } from "@niwa-labs/niwa/sessions/records";
+import { workflowStart } from "@niwa-labs/niwa/workflow/records";
 
 import { authorizeVerb, ensureMissionExists, resolveSwarmActor } from "./acl.ts";
 import type { SwarmActor } from "./acl.ts";
@@ -226,7 +226,7 @@ export interface SwarmOptions {
     env: Record<string, string>;
     timeoutMs: number;
   }) => Promise<{ exit: number; output: string }>;
-  /** Whether to offer the built-in `swarm-supervisor` workflow to `@niwa-labs/workflow` (default true). */
+  /** Whether to offer the built-in `swarm-supervisor` workflow to `@niwa-labs/niwa/workflow` (default true). */
   readonly registerBuiltinWorkflow?: boolean;
   /** Whether `swarm.launch` should attempt to start the supervisor workflow run (default true when workflow is present). */
   readonly autoStartSupervisor?: boolean;
@@ -337,7 +337,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
       api.declare(...SWARM_TYPES);
 
       api.offer(SCRIPT_PACKAGE, {
-        name: "@niwa-labs/swarm",
+        name: "@niwa-labs/niwa-swarm",
         root: fileURLToPath(new URL("..", import.meta.url)),
       });
 

@@ -1,5 +1,5 @@
 /**
- * Surface source, glance slice (`memory.review`), and UI module manifest for `@niwa-labs/memory`.
+ * Surface source, glance slice (`memory.review`), and UI module manifest for `@niwa-labs/niwa-memory`.
  *
  * Pure server module (zero React or browser UI imports).
  */
@@ -7,8 +7,8 @@
 import { fileURLToPath } from "node:url";
 import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
-import type { Caller } from "@niwa-labs/core";
-import type { CallerBinding, PluginDb } from "@niwa-labs/plugin";
+import type { Caller } from "@niwa-labs/niwa/core";
+import type { CallerBinding, PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   defineSlice,
   defineSource,
@@ -22,7 +22,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import { memoryNotesTable, memoryPendingSharesTable } from "./db.ts";
 import {

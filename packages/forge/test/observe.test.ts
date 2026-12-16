@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import type { JournalReader } from "@niwa-labs/core";
+import type { JournalReader } from "@niwa-labs/niwa/core";
 
 import { setTimeout as sleep } from "node:timers/promises";
 

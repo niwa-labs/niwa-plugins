@@ -1,5 +1,5 @@
 /**
- * Trusted product screens for `@niwa-labs/continuity`:
+ * Trusted product screens for `@niwa-labs/niwa-continuity`:
  * - `continuity.overview`: Living Blackboard overview (signals, workstreams, dream runs, background jobs)
  * - `continuity.workstream`: Workstream understanding, decisions, open loops, links, and sessions
  * - `continuity.triggers`: Conditional return triggers with 3-valued truth evaluation and arm/confirm/cancel
@@ -15,8 +15,8 @@ import {
   useNiwa,
   type ScreenComponentProps,
   type UiModuleBundle,
-} from "@niwa-labs/ui";
-import { Alert, Button, Card, CopyValue, EmptyState, StateRing } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Alert, Button, Card, CopyValue, EmptyState, StateRing } from "@niwa-labs/niwa/ui-kit";
 
 import type {
   Board,

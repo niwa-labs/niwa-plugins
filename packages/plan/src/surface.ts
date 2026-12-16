@@ -1,5 +1,5 @@
 /**
- * Surface source, glance slice (`plan.active`), and UI module manifest for `@niwa-labs/plan`.
+ * Surface source, glance slice (`plan.active`), and UI module manifest for `@niwa-labs/niwa-plan`.
  *
  * Pure server module (zero React or browser UI imports).
  */
@@ -7,7 +7,7 @@
 import { fileURLToPath } from "node:url";
 import { inArray } from "drizzle-orm";
 import { z } from "zod";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   boundProgressTree,
   computeKimiCpm,
@@ -27,7 +27,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import { plansTable } from "./index.ts";
 import { PlanRevised, PlanUnchanged, type PlanItem } from "./records.ts";

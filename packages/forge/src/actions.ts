@@ -6,7 +6,7 @@
  * which is what a target template fills: `forge.pr.merge@{repo.host}/{repo.path}/pr/*`.
  */
 
-import { FieldChunkSchema, actionRef } from "@niwa-labs/core";
+import { FieldChunkSchema, actionRef } from "@niwa-labs/niwa/core";
 import { z } from "zod";
 
 import { ChecksState, MergeMethod, MergeWhen, Pipeline, PipelineKind, PrRef, Repo, RunState, Sha } from "./record-types.ts";

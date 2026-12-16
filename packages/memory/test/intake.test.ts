@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { AgentAttached, AgentDetached, AgentTurnQueued } from "@niwa-labs/agent/records";
+import { AgentAttached, AgentDetached, AgentTurnQueued } from "@niwa-labs/niwa/agent/records";
 
 import { closeAll, dataOf, memoryHost, rin, until } from "./fixtures/host.ts";
 

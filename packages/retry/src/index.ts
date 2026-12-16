@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
-import { SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
-import type { PluginApi, PluginMigration } from "@niwa-labs/plugin";
+import { SCRIPT_PACKAGE, plugin } from "@niwa-labs/niwa/plugin";
+import type { PluginApi, PluginMigration } from "@niwa-labs/niwa/plugin";
 import {
   SESSION_RETRY,
   SessionRetryCancelled,
@@ -8,14 +8,14 @@ import {
   SessionRetryStopped,
   SessionTurnSettled,
   sessionRetryAdopt,
-} from "@niwa-labs/sessions/records";
-import type { SessionRetryContext, SessionRetryDecision, SessionRetryProvider } from "@niwa-labs/sessions/records";
+} from "@niwa-labs/niwa/sessions/records";
+import type { SessionRetryContext, SessionRetryDecision, SessionRetryProvider } from "@niwa-labs/niwa/sessions/records";
 
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 60_000;
 
 /**
- * Schema migrations for `@niwa-labs/retry`.
+ * Schema migrations for `@niwa-labs/niwa-retry`.
  *
  * v1 `retry_pending` is retained read-only through rollback retention so legacy rows
  * can be reconciled and handed off once to the host sessions resilience engine via
@@ -218,7 +218,7 @@ export async function adoptLegacyRetryPending(api: PluginApi, now = Date.now()):
 /**
  * Pure optional `SESSION_RETRY` policy offer plugin (Section 2.4).
  *
- * Host `@niwa-labs/sessions` owns the single retry ledger, admission FIFO, cooldown gates,
+ * Host `@niwa-labs/niwa/sessions` owns the single retry ledger, admission FIFO, cooldown gates,
  * and scheduler clock. This plugin registers ZERO timer handlers and ZERO duplicate retry queues.
  */
 export function retryPlugin(options: RetryPluginOptions = {}) {
@@ -263,7 +263,7 @@ export function retryPlugin(options: RetryPluginOptions = {}) {
 
   return plugin("retry", (api) => {
     api.db.migrate(RETRY_MIGRATIONS);
-    api.offer(SCRIPT_PACKAGE, { name: "@niwa-labs/retry", root: fileURLToPath(new URL("..", import.meta.url)) });
+    api.offer(SCRIPT_PACKAGE, { name: "@niwa-labs/niwa-retry", root: fileURLToPath(new URL("..", import.meta.url)) });
     api.offer(SESSION_RETRY, provider);
 
     // Boot-time one-shot migration handoff for any legacy v1 retry_pending rows (zero timer handlers!)

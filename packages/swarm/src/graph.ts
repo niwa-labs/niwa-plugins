@@ -1,5 +1,5 @@
 import { and, asc, eq, isNull } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import { authenticatedReviewer } from "./acl.ts";
 import type { AuthenticatedReviewer, SwarmActor } from "./acl.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";

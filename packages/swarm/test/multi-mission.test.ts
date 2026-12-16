@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import {
   openBoardPath,
   swarm,

@@ -4,7 +4,7 @@ import {
   GuardNotice,
   TooltipProvider,
   useGuardedAction,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 import "./preview.ts";
 import {
   call,

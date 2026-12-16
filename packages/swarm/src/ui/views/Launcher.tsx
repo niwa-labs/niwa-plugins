@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useNiwa } from "@niwa-labs/ui";
+import { useNiwa } from "@niwa-labs/niwa/ui";
 import { callSwarm, formatError, newIdempotencyKey } from "../client.ts";
 import type { LaunchResult, PreflightResult, PresetView } from "../contracts.ts";
 import {

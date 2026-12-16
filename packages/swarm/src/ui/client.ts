@@ -1,7 +1,7 @@
 // NiwaClient adapter & security/budget guards for Swarm Studio trusted screens.
 // Strictly rejects any direct `session.pool.*` action calls and enforces UTF-8 <= 65,536 byte envelopes.
 
-import type { NiwaClient, ViewerSummary } from "@niwa-labs/ui";
+import type { NiwaClient, ViewerSummary } from "@niwa-labs/niwa/ui";
 import { MAX_ENVELOPE_BYTES, TARGET_ENVELOPE_BYTES, utf8Bytes } from "./text.ts";
 
 export interface SessionRecordLike {

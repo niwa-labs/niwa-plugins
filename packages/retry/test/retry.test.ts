@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { action } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import { SESSION_RETRY, SessionRetryScheduled, SessionTurnSettled, sessionRetryAdopt } from "@niwa-labs/sessions/records";
-import type { SessionRetryProvider } from "@niwa-labs/sessions/records";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+import { action } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { SESSION_RETRY, SessionRetryScheduled, SessionTurnSettled, sessionRetryAdopt } from "@niwa-labs/niwa/sessions/records";
+import type { SessionRetryProvider } from "@niwa-labs/niwa/sessions/records";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { RETRY_MIGRATIONS, adoptLegacyRetryPending, retryPlugin } from "../src/index.ts";
 import { retry } from "../src/flow.ts";
 

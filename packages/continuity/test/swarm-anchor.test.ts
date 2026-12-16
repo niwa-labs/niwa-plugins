@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { plugin } from "@niwa-labs/plugin";
-import { SwarmRollup } from "@niwa-labs/swarm/records";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { SwarmRollup } from "@niwa-labs/niwa-swarm/records";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { continuity } from "../src/index.ts";
 import { continuityWorkstreamList } from "../src/records.ts";
 import { normalizeScopeFromCwd, resolveScopeFromVerifiedRoot } from "../src/sources.ts";

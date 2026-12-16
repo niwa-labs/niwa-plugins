@@ -4,8 +4,8 @@ import { existsSync } from "node:fs";
 import { expect, test } from "bun:test";
 import { z } from "zod";
 
-import { grant, principalOf, record, type ClientId } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
+import { grant, principalOf, record, type ClientId } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
 import {
   GLANCE_SLICE,
   ItemSchema,
@@ -20,8 +20,8 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/surface/contract";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 
 import { runSubject, sessionSubject, watch, type Reading, type Subject } from "../src/index.ts";
 import watchUiModule from "../src/ui/index.tsx";

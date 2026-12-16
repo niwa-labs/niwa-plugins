@@ -1,5 +1,5 @@
 /**
- * surface.ts — `@niwa-labs/apps` surface source, glance slices (`apps.pinned`, `apps.errors`),
+ * surface.ts — `@niwa-labs/niwa-apps` surface source, glance slices (`apps.pinned`, `apps.errors`),
  * and `UI_MODULE` manifest registration.
  *
  * Pure server TypeScript (ZERO React imports).
@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import type { PluginApi } from "@niwa-labs/plugin";
+import type { PluginApi } from "@niwa-labs/niwa/plugin";
 import {
   defineSlice,
   defineSource,
@@ -25,7 +25,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import { appReportsTable, appsTable, appVersionsTable, appWorkflowsTable } from "./db.ts";
 

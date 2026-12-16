@@ -5,9 +5,9 @@ import { afterEach, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { record } from "@niwa-labs/core";
-import { BUILTIN_WORKFLOW, plugin } from "@niwa-labs/plugin";
-import { createNiwa, eventually, tempDir, tempHome, workflow } from "@niwa-labs/testing";
+import { record } from "@niwa-labs/niwa/core";
+import { BUILTIN_WORKFLOW, plugin } from "@niwa-labs/niwa/plugin";
+import { createNiwa, eventually, tempDir, tempHome, workflow } from "@niwa-labs/niwa/testing";
 import { z } from "zod";
 
 import { Attested, evidence } from "../src/index.ts";

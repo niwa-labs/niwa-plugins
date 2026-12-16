@@ -1,7 +1,7 @@
 import { Avatar } from "./Mascot.tsx";
 import { useEffect, useMemo, useState } from "react";
-import { useNiwa } from "@niwa-labs/ui";
-import { Markdown } from "@niwa-labs/ui-kit";
+import { useNiwa } from "@niwa-labs/niwa/ui";
+import { Markdown } from "@niwa-labs/niwa/ui-kit";
 import {
   callSwarm,
   formatError,

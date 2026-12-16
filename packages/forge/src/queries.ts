@@ -8,8 +8,8 @@
  * its name. A name that is not one is refused when the query is made, not when the run reaches it.
  */
 
-import { queryOf } from "@niwa-labs/core";
-import type { TypeQuery } from "@niwa-labs/core";
+import { queryOf } from "@niwa-labs/niwa/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
 import type { z } from "zod";
 
 import {

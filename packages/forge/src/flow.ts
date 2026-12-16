@@ -8,7 +8,7 @@
  * two helpers in one script need two keys.
  */
 
-import type { TypeQuery } from "@niwa-labs/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
 import type { z } from "zod";
 
 import { forgePipelineRead, forgePrMerge, forgePrRead } from "./actions.ts";
@@ -40,7 +40,7 @@ type Waited = { data: unknown; at: number } | { timedOut: true };
 function script(): ScriptGlobals {
   const globals = globalThis as unknown as Partial<ScriptGlobals>;
   for (const name of ["call", "wait", "now", "race"] as const) {
-    if (typeof globals[name] !== "function") throw new Error(`@niwa-labs/forge/flow runs inside a workflow script: "${name}" is not a global here`);
+    if (typeof globals[name] !== "function") throw new Error(`@niwa-labs/niwa-forge/flow runs inside a workflow script: "${name}" is not a global here`);
   }
   return globals as ScriptGlobals;
 }

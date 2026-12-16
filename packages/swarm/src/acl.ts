@@ -1,7 +1,7 @@
 import { and, eq, or } from "drizzle-orm";
-import { runIdOfPrincipal } from "@niwa-labs/core";
-import type { Caller } from "@niwa-labs/core";
-import type { PluginDb } from "@niwa-labs/plugin";
+import { runIdOfPrincipal } from "@niwa-labs/niwa/core";
+import type { Caller } from "@niwa-labs/niwa/core";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import { SwarmDeniedError } from "./contracts.ts";
 import type { MemberRole } from "./contracts.ts";
 import {

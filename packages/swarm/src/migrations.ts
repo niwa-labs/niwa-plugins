@@ -1,4 +1,4 @@
-import type { PluginMigration } from "@niwa-labs/plugin";
+import type { PluginMigration } from "@niwa-labs/niwa/plugin";
 
 export const SWARM_MIGRATIONS: readonly PluginMigration[] = [
   {

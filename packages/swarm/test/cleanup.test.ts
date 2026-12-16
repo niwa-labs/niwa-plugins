@@ -2,15 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
-import { action } from "@niwa-labs/core";
+import { action } from "@niwa-labs/niwa/core";
 import {
   gitWorktreeCreate,
   gitWorktreeGet,
   gitWorktreePin,
   gitWorktreeUnpin,
-} from "@niwa-labs/git/records";
-import { plugin } from "@niwa-labs/plugin";
-import { createNiwa, git, tempHome, testClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/git/records";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { createNiwa, git, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import {
   missionCleanupPolicy,
   swarm,

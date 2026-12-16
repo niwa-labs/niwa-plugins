@@ -3,13 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { actionName, grant, principalOf } from "@niwa-labs/core";
-import { kvGet, kvList, kvSet } from "@niwa-labs/kv/records";
-import { SessionMarked, SessionStarted } from "@niwa-labs/sessions/records";
-import { connect, createNiwa, kv, tempHome, testClock, workflow } from "@niwa-labs/testing";
-import type { NiwaApi, TestClock } from "@niwa-labs/testing";
+import { actionName, grant, principalOf } from "@niwa-labs/niwa/core";
+import { kvGet, kvList, kvSet } from "@niwa-labs/niwa/kv/records";
+import { SessionMarked, SessionStarted } from "@niwa-labs/niwa/sessions/records";
+import { connect, createNiwa, kv, tempHome, testClock, workflow } from "@niwa-labs/niwa/testing";
+import type { NiwaApi, TestClock } from "@niwa-labs/niwa/testing";
 
-import { workflowWait } from "@niwa-labs/workflow/records";
+import { workflowWait } from "@niwa-labs/niwa/workflow/records";
 
 import {
   AppManifestSchema,

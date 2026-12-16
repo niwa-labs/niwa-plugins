@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { actionName } from "@niwa-labs/core";
-import { createNiwa, tempHome, baseStack, eventually, workflow } from "@niwa-labs/testing";
+import { actionName } from "@niwa-labs/niwa/core";
+import { createNiwa, tempHome, baseStack, eventually, workflow } from "@niwa-labs/niwa/testing";
 import { Changed, initiative, initiativeSubmit, initiativeGet } from "../src/index.ts";
 
 test("the public pending trigger runs a real fixture workflow once and accepts its receipt", async () => {

@@ -1,5 +1,5 @@
 /**
- * Public entry point for `@niwa-labs/continuity`.
+ * Public entry point for `@niwa-labs/niwa-continuity`.
  */
 
 export * from "./records.ts";

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { and, eq } from "drizzle-orm";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import {
   MONITOR_ALERT_SPACING_MS,
   MONITOR_DORMANCY_MS,

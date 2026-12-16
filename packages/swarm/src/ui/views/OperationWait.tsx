@@ -3,7 +3,7 @@
 // Clicking navigates to the host operations view ONLY when the viewer is authorized.
 // Never fetch pool data, display subscription names, retry classes, countdowns, or mount pool controls.
 
-import { target, useNavigation, type Target } from "@niwa-labs/ui";
+import { target, useNavigation, type Target } from "@niwa-labs/niwa/ui";
 import { Icon } from "./Icons.tsx";
 
 export interface OperationWaitProps {

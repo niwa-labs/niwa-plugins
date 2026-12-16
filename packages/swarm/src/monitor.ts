@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
 import { makePostInTx } from "./board.ts";
 import {

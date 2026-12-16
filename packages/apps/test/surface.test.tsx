@@ -1,11 +1,11 @@
-// Tests for `@niwa-labs/apps` surface source (`apps.rows`), glance slices (`apps.pinned`, `apps.errors`),
+// Tests for `@niwa-labs/niwa-apps` surface source (`apps.rows`), glance slices (`apps.pinned`, `apps.errors`),
 // keyed `affected()` invalidation, auth-before-count & `publicLine`/`model` redaction,
 // and trusted `UI_MODULE` (`src/ui/index.tsx`).
 
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 
-import { grant, principalOf, type ClientId } from "@niwa-labs/core";
+import { grant, principalOf, type ClientId } from "@niwa-labs/niwa/core";
 import {
   GLANCE_SLICE,
   ItemSchema,
@@ -18,8 +18,8 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
-import { createNiwa, kv, plugin, tempHome, testClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/surface/contract";
+import { createNiwa, kv, plugin, tempHome, testClock } from "@niwa-labs/niwa/testing";
 
 import {
   appPublish,
@@ -207,7 +207,7 @@ test("appsUiModule manifest matches src/ui/index.tsx screens, owns 'app', and bu
     entrypoints: [appsUiModule.entry],
     target: "browser",
     format: "esm",
-    external: ["react", "react-dom", "react/jsx-runtime", "@niwa-labs/ui", "@niwa-labs/ui-kit"],
+    external: ["react", "react-dom", "react/jsx-runtime", "@niwa-labs/niwa/ui", "@niwa-labs/niwa/ui-kit"],
     throw: false,
   });
   expect(built.success, built.logs.map((l) => l.message).join("\n")).toBe(true);

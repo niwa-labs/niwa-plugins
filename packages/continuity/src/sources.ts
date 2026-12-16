@@ -5,9 +5,9 @@
  */
 
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
-import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
-import { historyList, historyRead } from "@niwa-labs/history/records";
-import { sessionList, sessionMessageTarget, sessionRead, sessionResume, sessionTurnWait } from "@niwa-labs/sessions/records";
+import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
+import { historyList, historyRead } from "@niwa-labs/niwa/history/records";
+import { sessionList, sessionMessageTarget, sessionRead, sessionResume, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
 
 import { classifySource } from "./classifier.ts";
 import type { SourceClassificationInput } from "./classifier.ts";

@@ -1,8 +1,8 @@
 /** Pure UI helpers for the forge screens: PR formatting, grouping, filters, and failed-check discuss drafts. */
 
-import type { DiscussDraftInput } from "@niwa-labs/surface/contract";
-import { target } from "@niwa-labs/surface/contract";
-import type { WorkState } from "@niwa-labs/ui-kit";
+import type { DiscussDraftInput } from "@niwa-labs/niwa/surface/contract";
+import { target } from "@niwa-labs/niwa/surface/contract";
+import type { WorkState } from "@niwa-labs/niwa/ui-kit";
 
 import { forgePrMergeCancel } from "../actions.ts";
 import type { Job, ObservedPr, PendingMerge, PrPipeline } from "../actions.ts";

@@ -7,7 +7,7 @@
 
 import { useCallback, useEffect, useState, type ReactElement } from "react";
 
-import { isPrRef } from "@niwa-labs/surface/contract";
+import { isPrRef } from "@niwa-labs/niwa/surface/contract";
 import {
   DiscussDraft,
   defineScreen,
@@ -18,7 +18,7 @@ import {
   useNiwa,
   type DiscussDraftInput,
   type ScreenComponentProps,
-} from "@niwa-labs/ui";
+} from "@niwa-labs/niwa/ui";
 import {
   Alert,
   Badge,
@@ -29,7 +29,7 @@ import {
   PageSection,
   StateRing,
   Textarea,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 
 import type { Comment, Job, MergeOutcome, PendingMerge, PipelineItem, PullRequest } from "../actions.ts";
 import type { ChecksState, MergeMethod, MergeWhen } from "../record-types.ts";

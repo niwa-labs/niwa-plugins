@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { formatTarget } from "@niwa-labs/surface/contract";
+import { formatTarget } from "@niwa-labs/niwa/surface/contract";
 
 import type { ObservedPr, PendingMerge, PrPipeline } from "../src/actions.ts";
 import type { PrRef } from "../src/record-types.ts";

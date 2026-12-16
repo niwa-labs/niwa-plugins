@@ -1,13 +1,13 @@
 /**
  * Tier 2 Local Decision Engine runner for gray-zone permission requests.
  *
- * Uses `@niwa-labs/decision`'s typed `GATE_DECISION_SPEC` action (zero tools,
+ * Uses `@niwa-labs/niwa/decision`'s typed `GATE_DECISION_SPEC` action (zero tools,
  * one-shot local classification) or an optional custom `GateDecisionFn`.
  * Never fails open: any abstain, low confidence, missing engine, or error
  * escalates cleanly to Tier 3.
  */
 
-import type { HandlerContext } from "@niwa-labs/core";
+import type { HandlerContext } from "@niwa-labs/niwa/core";
 
 import type { Tier2Context } from "./context.ts";
 import { GATE_DECISION_SPEC } from "./records.ts";

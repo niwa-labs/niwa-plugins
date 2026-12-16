@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
-import { principalOf, recordId, recordTypeName, resolveQuery, selectsType, seq, streamId, timestamp } from "@niwa-labs/core";
-import type { Caller, StoredRecord } from "@niwa-labs/core";
+import { principalOf, recordId, recordTypeName, resolveQuery, selectsType, seq, streamId, timestamp } from "@niwa-labs/niwa/core";
+import type { Caller, StoredRecord } from "@niwa-labs/niwa/core";
 
 import { DEFAULT_SETTINGS, Model, SOURCES, transitions } from "../src/readings.ts";
 import type { OpenFlag, Settings, Transition } from "../src/readings.ts";

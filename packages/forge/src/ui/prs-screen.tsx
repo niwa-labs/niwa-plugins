@@ -10,8 +10,8 @@ import {
   useNavigation,
   useNiwa,
   type ScreenComponentProps,
-} from "@niwa-labs/ui";
-import { Badge, Button, CopyValue, DataValue, EmptyState, PageHeading, PageSection, StateRing } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Badge, Button, CopyValue, DataValue, EmptyState, PageHeading, PageSection, StateRing } from "@niwa-labs/niwa/ui-kit";
 
 import type { ObservedPr, PendingMerge, RepoStatus } from "../actions.ts";
 import type { Repo } from "../record-types.ts";

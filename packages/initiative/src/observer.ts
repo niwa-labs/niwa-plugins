@@ -1,6 +1,6 @@
-import { record } from "@niwa-labs/core";
-import type { PluginApi } from "@niwa-labs/plugin";
-import { timerSleepRequest, TimerSlept } from "@niwa-labs/timer/records";
+import { record } from "@niwa-labs/niwa/core";
+import type { PluginApi } from "@niwa-labs/niwa/plugin";
+import { timerSleepRequest, TimerSlept } from "@niwa-labs/niwa/timer/records";
 import { z } from "zod";
 import { Key, Scope, Reflected, type Fact, type Proposal } from "./records.ts";
 import { id, read, save, type Tx } from "./store.ts";

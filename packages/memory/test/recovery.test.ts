@@ -3,15 +3,15 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { record } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
+import { record } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
 import { fileURLToPath } from "node:url";
-import { connectAsOwner, eventually, gate, spawnHost, tempHome } from "@niwa-labs/testing";
+import { connectAsOwner, eventually, gate, spawnHost, tempHome } from "@niwa-labs/niwa/testing";
 import { z } from "zod";
 import { memory } from "../src/index.ts";
 import { ConsolidationStarted, Consolidated, memoryConsolidate, PageItemChanged, PageWritten } from "../src/records.ts";
 import type { PageView } from "../src/records.ts";
-import type { Address } from "@niwa-labs/core";
+import type { Address } from "@niwa-labs/niwa/core";
 
 import { closeAll, dataOf, memoryHost, rin, until } from "./fixtures/host.ts";
 

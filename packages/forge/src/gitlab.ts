@@ -9,7 +9,7 @@
  * nowhere else: no error says it.
  */
 
-import { CatchableError } from "@niwa-labs/core";
+import { CatchableError } from "@niwa-labs/niwa/core";
 
 /** What the client fetches with: the global `fetch`, or a fake server. */
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => Promise<Response>;

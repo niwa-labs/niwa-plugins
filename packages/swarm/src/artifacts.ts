@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
-import type { ActionDbTransaction, ArtifactStore } from "@niwa-labs/core";
-import type { PluginDb, PluginDbTransaction } from "@niwa-labs/plugin";
+import type { ActionDbTransaction, ArtifactStore } from "@niwa-labs/niwa/core";
+import type { PluginDb, PluginDbTransaction } from "@niwa-labs/niwa/plugin";
 import { ARTIFACT_READ_MAX_BYTES, SwarmDeniedError, SwarmDomainError } from "./contracts.ts";
 import { swarmArtifactsTable } from "./db.ts";
 

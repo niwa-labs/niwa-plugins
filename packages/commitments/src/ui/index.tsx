@@ -1,5 +1,5 @@
 /**
- * Trusted product screen for `@niwa-labs/commitments` (`commitments.due`):
+ * Trusted product screen for `@niwa-labs/niwa-commitments` (`commitments.due`):
  * open commitments ordered by nearest deadline, mark done / cancel actions, and history.
  */
 
@@ -11,8 +11,8 @@ import {
   type ScreenComponentProps,
   type UiModuleBundle,
   type ViewerSummary,
-} from "@niwa-labs/ui";
-import { Alert, Button, CopyValue, EmptyState, StateRing } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Alert, Button, CopyValue, EmptyState, StateRing } from "@niwa-labs/niwa/ui-kit";
 
 import type { CommitmentItem } from "../actions.ts";
 import { RING, STATUS_LABEL, canCancel, cancellable, commitmentsByStatus } from "./cards.ts";

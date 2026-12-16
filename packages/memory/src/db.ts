@@ -1,5 +1,5 @@
 /**
- * Indexed Drizzle ORM tables + SQLite FTS5 virtual table for `@niwa-labs/memory`.
+ * Indexed Drizzle ORM tables + SQLite FTS5 virtual table for `@niwa-labs/niwa-memory`.
  *
  * - `memory_notes`: live/latest state of every note.
  * - `memory_note_revisions`: snapshot of every note state transition by journal `seq` for `asOf` time-travel.
@@ -20,10 +20,10 @@ import type { Database } from "bun:sqlite";
 import { and, asc, desc, eq, inArray, lte, sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import { stableJson } from "@niwa-labs/core";
-import type { Address } from "@niwa-labs/core";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
-import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
+import { stableJson } from "@niwa-labs/niwa/core";
+import type { Address } from "@niwa-labs/niwa/core";
+import type { TurnAuthor } from "@niwa-labs/niwa/agent/records";
+import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
 
 import type { ShareState, TakenDigest } from "./fold.ts";
 import type {

@@ -14,11 +14,11 @@ import { eq } from "drizzle-orm";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { action, decodeCursor, encodeCursor, hashCursorFilter, resolveQuery } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
+import { action, decodeCursor, encodeCursor, hashCursorFilter, resolveQuery } from "@niwa-labs/niwa/core";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin, PluginMigration } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 
 import { DEFAULT_SETTINGS, Model, SOURCES, transitions } from "./readings.ts";
 import type { OpenFlag, Settings } from "./readings.ts";

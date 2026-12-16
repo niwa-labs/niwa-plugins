@@ -10,9 +10,9 @@ import {
   useNavigation,
   useNiwa,
   type ScreenComponentProps,
-} from "@niwa-labs/ui";
-import { Badge, Button, CopyValue, EmptyState, PageHeading, PageSection, StateRing } from "@niwa-labs/ui-kit";
-import type { WorkState } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Badge, Button, CopyValue, EmptyState, PageHeading, PageSection, StateRing } from "@niwa-labs/niwa/ui-kit";
+import type { WorkState } from "@niwa-labs/niwa/ui-kit";
 
 import type {
   TriageAnalyzeOutput,

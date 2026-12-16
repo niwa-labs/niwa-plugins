@@ -24,14 +24,14 @@ import {
   previewText,
   recordId,
   stableJson,
-} from "@niwa-labs/core";
-import type { ActionContext, Address, HandlerContext, RecordId, StoredRecord } from "@niwa-labs/core";
-import { AGENT_BRIEFING, agentNotify } from "@niwa-labs/agent/records";
-import { bindingOf, plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
-import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/requests/records";
-import { TimerSlept, timerSleepRequest } from "@niwa-labs/timer/records";
+} from "@niwa-labs/niwa/core";
+import type { ActionContext, Address, HandlerContext, RecordId, StoredRecord } from "@niwa-labs/niwa/core";
+import { AGENT_BRIEFING, agentNotify } from "@niwa-labs/niwa/agent/records";
+import { bindingOf, plugin } from "@niwa-labs/niwa/plugin";
+import type { CallerBinding, DrizzleDb, MessagesOptions, Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
+import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/niwa/requests/records";
+import { TimerSlept, timerSleepRequest } from "@niwa-labs/niwa/timer/records";
 
 import { z } from "zod";
 

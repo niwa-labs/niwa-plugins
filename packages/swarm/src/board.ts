@@ -1,5 +1,5 @@
 import { and, asc, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import { allowedExternalChannels } from "./acl.ts";
 import type { SwarmActor } from "./acl.ts";
 import { canonicalDigest } from "./external.ts";

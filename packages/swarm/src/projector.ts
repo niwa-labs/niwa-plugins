@@ -1,6 +1,6 @@
 import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
-import type { StoredRecord } from "@niwa-labs/core";
-import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
+import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
 import { makeSwarmId } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
 import { enqueueCommandInTx } from "./commands.ts";

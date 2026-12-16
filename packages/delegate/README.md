@@ -1,4 +1,4 @@
-# @niwa-labs/delegate
+# @niwa-labs/niwa-delegate
 
 A plugin that answers on behalf of the owner: recalling past decisions in a domain, deciding within set bounds, passing to a judge or forwarding.
 
@@ -27,5 +27,5 @@ Delegate does not import memory. Before a judge is asked it sends each action na
 and why, read as of the request's position. It reads back the conclusions with where each holds
 and their sources (the memory's address, the note and the journal position), and how many were
 withheld. The types and
-`contextSource(name)` are in `@niwa-labs/delegate/records`, which a memory may import to keep its
+`contextSource(name)` are in `@niwa-labs/niwa-delegate/records`, which a memory may import to keep its
 action in step with them.

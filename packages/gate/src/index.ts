@@ -1,11 +1,11 @@
 /**
- * `@niwa-labs/gate` — standalone opt-in 3-tier command approval plugin for Niwa.
+ * `@niwa-labs/niwa-gate` — standalone opt-in 3-tier command approval plugin for Niwa.
  *
  * Subscribes to reverse permission `RequestCreated` events (`question: "session.reverse"`,
  * `input.kind: "permission"`, not `answerPolicy: "owner-only"`) and cascades through:
  *
  *   1. Tier 1 — Deterministic Policy (`0 ms`, zero LLM cost) powered by a zero-dep POSIX shell parser
- *   2. Tier 2 — Local Decision Engine (gray zone only, one-shot, zero tools) via `@niwa-labs/decision`
+ *   2. Tier 2 — Local Decision Engine (gray zone only, one-shot, zero tools) via `@niwa-labs/niwa/decision`
  *   3. Tier 3 — Guaranteed Strong Reviewer (high-risk or Tier 2 escalation, read-only session)
  *
  * Always fails closed: whenever Tier 3 returns `"ask"`, errors, times out, or is unconfigured,
@@ -14,12 +14,12 @@
 
 import path from "node:path";
 
-import { action, optionOfFlavor } from "@niwa-labs/core";
-import type { HandlerContext, Question, QuestionOption } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
-import { RequestCreated, requestResolve } from "@niwa-labs/requests/records";
-import { REVERSE_QUESTION, sessionRead } from "@niwa-labs/sessions/records";
+import { action, optionOfFlavor } from "@niwa-labs/niwa/core";
+import type { HandlerContext, Question, QuestionOption } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
+import { RequestCreated, requestResolve } from "@niwa-labs/niwa/requests/records";
+import { REVERSE_QUESTION, sessionRead } from "@niwa-labs/niwa/sessions/records";
 
 import {
   buildReadHint,
@@ -109,7 +109,7 @@ async function readSessionHistory(
 }
 
 /**
- * Create the opt-in `@niwa-labs/gate` command approval plugin.
+ * Create the opt-in `@niwa-labs/niwa-gate` command approval plugin.
  *
  * Works out of the box with zero mandatory configuration: safe worktree commands
  * approve instantly in Tier 1, gray commands consult Tier 2 if bound, and high-risk

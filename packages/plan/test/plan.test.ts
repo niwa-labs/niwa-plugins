@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 
-import { CatchableError, NotSent, effectPossibleAfter, isCallTarget } from "@niwa-labs/core";
-import type { Action, ActionContext, OperationId, StoredRecord } from "@niwa-labs/core";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
-import type { Plugin, PluginApi } from "@niwa-labs/plugin";
+import { CatchableError, NotSent, effectPossibleAfter, isCallTarget } from "@niwa-labs/niwa/core";
+import type { Action, ActionContext, OperationId, StoredRecord } from "@niwa-labs/niwa/core";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import type { Plugin, PluginApi } from "@niwa-labs/niwa/plugin";
 
 import { PlanRefusal, plan, planRevisionsTable, plansTable } from "../src/index.ts";
 import { planGet, planList, planSet, planTarget } from "../src/records.ts";

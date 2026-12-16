@@ -1,10 +1,10 @@
 /**
- * Shared test harness for `@niwa-labs/continuity`.
+ * Shared test harness for `@niwa-labs/niwa-continuity`.
  *
  * Provides:
  * - `FakeSourcePort` with strict spy counters (proving zero send/turn/resume/compact/handoff
  *   or transcript mutation on protected sessions), pagination, truncation, and revocation.
- * - `memoryStandIn()` implementing `@niwa-labs/memory/records` (`memory.batch.commit`,
+ * - `memoryStandIn()` implementing `@niwa-labs/niwa-memory/records` (`memory.batch.commit`,
  *   `memory.list`, `memory.page.list`, `memory.page.get`, `memory.context`, `memory.erase`)
  *   without violating plugin import boundaries.
  * - `createContinuityHost()` booting a real Niwa host with `testClock`, owner client,
@@ -12,10 +12,10 @@
  */
 
 import { createHash } from "node:crypto";
-import { action, actionName, owner, stableJson } from "@niwa-labs/core";
-import type { ActionName, Caller, Principal, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin } from "@niwa-labs/plugin";
+import { action, actionName, owner, stableJson } from "@niwa-labs/niwa/core";
+import type { ActionName, Caller, Principal, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin } from "@niwa-labs/niwa/plugin";
 import {
   MEMORY_TYPES,
   NoteErased,
@@ -29,10 +29,10 @@ import {
   memoryPageItemPut,
   memoryPageList,
   memoryPageWrite,
-} from "@niwa-labs/memory/records";
-import type { BatchCommitReceipt, MemoryName, NoteId, NoteView, PageName, PageView } from "@niwa-labs/memory/records";
-import { baseStack, connectAsOwner, createNiwa, tempHome, testClock } from "@niwa-labs/testing";
-import type { Host, TestClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa-memory/records";
+import type { BatchCommitReceipt, MemoryName, NoteId, NoteView, PageName, PageView } from "@niwa-labs/niwa-memory/records";
+import { baseStack, connectAsOwner, createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import type { Host, TestClock } from "@niwa-labs/niwa/testing";
 
 import { continuityPlugin, sha256Hex } from "../../src/index.ts";
 import type {
@@ -299,7 +299,7 @@ export class FakeSourcePort implements SourcePort {
 }
 
 /**
- * Stand-in Memory plugin strictly implementing `@niwa-labs/memory/records` contracts
+ * Stand-in Memory plugin strictly implementing `@niwa-labs/niwa-memory/records` contracts
  * (including CAS `memory.batch.commit`, receipts, `memory.page.get`, `memory.context`, and `memory.erase`)
  * so Continuity tests stay 100% boundary-compliant.
  */

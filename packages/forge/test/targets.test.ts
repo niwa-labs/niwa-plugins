@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { fillRule, grant, match } from "@niwa-labs/core";
+import { fillRule, grant, match } from "@niwa-labs/niwa/core";
 
 import { RepoName, forgePipelineRetry, forgePrEnsure, forgePrMerge, forgePrRead, prRule, refRule } from "../src/records.ts";
 

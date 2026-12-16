@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNiwa, type ChangeNotice } from "@niwa-labs/ui";
+import { useNiwa, type ChangeNotice } from "@niwa-labs/niwa/ui";
 import { formatError, isDeniedError } from "./client.ts";
 import { snapshotFingerprint } from "./state-utils.ts";
 

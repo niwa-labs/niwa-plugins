@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import type { Address } from "@niwa-labs/core";
+import type { Address } from "@niwa-labs/niwa/core";
 
 import { closeAll, memoryHost, owner, rin } from "./fixtures/host.ts";
 

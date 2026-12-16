@@ -4,7 +4,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { AgentTurnQueued } from "@niwa-labs/agent/records";
+import { AgentTurnQueued } from "@niwa-labs/niwa/agent/records";
 
 import { closeAll, dataOf, memoryHost, owner, rin, until } from "./fixtures/host.ts";
 import type { MemoryHost } from "./fixtures/host.ts";

@@ -1,8 +1,8 @@
 // Shared helpers for parsing memory records, identifying note sources, and representing digest/share state.
 
-import { stableJson } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
+import { stableJson } from "@niwa-labs/niwa/core";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
+import type { TurnAuthor } from "@niwa-labs/niwa/agent/records";
 
 import type { NoteSource } from "./records.ts";
 

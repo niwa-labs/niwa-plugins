@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
-import { recordId, recordTypeName } from "@niwa-labs/core";
-import type { Caller, ClientId, Principal, PrincipalId, StoredRecord } from "@niwa-labs/core";
-import { plugin, type PluginDb } from "@niwa-labs/plugin";
+import { recordId, recordTypeName } from "@niwa-labs/niwa/core";
+import type { Caller, ClientId, Principal, PrincipalId, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin, type PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   GLANCE_SLICE,
   ItemSchema,
@@ -20,8 +20,8 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/surface/contract";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 
 import {
   MONITOR_TICK_MS,
@@ -78,9 +78,9 @@ const COCKPIT_SHARED_EXTERNALS = [
   "react-dom",
   "react-dom/client",
   "@tanstack/react-query",
-  "@niwa-labs/ui",
-  "@niwa-labs/surface/contract",
-  "@niwa-labs/ui-kit",
+  "@niwa-labs/niwa/ui",
+  "@niwa-labs/niwa/surface/contract",
+  "@niwa-labs/niwa/ui-kit",
   "zod",
   "zod/v4",
 ] as const;

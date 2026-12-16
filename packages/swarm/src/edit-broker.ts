@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { and, eq, isNull } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import type { SwarmActor } from "./acl.ts";
 import { sha256Hex } from "./artifacts.ts";
 import type { SwarmArtifactRegistry } from "./artifacts.ts";

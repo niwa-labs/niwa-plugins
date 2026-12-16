@@ -1,9 +1,9 @@
 /**
- * SQLite read-model tables and additive Drizzle migrations for `@niwa-labs/apps`.
+ * SQLite read-model tables and additive Drizzle migrations for `@niwa-labs/niwa-apps`.
  */
 
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import type { PluginMigration } from "@niwa-labs/plugin";
+import type { PluginMigration } from "@niwa-labs/niwa/plugin";
 
 /** Current head summary, generation pointer, schema, and policy of each published app. */
 export const appsTable = sqliteTable(

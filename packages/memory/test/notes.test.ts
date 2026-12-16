@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { connectAsOwner } from "@niwa-labs/testing";
+import { connectAsOwner } from "@niwa-labs/niwa/testing";
 
 import { bob, closeAll, dataOf, memoryHost, owner, rin } from "./fixtures/host.ts";
 

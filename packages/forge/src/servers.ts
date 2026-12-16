@@ -6,7 +6,7 @@
  * replaces is taken without a restart.
  */
 
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 
 import type { SecretRef } from "./actions.ts";
 import { forgeReposTable } from "./db.ts";

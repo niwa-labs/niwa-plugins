@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNiwa } from "@niwa-labs/ui";
+import { useNiwa } from "@niwa-labs/niwa/ui";
 import { callSwarm, formatError } from "../client.ts";
 import type { CaptureView, MissionSnapshot, Page } from "../contracts.ts";
 import {

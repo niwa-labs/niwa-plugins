@@ -4,9 +4,9 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { CONFIRM_NO, CONFIRM_YES } from "@niwa-labs/core";
-import type { Address } from "@niwa-labs/core";
-import { connectAsOwner } from "@niwa-labs/testing";
+import { CONFIRM_NO, CONFIRM_YES } from "@niwa-labs/niwa/core";
+import type { Address } from "@niwa-labs/niwa/core";
+import { connectAsOwner } from "@niwa-labs/niwa/testing";
 
 import { bob, closeAll, dataOf, memoryHost, owner, rin, until } from "./fixtures/host.ts";
 import type { MemoryHost } from "./fixtures/host.ts";

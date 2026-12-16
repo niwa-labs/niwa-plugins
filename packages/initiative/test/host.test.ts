@@ -1,9 +1,9 @@
-import { timerCreate, TimerFired } from "@niwa-labs/timer/records";
+import { timerCreate, TimerFired } from "@niwa-labs/niwa/timer/records";
 import { initiativeDelegate, initiativeRefresh } from "../src/records.ts";
 import { afterEach, expect, test } from "bun:test";
-import { action, actionRef, grant, principalOf, record } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import { baseStack, connect, connectAsOwner, createNiwa, eventually, tempHome, testClock } from "@niwa-labs/testing";
+import { action, actionRef, grant, principalOf, record } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import { baseStack, connect, connectAsOwner, createNiwa, eventually, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { z } from "zod";
 import {
   initiative,

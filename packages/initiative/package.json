@@ -1,21 +1,43 @@
 {
-  "name": "@niwa-labs/initiative",
-  "version": "0.5.1",
+  "name": "@niwa-labs/niwa-initiative",
+  "version": "0.6.0",
+  "description": "Autonomous duties, free observation, and reflection plugin for Niwa",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://niwa.sh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/niwa-labs/niwa-plugins.git",
+    "directory": "packages/initiative"
+  },
+  "bugs": {
+    "url": "https://github.com/niwa-labs/niwa-plugins/issues"
+  },
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./records": "./src/records.ts"
   },
   "dependencies": {
-    "@niwa-labs/core": "*",
-    "@niwa-labs/plugin": "*",
-    "@niwa-labs/timer": "*",
-    "drizzle-orm": "^0.45.4",
-    "zod": "^4.6.7",
-    "@niwa-labs/apps": "workspace:*"
+    "@niwa-labs/niwa-apps": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@niwa-labs/niwa": "^0.10.0",
+    "drizzle-orm": "^0.45.4"
   },
   "devDependencies": {
-    "@niwa-labs/testing": "*"
+    "@niwa-labs/niwa": "^0.10.0",
+    "drizzle-orm": "^0.45.4"
   }
 }

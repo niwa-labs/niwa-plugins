@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNiwa } from "@niwa-labs/ui";
+import { useNiwa } from "@niwa-labs/niwa/ui";
 import { answerSwarmRequest, formatError, openSwarmRequests } from "../client.ts";
 import type {
   AttentionItem,

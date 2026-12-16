@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 
-import { stableJson } from "@niwa-labs/core";
+import { stableJson } from "@niwa-labs/niwa/core";
 import { BatchCommitted, MemoryRefusal } from "../src/index.ts";
 import type { BatchCommitInput, BatchCommitReceipt, NoteView, PageView } from "../src/records.ts";
 import { bob, closeAll, dataOf, memoryHost, owner, rin } from "./fixtures/host.ts";

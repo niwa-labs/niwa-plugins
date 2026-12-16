@@ -34,15 +34,15 @@ import {
   recordTypeName,
   sliceFieldUtf8,
   stableJson,
-} from "@niwa-labs/core";
-import type { ActionContext, Address, Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, DrizzleDb, Plugin, PluginDb } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
-import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnQueued, SessionDigestTaken, agentGet } from "@niwa-labs/agent/records";
-import type { TurnAuthor } from "@niwa-labs/agent/records";
+} from "@niwa-labs/niwa/core";
+import type { ActionContext, Address, Caller, HandlerContext, JournalReader, StoredRecord } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { CallerBinding, DrizzleDb, Plugin, PluginDb } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
+import { AGENT_BRIEFING, AGENT_PROMPT_SECTION, AgentAttached, AgentDetached, AgentTurnQueued, SessionDigestTaken, agentGet } from "@niwa-labs/niwa/agent/records";
+import type { TurnAuthor } from "@niwa-labs/niwa/agent/records";
 
-import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/requests/records";
+import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel, requestFind, requestGet } from "@niwa-labs/niwa/requests/records";
 
 import { consolidate } from "./consolidate.ts";
 import type { ConsolidationLimits } from "./consolidate.ts";

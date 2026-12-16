@@ -11,8 +11,8 @@
  */
 
 import { z } from "zod";
-import type { HandlerContext, JsonSchemaValue } from "@niwa-labs/core";
-import { sessionAsk, sessionEnd, sessionStart } from "@niwa-labs/sessions/records";
+import type { HandlerContext, JsonSchemaValue } from "@niwa-labs/niwa/core";
+import { sessionAsk, sessionEnd, sessionStart } from "@niwa-labs/niwa/sessions/records";
 
 import type { Tier3Context } from "./context.ts";
 import { GateReviewerVerdictSchema } from "./records.ts";

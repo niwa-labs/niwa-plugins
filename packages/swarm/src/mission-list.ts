@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import type { SwarmActor } from "./acl.ts";
 import { listExternalVisibleMissions } from "./external.ts";
 import {

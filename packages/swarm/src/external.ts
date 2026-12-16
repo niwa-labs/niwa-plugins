@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
-import { stableJson } from "@niwa-labs/core";
-import type { PluginDb } from "@niwa-labs/plugin";
+import { stableJson } from "@niwa-labs/niwa/core";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import { sha256Hex } from "./artifacts.ts";
 import type { SwarmTx } from "./artifacts.ts";
 import { swarmExternalGrantsTable } from "./db.ts";

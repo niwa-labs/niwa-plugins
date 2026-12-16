@@ -8,7 +8,7 @@
  * `forge.pr.merge@{repo.host}/{repo.path}/pr/*`.
  */
 
-import { callTarget } from "@niwa-labs/core";
+import { callTarget } from "@niwa-labs/niwa/core";
 import { z } from "zod";
 
 /**

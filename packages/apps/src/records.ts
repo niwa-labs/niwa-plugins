@@ -1,12 +1,12 @@
 /**
- * Public contracts of `@niwa-labs/apps`: domain identifiers, manifest/policy/schema/trigger types,
+ * Public contracts of `@niwa-labs/niwa-apps`: domain identifiers, manifest/policy/schema/trigger types,
  * journal record types, query helpers, and typed action references.
  */
 
 import { z } from "zod";
 
-import { actionRef, queryOf, record } from "@niwa-labs/core";
-import type { TypeQuery } from "@niwa-labs/core";
+import { actionRef, queryOf, record } from "@niwa-labs/niwa/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
 
 /** Lowercase identifier for a Niwa App (`todo`, `pr-review`, `git.forge`). */
 export const APP_ID_PATTERN = /^[a-z0-9][a-z0-9.-]*$/;
@@ -115,7 +115,7 @@ export const AppWorkflowBindingSchema = z.object({
 });
 export type AppWorkflowBinding = z.infer<typeof AppWorkflowBindingSchema>;
 
-/** Authoritative effective policy returned by `app.get` for `@niwa-labs/web`'s AppBroker. */
+/** Authoritative effective policy returned by `app.get` for `@niwa-labs/niwa/web`'s AppBroker. */
 export const AppEffectivePolicySchema = z.object({
   fullAccessPlugins: z.array(z.string()),
   approvedActions: z.array(z.string()),
@@ -148,7 +148,7 @@ export type AppConfig = z.infer<typeof AppConfigSchema>;
 
 /**
  * Immutable version manifest written atomically to `<home>/apps/<id>/<version>.json`
- * as the final step of storing a release. Read by `@niwa-labs/web` when serving `/a/<id>/`.
+ * as the final step of storing a release. Read by `@niwa-labs/niwa/web` when serving `/a/<id>/`.
  */
 export const AppManifestSchema = z.object({
   id: AppId,
@@ -274,7 +274,7 @@ export const AppReported = record(
 );
 export type AppReportedData = z.infer<typeof AppReported.schema>;
 
-/** All record types declared by `@niwa-labs/apps`. */
+/** All record types declared by `@niwa-labs/niwa-apps`. */
 export const APP_TYPES = [AppPublished, AppActivated, AppApproved, AppRemoved, AppOpened, AppReported] as const;
 
 export function appPublished(id?: string): TypeQuery<AppPublishedData> {

@@ -29,11 +29,11 @@ import {
   hashCursorFilter,
   seq,
   stableJson,
-} from "@niwa-labs/core";
-import type { Address, Caller, JournalReader, StoredRecord } from "@niwa-labs/core";
-import { bindingOf, plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/core";
+import type { Address, Caller, JournalReader, StoredRecord } from "@niwa-labs/niwa/core";
+import { bindingOf, plugin } from "@niwa-labs/niwa/plugin";
+import type { CallerBinding, DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 
 import { Attested, EVIDENCE_TYPES, evidenceAttest, evidenceCovers, evidenceList } from "./records.ts";
 import type { Attestation, Claim, ListedAttestation, Requirement, Uncovered } from "./records.ts";

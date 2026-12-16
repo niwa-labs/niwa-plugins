@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNiwa } from "@niwa-labs/ui";
+import { useNiwa } from "@niwa-labs/niwa/ui";
 import {
   DiffView,
   GuardButton,
@@ -15,7 +15,7 @@ import {
   WorkflowRunRail,
   useGuardedAction,
   type WorkState,
-} from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui-kit";
 import { callSwarm, formatError, newIdempotencyKey } from "../client.ts";
 import type {
   Ack,

@@ -7,8 +7,8 @@
 
 import { z } from "zod";
 
-import { actionRef, queryOf, record } from "@niwa-labs/core";
-import type { TypeQuery } from "@niwa-labs/core";
+import { actionRef, queryOf, record } from "@niwa-labs/niwa/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
 
 /**
  * Where an item stands. `open` is a decision still ahead: the plan cannot go on past it until

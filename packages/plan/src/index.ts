@@ -27,10 +27,10 @@ import {
   hashCursorFilter,
   previewText,
   stableJson,
-} from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin, PluginDb, PluginMigration } from "@niwa-labs/plugin";
-import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
+import type { Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 
 import { PLAN_TYPES, PlanRevised, PlanUnchanged, planGet, planList, planSet } from "./records.ts";
 import type { PlanItem, PlanRevisedData, PlanSummary, PlanView, PlanViewItem } from "./records.ts";

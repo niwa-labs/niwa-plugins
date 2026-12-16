@@ -1,6 +1,6 @@
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
-import type { WorktreeCleanupPolicy } from "@niwa-labs/git/records";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { WorktreeCleanupPolicy } from "@niwa-labs/niwa/git/records";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import type { SwarmActor } from "./acl.ts";
 import { makeSwarmId, sha256Hex } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";

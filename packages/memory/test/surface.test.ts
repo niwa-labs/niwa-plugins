@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { recordId, seq, streamId, timestamp } from "@niwa-labs/core";
-import type { Caller, ClientId, Principal, PrincipalId, StoredRecord } from "@niwa-labs/core";
-import type { ReadContext, ReadSnapshot } from "@niwa-labs/surface/contract";
+import { recordId, seq, streamId, timestamp } from "@niwa-labs/niwa/core";
+import type { Caller, ClientId, Principal, PrincipalId, StoredRecord } from "@niwa-labs/niwa/core";
+import type { ReadContext, ReadSnapshot } from "@niwa-labs/niwa/surface/contract";
 
 import { NoteWritten } from "../src/records.ts";
 import { createMemorySurfaces } from "../src/surface.ts";

@@ -1,4 +1,4 @@
-import type { StoredRecord } from "@niwa-labs/core";
+import type { StoredRecord } from "@niwa-labs/niwa/core";
 import { Reflected, type Duty, type Scope, type Proposal } from "./records.ts";
 import { id, read, save, type Tx } from "./store.ts";
 import type { z } from "zod";

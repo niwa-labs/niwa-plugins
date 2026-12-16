@@ -1,5 +1,5 @@
 /**
- * Transactional outbox and metadata-only journal publisher for `@niwa-labs/continuity`
+ * Transactional outbox and metadata-only journal publisher for `@niwa-labs/niwa-continuity`
  * (Specification Section 8).
  *
  * Every emitted record passes through its strict Section 8 Zod schema so prompts, quotes,
@@ -9,9 +9,9 @@
 import { randomBytes } from "node:crypto";
 import { and, asc, eq, lte } from "drizzle-orm";
 import type { z } from "zod";
-import { recordId } from "@niwa-labs/core";
-import type { EmitOptions, RecordType, StoredRecord } from "@niwa-labs/core";
-import type { ActionDbTransaction, PluginDb, PluginDbTransaction } from "@niwa-labs/plugin";
+import { recordId } from "@niwa-labs/niwa/core";
+import type { EmitOptions, RecordType, StoredRecord } from "@niwa-labs/niwa/core";
+import type { ActionDbTransaction, PluginDb, PluginDbTransaction } from "@niwa-labs/niwa/plugin";
 
 import { sha256Hex } from "./contracts.ts";
 import {

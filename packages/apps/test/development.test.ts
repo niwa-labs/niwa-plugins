@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
-import { actionName } from "@niwa-labs/core";
-import { createNiwa, tempHome, connectAsOwner, baseStack, workflow } from "@niwa-labs/testing";
+import { actionName } from "@niwa-labs/niwa/core";
+import { createNiwa, tempHome, connectAsOwner, baseStack, workflow } from "@niwa-labs/niwa/testing";
 import { apps, appPublish, appApprove, appOpen, appGet } from "../src/index.ts";
 import { developmentApp } from "../src/development.ts";
 import { waitingRun } from "./development-fixture.ts";

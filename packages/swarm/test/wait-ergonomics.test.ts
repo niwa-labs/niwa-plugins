@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { and, eq } from "drizzle-orm";
-import { grant, owner, principalOf, record } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
+import { grant, owner, principalOf, record } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
 import {
   QuestionName,
   requestAnswer,
   requestCreate,
-} from "@niwa-labs/requests/records";
+} from "@niwa-labs/niwa/requests/records";
 import {
   REVERSE_QUESTION,
   SessionEnded,
@@ -14,8 +14,8 @@ import {
   SessionTurnEnded,
   sessionEnd,
   sessionStart,
-} from "@niwa-labs/sessions/records";
-import { FAKE_HARNESS, baseStack, connect, connectAsOwner, createNiwa, fakeHarness, tempHome, testClock } from "@niwa-labs/testing";
+} from "@niwa-labs/niwa/sessions/records";
+import { FAKE_HARNESS, baseStack, connect, connectAsOwner, createNiwa, fakeHarness, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { z } from "zod";
 import {
   MAX_WAIT_TIMEOUT_MS,

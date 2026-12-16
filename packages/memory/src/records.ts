@@ -9,9 +9,9 @@
 
 import { z } from "zod";
 
-import { Address, actionRef, record } from "@niwa-labs/core";
-import { RequestId } from "@niwa-labs/requests/records";
-import { BriefingSectionInput, BriefingSectionOutput, SessionRefText, TurnAuthor } from "@niwa-labs/agent/records";
+import { Address, actionRef, record } from "@niwa-labs/niwa/core";
+import { RequestId } from "@niwa-labs/niwa/requests/records";
+import { BriefingSectionInput, BriefingSectionOutput, SessionRefText, TurnAuthor } from "@niwa-labs/niwa/agent/records";
 
 import {
   BatchCommitInput,

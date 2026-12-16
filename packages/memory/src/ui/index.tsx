@@ -1,5 +1,5 @@
 /**
- * Trusted product screen for `@niwa-labs/memory` (`memory.review`):
+ * Trusted product screen for `@niwa-labs/niwa-memory` (`memory.review`):
  * top-layer notes, full list with confirm/retract/detail, structured pages, and pending share questions.
  */
 
@@ -12,8 +12,8 @@ import {
   useNiwa,
   type ScreenComponentProps,
   type UiModuleBundle,
-} from "@niwa-labs/ui";
-import { Alert, Button, Card, CopyValue, DataValue, EmptyState, Markdown } from "@niwa-labs/ui-kit";
+} from "@niwa-labs/niwa/ui";
+import { Alert, Button, Card, CopyValue, DataValue, EmptyState, Markdown } from "@niwa-labs/niwa/ui-kit";
 
 import type { NoteSource, NoteSummary, NoteView, PageItemView, PageSummary } from "../actions.ts";
 import {

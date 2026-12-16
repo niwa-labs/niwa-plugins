@@ -19,9 +19,9 @@
 
 import { createHash } from "node:crypto";
 
-import { IntegrityError, RecordRefused, recordId, seq } from "@niwa-labs/core";
-import type { EmitOptions, JournalReader, RecordType, StoredRecord } from "@niwa-labs/core";
-import type { PluginDb } from "@niwa-labs/plugin";
+import { IntegrityError, RecordRefused, recordId, seq } from "@niwa-labs/niwa/core";
+import type { EmitOptions, JournalReader, RecordType, StoredRecord } from "@niwa-labs/niwa/core";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 
 import { loadRepoSeenState, projectObservedRecord } from "./db.ts";
 import { ForgeError } from "./gitlab.ts";

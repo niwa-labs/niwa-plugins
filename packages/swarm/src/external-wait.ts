@@ -1,7 +1,7 @@
 import { and, asc, eq, gt, isNull } from "drizzle-orm";
-import type { Address } from "@niwa-labs/core";
-import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
-import { RequestCreated, requestOpen } from "@niwa-labs/requests/records";
+import type { Address } from "@niwa-labs/niwa/core";
+import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
+import { RequestCreated, requestOpen } from "@niwa-labs/niwa/requests/records";
 import { allowedExternalChannels, authorizeVerb } from "./acl.ts";
 import type { SwarmActor } from "./acl.ts";
 import {

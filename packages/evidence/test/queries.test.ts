@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { resolveQuery } from "@niwa-labs/core";
+import { resolveQuery } from "@niwa-labs/niwa/core";
 
 import { Attested, attested } from "../src/records.ts";
 

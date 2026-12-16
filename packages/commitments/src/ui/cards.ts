@@ -1,7 +1,7 @@
 /** Pure view helpers for commitment cards: status rings, labels, sorting, and cancel eligibility. */
 
-import type { ViewerSummary } from "@niwa-labs/ui";
-import type { WorkState } from "@niwa-labs/ui-kit";
+import type { ViewerSummary } from "@niwa-labs/niwa/ui";
+import type { WorkState } from "@niwa-labs/niwa/ui-kit";
 
 import { commitmentCancel } from "../actions.ts";
 import type { CommitmentItem, CommitmentStatus } from "../actions.ts";

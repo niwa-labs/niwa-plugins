@@ -1,5 +1,5 @@
 /**
- * Executable Zod v4 contracts for `@niwa-labs/continuity` (Specification Section 9),
+ * Executable Zod v4 contracts for `@niwa-labs/niwa-continuity` (Specification Section 9),
  * plus RFC 8785 canonical JSON hashing, signed portable cursors, 64 KiB body guard,
  * and structured `Fault` errors.
  */
@@ -510,7 +510,7 @@ export type Page<A> = {
   at: number;
 };
 
-/** Exact Section 9 action registry for `continuity.*` actions owned by `@niwa-labs/continuity`. */
+/** Exact Section 9 action registry for `continuity.*` actions owned by `@niwa-labs/niwa-continuity`. */
 export const continuityActions = {
   "continuity.overview": api(NowIn, Board),
   "continuity.changes.list": api(O({ ...PagingFields, since: N, stream: I.optional() }), pageSchema(Change)),

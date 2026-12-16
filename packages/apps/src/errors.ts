@@ -1,10 +1,10 @@
 /**
- * Structured catchable error types raised by `@niwa-labs/apps`.
+ * Structured catchable error types raised by `@niwa-labs/niwa-apps`.
  */
 
-import { CatchableError } from "@niwa-labs/core";
+import { CatchableError } from "@niwa-labs/niwa/core";
 
-/** Machine-readable refusal codes for `@niwa-labs/apps`. */
+/** Machine-readable refusal codes for `@niwa-labs/niwa-apps`. */
 export type AppRefusalCode =
   | "unknown-app"
   | "unknown-version"

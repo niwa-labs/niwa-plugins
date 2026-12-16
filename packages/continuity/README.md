@@ -1,4 +1,4 @@
-# `@niwa-labs/continuity`
+# `@niwa-labs/niwa-continuity`
 
 Standalone continuity plugin for Niwa: zero-attach session observation, deterministic
 classification, idle distillation with byte-anchored evidence, Living Blackboard workstreams,

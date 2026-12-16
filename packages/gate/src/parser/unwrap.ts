@@ -1,5 +1,5 @@
 /**
- * Shell wrapper and `env` flag stripping for `@niwa-labs/gate`.
+ * Shell wrapper and `env` flag stripping for `@niwa-labs/niwa-gate`.
  *
  * Strips leading `K=V` assignments, `env` flags (`-u VAR`, `--unset=VAR`, `-i`,
  * `-C DIR`, `--chdir=DIR`, `--`, `K=V`), and transparent execution wrappers

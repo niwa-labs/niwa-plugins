@@ -1,4 +1,4 @@
-import type { NiwaClient } from "@niwa-labs/ui";
+import type { NiwaClient } from "@niwa-labs/niwa/ui";
 import { callSwarm, readAppState, stateKey, writeAppState } from "./client.ts";
 
 export interface GitRoot {

@@ -1,5 +1,5 @@
 /**
- * Content-addressed bundle store for `@niwa-labs/apps` under `<home>/apps/`.
+ * Content-addressed bundle store for `@niwa-labs/niwa-apps` under `<home>/apps/`.
  *
  * Layout:
  *   <home>/apps/<id>/<version>/...                immutable original sources (preserved for next iteration + workflows/*.ts)

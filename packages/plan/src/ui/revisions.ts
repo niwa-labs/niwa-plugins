@@ -1,6 +1,6 @@
 /** Pure view helpers for plans: progress, ordering, revision diffing, and revision parsing. */
 
-import type { WorkState } from "@niwa-labs/ui-kit";
+import type { WorkState } from "@niwa-labs/niwa/ui-kit";
 
 import type { ItemState, PlanItem, PlanSummary } from "../records.ts";
 

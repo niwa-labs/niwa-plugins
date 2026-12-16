@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
+import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { authenticatedReviewer } from "../src/acl.ts";
 import type { SwarmActor } from "../src/acl.ts";
 import type { CatalogModel } from "../src/contracts.ts";

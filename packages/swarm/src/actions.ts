@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { actionRef } from "@niwa-labs/core";
-import { WorktreeCleanupPolicy } from "@niwa-labs/git/records";
+import { actionRef } from "@niwa-labs/niwa/core";
+import { WorktreeCleanupPolicy } from "@niwa-labs/niwa/git/records";
 import {
   AckSchema,
   ActivityEventSchema,

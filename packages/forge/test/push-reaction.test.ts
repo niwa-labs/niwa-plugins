@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "bun:test";
 import { realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { eventually, git, tempDir, workflow } from "@niwa-labs/testing";
+import { eventually, git, tempDir, workflow } from "@niwa-labs/niwa/testing";
 
 import { forgeRepoSync, forgeRepoWatch } from "../src/index.ts";
 import { sha } from "./fake-gitlab.ts";

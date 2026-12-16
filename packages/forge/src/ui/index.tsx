@@ -1,6 +1,6 @@
-/** Browser UI module bundle for `@niwa-labs/forge`. */
+/** Browser UI module bundle for `@niwa-labs/niwa-forge`. */
 
-import type { UiModuleBundle } from "@niwa-labs/ui";
+import type { UiModuleBundle } from "@niwa-labs/niwa/ui";
 
 import { forgePrScreen } from "./pr-screen.tsx";
 import { forgePrsScreen } from "./prs-screen.tsx";

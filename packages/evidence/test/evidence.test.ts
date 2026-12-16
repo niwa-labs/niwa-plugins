@@ -4,10 +4,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
-import { grant, principalOf, recordId, seq, streamId, timestamp } from "@niwa-labs/core";
-import type { Address, ClientId, HandlerId, JournalReader, StoredRecord } from "@niwa-labs/core";
-import { connect, createNiwa, connectAsOwner, tempHome } from "@niwa-labs/testing";
-import type { NiwaApi } from "@niwa-labs/testing";
+import { grant, principalOf, recordId, seq, streamId, timestamp } from "@niwa-labs/niwa/core";
+import type { Address, ClientId, HandlerId, JournalReader, StoredRecord } from "@niwa-labs/niwa/core";
+import { connect, createNiwa, connectAsOwner, tempHome } from "@niwa-labs/niwa/testing";
+import type { NiwaApi } from "@niwa-labs/niwa/testing";
 
 import { Attested, EvidenceRefusal, evidence, evidenceAttest, evidenceCovers, evidenceList, principalBinding, readAttestations } from "../src/index.ts";
 import type { EvidenceOptions } from "../src/index.ts";

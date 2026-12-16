@@ -1,6 +1,6 @@
-import { actionName } from "@niwa-labs/core";
-import type { connectAsOwner } from "@niwa-labs/testing";
-import { eventually } from "@niwa-labs/testing";
+import { actionName } from "@niwa-labs/niwa/core";
+import type { connectAsOwner } from "@niwa-labs/niwa/testing";
+import { eventually } from "@niwa-labs/niwa/testing";
 
 // The sample actually checks a separate workflow file. No repository or external services.
 export async function waitingRun(owner: Awaited<ReturnType<typeof connectAsOwner>>, home: string) {

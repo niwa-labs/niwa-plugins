@@ -12,9 +12,9 @@
  * so a promise that carries one, or that rewords what he said, is put to him as it stands.
  */
 
-import { Address, actionRef, queryOf, record } from "@niwa-labs/core";
-import type { TypeQuery } from "@niwa-labs/core";
-import { QuestionName, RequestId } from "@niwa-labs/requests/records";
+import { Address, actionRef, queryOf, record } from "@niwa-labs/niwa/core";
+import type { TypeQuery } from "@niwa-labs/niwa/core";
+import { QuestionName, RequestId } from "@niwa-labs/niwa/requests/records";
 import { z } from "zod";
 
 import {

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Badge, Button, Spinner, StateRing, formatAgo, formatPayload, type WorkState } from "@niwa-labs/ui-kit";
+import { Badge, Button, Spinner, StateRing, formatAgo, formatPayload, type WorkState } from "@niwa-labs/niwa/ui-kit";
 
 import { buildArgsFromFields, extractSchemaFields, initialFieldDrafts } from "./schema-utils.ts";
 

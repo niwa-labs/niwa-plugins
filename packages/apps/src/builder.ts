@@ -34,6 +34,7 @@ const ALLOWED_BROWSER_PACKAGES = new Set([
   "react/jsx-runtime",
   "react/jsx-dev-runtime",
   "react/compiler-runtime",
+  "@niwa-labs/niwa/ui-kit",
   "@niwa-labs/ui-kit",
 ]);
 
@@ -127,11 +128,24 @@ function resolveConfinedImport(bundleRootReal: string, baseDir: string, specifie
   throw new AppRefusal("build-failed", `could not resolve local import "${specifier}" inside app bundle`);
 }
 
+const BROWSER_PACKAGE_ALIASES: Readonly<Record<string, string>> = {
+  "@niwa-labs/ui-kit": "@niwa-labs/niwa/ui-kit",
+  "@niwa-labs/niwa/ui-kit": "@niwa-labs/ui-kit",
+};
+
 function resolveTrustedBrowserPackage(specifier: string): string {
   const resolverBase = dirname(fileURLToPath(import.meta.url));
   try {
     return Bun.resolveSync(specifier, resolverBase);
   } catch (error) {
+    const alias = BROWSER_PACKAGE_ALIASES[specifier];
+    if (alias !== undefined) {
+      try {
+        return Bun.resolveSync(alias, resolverBase);
+      } catch {
+        // Fall through to original refusal.
+      }
+    }
     throw new AppRefusal(
       "build-failed",
       `trusted browser package "${specifier}" could not be resolved: ${error instanceof Error ? error.message : String(error)}`,
@@ -154,12 +168,12 @@ function createIsolatedBundlerPlugin(bundleRootReal: string): Bun.BunPlugin {
         if (spec.startsWith("node:") || spec.startsWith("bun:")) {
           throw new AppRefusal("build-failed", `runtime built-in "${spec}" is not available in sandboxed browser apps`);
         }
-        if (ALLOWED_BROWSER_PACKAGES.has(spec)) {
-          return { path: resolveTrustedBrowserPackage(spec) };
-        }
         // Allow transitive imports inside trusted resolved packages (e.g. react-dom -> scheduler, ui-kit internals).
         if (args.importer && !isWithinRoot(bundleRootReal, args.importer)) {
           return undefined;
+        }
+        if (ALLOWED_BROWSER_PACKAGES.has(spec)) {
+          return { path: resolveTrustedBrowserPackage(spec) };
         }
         if (spec.startsWith(".") || spec.startsWith("/")) {
           const baseDir = args.importer ? dirname(args.importer) : bundleRootReal;

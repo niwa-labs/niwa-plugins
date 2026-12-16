@@ -9,8 +9,8 @@
 
 import { z } from "zod";
 
-import type { ActionContext, JsonSchema } from "@niwa-labs/core";
-import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/sessions/records";
+import type { ActionContext, JsonSchema } from "@niwa-labs/niwa/core";
+import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
 
 import type { EvidencePacket } from "./deterministic.ts";
 import { TRIAGE_READ_ONLY_ACTIONS, TriageVerdictSchema } from "./records.ts";

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { Address } from "@niwa-labs/core";
+import { Address } from "@niwa-labs/niwa/core";
 
 export const SWARM_PLUGIN_NAME = "swarm" as const;
 export const SWARM_BUILTIN_WORKFLOW_NAME = "swarm-supervisor" as const;

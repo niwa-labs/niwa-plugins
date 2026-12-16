@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { record } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
+import { record } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
 import { z } from "zod";
 
 import { Consolidated, PageItemChanged, PageWritten } from "../src/records.ts";

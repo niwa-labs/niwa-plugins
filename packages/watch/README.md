@@ -1,4 +1,4 @@
-# @niwa-labs/watch
+# @niwa-labs/niwa-watch
 
 A plugin that derives the state of every session and run from the journal and records when something is stuck and when it has recovered.
 
@@ -36,7 +36,7 @@ The watch does not react. A workflow does, by subscribing to the records:
 on: [{ type: "watch.stuck", filter: { kind: "silent" } }]
 ```
 
-A script waits for or reads them with the data typed, through the builders of `@niwa-labs/watch/records`:
+A script waits for or reads them with the data typed, through the builders of `@niwa-labs/niwa-watch/records`:
 `await wait(watchStuck(subject), { timeout: "1h" })` and `watchRecovered(subject, kind?)`.
 
 ## Sources

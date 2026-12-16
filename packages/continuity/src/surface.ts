@@ -1,5 +1,5 @@
 /**
- * Surface sources, glance slices, and UI module manifest for `@niwa-labs/continuity`.
+ * Surface sources, glance slices, and UI module manifest for `@niwa-labs/niwa-continuity`.
  *
  * Pure server module (zero React or browser UI imports).
  */
@@ -7,8 +7,8 @@
 import { fileURLToPath } from "node:url";
 import { inArray } from "drizzle-orm";
 import { z } from "zod";
-import type { Caller } from "@niwa-labs/core";
-import type { PluginDb } from "@niwa-labs/plugin";
+import type { Caller } from "@niwa-labs/niwa/core";
+import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import {
   defineSlice,
   defineSource,
@@ -22,7 +22,7 @@ import {
   type SliceSpec,
   type Source,
   type UiModule,
-} from "@niwa-labs/surface/contract";
+} from "@niwa-labs/niwa/surface/contract";
 
 import type { Detector, JobState, RunState, Signal, SignalState, TrState, Truth, WsState } from "./contracts.ts";
 import {

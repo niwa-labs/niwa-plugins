@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { record } from "@niwa-labs/core";
+import { record } from "@niwa-labs/niwa/core";
 import {
   CommandStateSchema,
   MemberRoleSchema,

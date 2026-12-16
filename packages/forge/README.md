@@ -1,4 +1,4 @@
-# @niwa-labs/forge
+# @niwa-labs/niwa-forge
 
 A plugin for GitLab servers, in the words of pull requests: merge requests,
 pipelines, jobs, checks and comments, observed as records and changed through
@@ -6,7 +6,7 @@ actions. A GitHub server is configured the same way, with `kind: "github"`, and
 its releases are read through a port a release workflow speaks to.
 
 ```ts
-import { forge, githubReleaseReader, secret } from "@niwa-labs/forge";
+import { forge, githubReleaseReader, secret } from "@niwa-labs/niwa-forge";
 
 host.use(forge({ servers: [{ host: "gitlab.example.com", token: secret("GITLAB_TOKEN") }] }));
 ```
@@ -18,7 +18,7 @@ value never reaches the journal. `fetch` may be passed to speak to a fake server
 ## GitHub servers
 
 ```ts
-import { forge, githubReleaseReader, secret } from "@niwa-labs/forge";
+import { forge, githubReleaseReader, secret } from "@niwa-labs/niwa-forge";
 
 const github = { host: "github.example.com", kind: "github" as const, token: secret("GITHUB_TOKEN") };
 host.use(forge({ servers: [github] }));

@@ -1,5 +1,5 @@
-import { appList, appPublish, appActivate, type AppPublishInput, type AppPublishOutput } from "@niwa-labs/apps/records";
-import type { ActionRef } from "@niwa-labs/core";
+import { appList, appPublish, appActivate, type AppPublishInput, type AppPublishOutput } from "@niwa-labs/niwa-apps/records";
+import type { ActionRef } from "@niwa-labs/niwa/core";
 import { documentFor } from "./document.ts";
 
 const titles = {

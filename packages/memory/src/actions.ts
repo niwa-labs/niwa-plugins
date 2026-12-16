@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 
-import { Address, FieldChunkSchema, actionRef } from "@niwa-labs/core";
+import { Address, FieldChunkSchema, actionRef } from "@niwa-labs/niwa/core";
 
 const AgentName = z
   .string()

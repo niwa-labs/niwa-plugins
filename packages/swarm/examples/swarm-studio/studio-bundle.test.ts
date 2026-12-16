@@ -39,7 +39,7 @@ const SHARED_EXTERNALS = [
   "react-dom/client",
   "react/jsx-runtime",
   "react/compiler-runtime",
-  "@niwa-labs/ui-kit",
+  "@niwa-labs/niwa/ui-kit",
 ] as const;
 
 function listSourceFiles(dir: string): string[] {
