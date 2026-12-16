@@ -284,6 +284,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/requests": RECORDS,
     "@niwa-labs/sessions": RECORDS,
   }),
+  "@niwa-labs/initiative": extraPlugin({ "@niwa-labs/timer": RECORDS, "@niwa-labs/apps": RECORDS }),
   "@niwa-labs/watch": extraPlugin(),
   "@niwa-labs/triage": extraPlugin({
     "@niwa-labs/requests": RECORDS,
@@ -335,6 +336,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
       {
         "@niwa-labs/agent": "*",
         "@niwa-labs/memory": "*",
+        "@niwa-labs/initiative": "*",
         "@niwa-labs/commitments": "*",
         "@niwa-labs/delegate": "*",
         "@niwa-labs/history": "*",

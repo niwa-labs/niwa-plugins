@@ -21,6 +21,7 @@ version from the first.
 | [`@niwa-labs/plan`](packages/plan/README.md) | Keeps complete revisions of a plan, including its items and open decisions. |
 | [`@niwa-labs/memory`](packages/memory/README.md) | Keeps notes with provenance, full-text search, memory pages and consolidation for agents. |
 | [`@niwa-labs/commitments`](packages/commitments/README.md) | Tracks promises, deadlines and outcomes and uses the host's timers for reminders. |
+| [`@niwa-labs/initiative`](packages/initiative/README.md) | Tracks scoped delivery evidence, observations, consent for recurring duties, and optional built-in Apps. |
 | [`@niwa-labs/delegate`](packages/delegate/README.md) | Delegates specified owner decisions, with escalation to the owner and recall or revocation of active policies. |
 
 [Rin](https://github.com/niwa-labs/niwa-rin) composes memory, commitments and
