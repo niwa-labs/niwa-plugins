@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Address } from "@niwa-labs/core";
 
 export const SWARM_PLUGIN_NAME = "swarm" as const;
 export const SWARM_BUILTIN_WORKFLOW_NAME = "swarm-supervisor" as const;
@@ -25,8 +26,8 @@ export const RETRIEVAL_POINTERS: Readonly<Record<string, string>> = {
 };
 export const SUPERVISOR_ROTATE_COMMANDS = 512;
 export const SUPERVISOR_ROTATE_BYTES = 2 * 1024 * 1024;
-export const DEFAULT_WAIT_TIMEOUT_MS = 20_000;
-export const MAX_WAIT_TIMEOUT_MS = 30_000;
+export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
+export const MAX_WAIT_TIMEOUT_MS = 3_600_000;
 export const MONITOR_TICK_MS = 3 * 60 * 1000;
 export const MONITOR_ALERT_SPACING_MS = 10 * 60 * 1000;
 export const MONITOR_MAX_ALERTS = 3;
@@ -746,6 +747,34 @@ export const PlanPatchOpSchema = z.discriminatedUnion("op", [
   }),
 ]);
 export type PlanPatchOp = z.infer<typeof PlanPatchOpSchema>;
+
+export const ExternalWaitOpenRequestSchema = z.strictObject({
+  id: z.string().min(1).max(128),
+  member: z.string().min(1).max(64).optional(),
+  session: z.string().min(1).max(128).optional(),
+  question: z.string().min(1),
+  title: z.string().min(1),
+  kind: z.string().min(1),
+  to: Address,
+});
+export type ExternalWaitOpenRequest = z.infer<typeof ExternalWaitOpenRequestSchema>;
+
+export const ExternalWaitEventKindSchema = z.enum([
+  "request-opened",
+  "session-ended",
+  "worker-stalled",
+  "state-changed",
+]);
+export type ExternalWaitEventKind = z.infer<typeof ExternalWaitEventKindSchema>;
+
+export const ExternalWaitEventSchema = z.strictObject({
+  kind: ExternalWaitEventKindSchema,
+  member: z.string().min(1).max(64).optional(),
+  session: z.string().min(1).max(128).optional(),
+  summary: z.string().min(1).max(500),
+  at: z.number().int().nonnegative(),
+});
+export type ExternalWaitEvent = z.infer<typeof ExternalWaitEventSchema>;
 
 export const AgyPlanJsonSchema = z.strictObject({
   goal: z.string(),

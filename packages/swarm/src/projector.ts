@@ -1,10 +1,11 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import type { StoredRecord } from "@niwa-labs/core";
 import type { PluginApi, PluginDb } from "@niwa-labs/plugin";
 import { makeSwarmId } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
 import { enqueueCommandInTx } from "./commands.ts";
 import {
+  TERMINAL_MISSION_STATES,
   WAKE_BUNDLE_MAX_BYTES,
   WAKE_BUNDLE_MAX_POSTS,
 } from "./contracts.ts";
@@ -24,6 +25,7 @@ import {
   swarmSegmentsTable,
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
+import type { SwarmSessionIndex } from "./events.ts";
 import { deriveAttentionItems } from "./monitor.ts";
 import {
   SwarmChanged,
@@ -99,17 +101,20 @@ export class SwarmProjector {
   private readonly api: PluginApi;
   private readonly artifacts: SwarmArtifactRegistry;
   private readonly now: () => number;
+  private readonly sessionIndex?: SwarmSessionIndex;
   private readonly onTerminalLineage?: (missionId: string, reason: string) => void;
 
   constructor(params: {
     api: PluginApi;
     artifacts: SwarmArtifactRegistry;
     now: () => number;
+    sessionIndex?: SwarmSessionIndex;
     onTerminalLineage?: (missionId: string, reason: string) => void;
   }) {
     this.api = params.api;
     this.artifacts = params.artifacts;
     this.now = params.now;
+    this.sessionIndex = params.sessionIndex;
     this.onTerminalLineage = params.onTerminalLineage;
   }
 
@@ -156,6 +161,9 @@ export class SwarmProjector {
             break;
           case "session.operation.cancelled":
             this.handleOperationCancelled(tx, rec.data as Record<string, unknown>, at);
+            break;
+          case "session.ended":
+            this.handleSessionEnded(tx, rec.data as Record<string, unknown>, at);
             break;
           case "request.answered":
           case "request.cancelled":
@@ -263,12 +271,23 @@ export class SwarmProjector {
     }
 
     if (sessionRef !== undefined) {
+      const candidates = this.sessionIndex
+        ? this.sessionIndex.expandCandidates(sessionRef, this.api.journal?.())
+        : [sessionRef];
       const generation = tx
         .select()
         .from(swarmGenerationsTable)
-        .where(eq(swarmGenerationsTable.session, sessionRef))
+        .where(
+          and(
+            eq(swarmGenerationsTable.isCurrent, 1),
+            or(
+              inArray(swarmGenerationsTable.session, candidates),
+              inArray(swarmGenerationsTable.mark, candidates),
+            ),
+          ),
+        )
         .get();
-      if (generation !== undefined && generation.isCurrent === 1) {
+      if (generation !== undefined) {
         const mission = tx
           .select()
           .from(swarmMissionsTable)
@@ -824,6 +843,87 @@ export class SwarmProjector {
         .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
         .run();
     }
+  }
+
+  private handleSessionEnded(tx: SwarmTx, data: Record<string, unknown>, at: number): void {
+    const session = typeof data.session === "string" ? data.session : undefined;
+    if (session === undefined) return;
+    const bound = this.lookupBindingByOpOrSession(tx, undefined, session);
+    if (bound === null) return;
+    const { mission, member, generation } = bound;
+    const mState = mission.state as MissionState;
+    if (TERMINAL_MISSION_STATES.has(mState) || mState === "closing") return;
+    if (
+      member.gen !== generation.gen ||
+      generation.status === "ended" ||
+      member.state === "killed" ||
+      member.state === "retiring" ||
+      member.state === "switching"
+    ) {
+      return;
+    }
+
+    const prevState = member.state as MemberState;
+    const reason =
+      typeof data.reason === "string" && data.reason.trim().length > 0
+        ? data.reason.trim()
+        : "Session ended unexpectedly";
+
+    tx.update(swarmAssignmentsTable)
+      .set({ state: "failed", ended: at })
+      .where(
+        and(
+          eq(swarmAssignmentsTable.m, mission.id),
+          eq(swarmAssignmentsTable.member, member.name),
+          eq(swarmAssignmentsTable.gen, generation.gen),
+          inArray(swarmAssignmentsTable.state, ["queued", "running"]),
+        ),
+      )
+      .run();
+
+    tx.update(swarmGenerationsTable)
+      .set({ status: "ended", ended: at })
+      .where(
+        and(
+          eq(swarmGenerationsTable.m, mission.id),
+          eq(swarmGenerationsTable.member, member.id),
+          eq(swarmGenerationsTable.gen, generation.gen),
+        ),
+      )
+      .run();
+
+    tx.update(swarmMembersTable)
+      .set({ state: "stopped", wait: null, reason, lastActive: at, rev: member.rev + 1 })
+      .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+      .run();
+
+    emitSwarmRecord(
+      tx,
+      SwarmMemberChanged,
+      {
+        v: 1,
+        mission: mission.id,
+        rev: mission.rev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        member: member.name,
+        gen: member.gen,
+        from: prevState,
+        to: "stopped",
+        reason,
+      },
+      {
+        mission: mission.id,
+        rev: mission.rev,
+        at,
+        actorId: "handler:swarm/projector",
+        epoch: mission.epoch,
+        sections: ["roster", "overview"],
+        entityIds: [`member:${member.name}`],
+        actionable: true,
+      },
+    );
   }
 
   private handleRequestOutcome(

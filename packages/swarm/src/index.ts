@@ -7,7 +7,7 @@ import { gitRootResolve } from "@niwa-labs/git/records";
 import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
-import { SessionMarked, harnessList } from "@niwa-labs/sessions/records";
+import { harnessList } from "@niwa-labs/sessions/records";
 import { workflowStart } from "@niwa-labs/workflow/records";
 
 import { authorizeVerb, ensureMissionExists, resolveSwarmActor } from "./acl.ts";
@@ -120,7 +120,12 @@ import {
   swarmWorkspacesTable,
 } from "./db.ts";
 import { executeRestrictedEdit } from "./edit-broker.ts";
-import { SwarmWaitBus, emitSwarmRecord } from "./events.ts";
+import {
+  SwarmJournalSignalTracker,
+  SwarmSessionIndex,
+  SwarmWaitBus,
+  emitSwarmRecord,
+} from "./events.ts";
 import { canonicalDigest, grantExternalAccess, revokeExternalAccess } from "./external.ts";
 import { ExternalWaitTracker, executeExternalWait } from "./external-wait.ts";
 import { applyPlanPatchInTx, checkFinishGates, getPlanView, reportWorkInTx } from "./graph.ts";
@@ -346,6 +351,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
       const presetsById = new Map(presets.map((p) => [p.id, p]));
       const buildProfiles = new BuildProfileRegistry(options.buildProfiles ?? []);
       const artifacts = new SwarmArtifactRegistry(api.artifacts);
+      const sessionIndex = new SwarmSessionIndex();
+      const journalTracker = new SwarmJournalSignalTracker();
       const waitBus = new SwarmWaitBus();
       const waitTracker = new ExternalWaitTracker();
 
@@ -365,6 +372,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         api,
         artifacts,
         now,
+        sessionIndex,
         onTerminalLineage(missionId, reason) {
           void runMissionCleanup({
             api,
@@ -442,32 +450,26 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         return { db, actor, missionId };
       };
 
-      const sessionMarksByRef = new Map<string, string>();
-      const recordSessionMarks = (records: readonly StoredRecord[]) => {
-        for (const rec of records) {
-          if (rec.type !== SessionMarked.name) continue;
-          const data = rec.data as { session?: unknown; mark?: unknown } | undefined;
-          if (typeof data?.session === "string" && typeof data?.mark === "string") {
-            sessionMarksByRef.set(data.session, data.mark);
-            if (sessionMarksByRef.size > 4096) {
-              const oldest = sessionMarksByRef.keys().next().value;
-              if (oldest !== undefined) sessionMarksByRef.delete(oldest);
-            }
-          }
-        }
+      const waitBusContext = {
+        db: api.db,
+        journal: () => api.journal?.(),
+        sessionIndex,
       };
 
       // --- Service lifecycle: commit observer + boot replay + orphan cleanup ---
       api.service((ctx) => {
         clock = () => ctx.now();
         const unsub = api.onCommit((records: readonly StoredRecord[]) => {
-          recordSessionMarks(records);
-          waitBus.handleCommittedRecords(records);
+          sessionIndex.observe(records);
+          journalTracker.observe(records);
           projector.projectRecords(records);
+          waitBus.handleCommittedRecords(records, waitBusContext);
         });
+        journalTracker.sync(api.journal?.());
         void projector.replayMissed().catch(() => {});
         return () => {
           unsub();
+          waitBus.shutdown();
         };
       });
 
@@ -1527,13 +1529,15 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 input.mission !== undefined ||
                 input.timeoutMs !== undefined ||
                 input.limit !== undefined ||
-                input.channel !== undefined
+                input.channel !== undefined ||
+                input.includeEvents !== undefined ||
+                input.ignoreAttention !== undefined
               ) {
                 throw new SwarmDomainError({
                   status: "invalid",
                   code: "member-wait-invalid-fields",
                   message:
-                    "Bound Swarm members must use end-turn wait ({ since, mentions_only?, waitingOn? }) and cannot specify mission/timeoutMs/channel/limit",
+                    "Bound Swarm members must use end-turn wait ({ since, mentions_only?, waitingOn? }) and cannot specify mission/timeoutMs/channel/limit/includeEvents/ignoreAttention",
                 });
               }
               const parsed = MemberWaitInputSchema.parse({
@@ -1572,11 +1576,16 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               ...(input.channel === undefined ? {} : { channel: input.channel }),
               ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
               ...(input.limit === undefined ? {} : { limit: input.limit }),
+              ...(input.includeEvents === undefined ? {} : { includeEvents: input.includeEvents }),
+              ...(input.ignoreAttention === undefined ? {} : { ignoreAttention: input.ignoreAttention }),
             });
             return executeExternalWait({
+              api,
               db,
               waitBus,
               tracker: waitTracker,
+              sessionIndex,
+              journalTracker,
               actor,
               input: parsed,
               now,
@@ -2557,7 +2566,13 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   const ref = typeof res.ref === "string" ? res.ref : null;
                   let mark = typeof res.mark === "string" ? res.mark : null;
                   if (mark === null && ref !== null) {
-                    mark = sessionMarksByRef.get(ref) ?? null;
+                    mark = sessionIndex.getMarkByRef(ref) ?? null;
+                  }
+                  if (session !== null && ref !== null) {
+                    sessionIndex.recordStart(session, ref);
+                  }
+                  if (mark !== null && ref !== null) {
+                    sessionIndex.recordMark(ref, mark);
                   }
                   if (session !== null) {
                     tx.update(swarmGenerationsTable)
@@ -2612,7 +2627,11 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   const ref = typeof res.ref === "string" ? res.ref : null;
                   let mark = typeof res.mark === "string" ? res.mark : null;
                   if (mark === null && ref !== null) {
-                    mark = sessionMarksByRef.get(ref) ?? null;
+                    mark = sessionIndex.getMarkByRef(ref) ?? null;
+                  }
+                  if (ref !== null) {
+                    sessionIndex.recordStart(session, ref);
+                    if (mark !== null) sessionIndex.recordMark(ref, mark);
                   }
                   commitGenerationSwitchInTx({
                     tx,

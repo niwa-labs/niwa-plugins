@@ -14,9 +14,12 @@ import {
   DecisionViewSchema,
   EdgeViewSchema,
   EvidenceEntrySchema,
+  ExternalWaitEventSchema,
+  ExternalWaitOpenRequestSchema,
   GoalInputSchema,
   GoalSchema,
   IdempotencyKeySchema,
+  MAX_WAIT_TIMEOUT_MS,
   MemberNameSchema,
   MemberViewSchema,
   MetricsSnapshotSchema,
@@ -432,8 +435,10 @@ export const ExternalWaitInputSchema = z.strictObject({
   mission: MissionIdSchema,
   since: z.number().int().nonnegative(),
   channel: z.union([z.literal("*"), ChannelNameSchema]).optional(),
-  timeoutMs: z.number().int().min(0).max(30_000).optional(),
+  timeoutMs: z.number().int().min(0).max(MAX_WAIT_TIMEOUT_MS).optional(),
   limit: LimitSchema.optional(),
+  includeEvents: z.boolean().optional(),
+  ignoreAttention: z.boolean().optional(),
 });
 export type ExternalWaitInput = z.infer<typeof ExternalWaitInputSchema>;
 
@@ -456,25 +461,29 @@ export type MemberWaitOutput = z.infer<typeof MemberWaitOutputSchema>;
 
 export const ExternalWaitOutputSchema = z.strictObject({
   mission: MissionIdSchema,
-  state: z.enum(["messages", "timeout", "closed"]),
+  state: z.enum(["messages", "timeout", "closed", "attention", "event"]),
   items: z.array(PostViewSchema),
   through: z.number().int().nonnegative(),
   head: z.number().int().nonnegative(),
   more: z.boolean(),
+  openRequests: z.array(ExternalWaitOpenRequestSchema).optional(),
+  events: z.array(ExternalWaitEventSchema).optional(),
 });
 export type ExternalWaitOutput = z.infer<typeof ExternalWaitOutputSchema>;
 
 export const swarmWait = actionRef("swarm.wait", {
   description:
-    "Dual wait contract. Bound Swarm members pass {since, mentions_only?, waitingOn?} to receive unread messages or park end-turn ({parked:true,endTurn:true}). External/owner callers pass {mission, since, channel?, timeoutMs?, limit?} for a cancellable bounded wait.",
+    "Dual wait contract. Bound Swarm members pass {since, mentions_only?, waitingOn?} to receive unread messages or park end-turn ({parked:true,endTurn:true}). External/owner callers pass {mission, since, channel?, timeoutMs?, limit?, includeEvents?, ignoreAttention?} for a cancellable wait (up to 1h outside MCP) that wakes immediately on board posts, open member requests, worker stalls, unexpected session exits, or mission closure.",
   input: z.strictObject({
     mission: MissionIdSchema.optional(),
     since: z.number().int().nonnegative(),
     mentions_only: z.boolean().optional(),
     waitingOn: z.array(z.string().min(1).max(128)).max(32).optional(),
     channel: z.union([z.literal("*"), ChannelNameSchema]).optional(),
-    timeoutMs: z.number().int().min(0).max(30_000).optional(),
+    timeoutMs: z.number().int().min(0).max(MAX_WAIT_TIMEOUT_MS).optional(),
     limit: LimitSchema.optional(),
+    includeEvents: z.boolean().optional(),
+    ignoreAttention: z.boolean().optional(),
   }),
   output: z.union([MemberWaitOutputSchema, ExternalWaitOutputSchema]),
 });
