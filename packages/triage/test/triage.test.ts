@@ -141,6 +141,8 @@ function mockSessionsHarness(initialVerdict?: TriageVerdict): MockSessionsHarnes
         effect: "write",
         world: "local",
         run: (input) => {
+          // session.start also accepts profile-only calls. Tier 2 must supply its resolved installation.
+          if (input.harness === undefined) throw new Error("Tier 2 must start an explicit diagnostic harness");
           counter += 1;
           starts.push({
             harness: input.harness,
