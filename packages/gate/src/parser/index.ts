@@ -895,6 +895,7 @@ function analyzeSingleCommand(
       hasProcessSubstitution,
       hasHeredoc: redir.hasHeredoc,
       hasQuotedHeredoc: redir.hasQuotedHeredoc,
+      heredocBodies: redir.heredocBodies,
       hasBackground: node.background,
       inSubshell,
       pipedFrom: node.pipedFrom,

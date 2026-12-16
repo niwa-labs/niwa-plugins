@@ -16,6 +16,7 @@ import {
   isPathInsideRoots,
   isPathInsideTmp,
   resolveAgainstCwd,
+  resolveCanonicalPath,
   resolvePathIdentities,
 } from "./parser/index.ts";
 import type { AnalyzedSegment, ShellAnalysis, TargetPath } from "./parser/index.ts";
@@ -124,6 +125,56 @@ export function isSecretPath(
   return false;
 }
 
+/** Home-anchored runtime/agent secret directories and credential files. */
+function isHomeProtectedRuntimePath(resolvedPath: string, homeDir: string): boolean {
+  const homeRoots = new Set<string>([path.resolve(homeDir)]);
+  const canonicalHome = resolveCanonicalPath(homeDir);
+  if (canonicalHome !== undefined) homeRoots.add(canonicalHome);
+
+  const norm = path.resolve(resolvedPath);
+  for (const root of homeRoots) {
+    const rel = path.relative(root, norm);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    const parts = rel.split(path.sep);
+    const first = parts[0]?.toLowerCase() ?? "";
+    const second = parts[1]?.toLowerCase() ?? "";
+
+    // Ncode home (`~/.ncode`, including `profiles/<name>/...` and `durable/...`) and legacy roots.
+    if (
+      first === ".ncode" ||
+      first === ".ncode-durable" ||
+      first.startsWith(".ncode-durable-") ||
+      first === ".minimax" ||
+      first.startsWith(".minimax-") ||
+      first === ".mavis" ||
+      first.startsWith(".mavis-")
+    ) {
+      return true;
+    }
+
+    // Niwa host auth tokens, keys, and integration secrets (leaving `~/.niwa/worktrees` untouched).
+    if (
+      first === ".niwa" &&
+      parts.length === 2 &&
+      (second === "owner.token" ||
+        second === "host.key" ||
+        second === "telegram.json" ||
+        second === "forge.json")
+    ) {
+      return true;
+    }
+
+    // Claude Code & Codex credential files.
+    if (first === ".claude" && parts.length === 2 && second === ".credentials.json") {
+      return true;
+    }
+    if (first === ".codex" && parts.length === 2 && second === "auth.json") {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Check all resolved identities (including symlinks) of a path for secrets. */
 export function isSecretTarget(
   rawOrResolved: string,
@@ -134,7 +185,9 @@ export function isSecretTarget(
   if (isSecretPath(rawOrResolved, extraSecretPaths)) return true;
   const identities = resolvePathIdentities(rawOrResolved, cwd, homeDir);
   if (identities === undefined) return false;
-  return identities.some((id) => isSecretPath(id, extraSecretPaths));
+  return identities.some(
+    (id) => isSecretPath(id, extraSecretPaths) || isHomeProtectedRuntimePath(id, homeDir),
+  );
 }
 
 function isSensitiveNonSecretPath(targetPath: string): boolean {
@@ -213,10 +266,13 @@ const SHELL_INTERPRETERS: ReadonlySet<string> = new Set([
   "zsh",
   "dash",
   "ksh",
+  "ash",
   "fish",
   "csh",
   "tcsh",
 ]);
+
+const MAX_RECURSIVE_EVAL_DEPTH = 6;
 
 const PIPE_EXEC_INTERPRETERS: ReadonlySet<string> = new Set([
   ...SHELL_INTERPRETERS,
@@ -357,11 +413,29 @@ export function evaluateShellCommandTier1(
   context: { cwd: string; worktreeRoot?: string },
   policy: GatePolicyOptions = {},
 ): Tier1Result {
+  return evaluateShellCommandTier1AtDepth(command, context, policy, 0);
+}
+
+function evaluateShellCommandTier1AtDepth(
+  command: string,
+  context: { cwd: string; worktreeRoot?: string },
+  policy: GatePolicyOptions,
+  depth: number,
+): Tier1Result {
   const homeDir = policy.homeDir ?? os.homedir();
   const baseCwd = path.resolve(expandHomePath(context.cwd || context.worktreeRoot || process.cwd(), homeDir));
   const worktreeRoot = path.resolve(expandHomePath(context.worktreeRoot || baseCwd, homeDir));
   const allowedRoots = [worktreeRoot, ...(policy.extraAllowedRoots ?? [])];
   const allowTmpRedirects = policy.allowTmpRedirects ?? true;
+
+  if (depth > MAX_RECURSIVE_EVAL_DEPTH) {
+    return {
+      decision: "high-risk",
+      reasons: ["nested shell command evaluation exceeded maximum depth"],
+      canonicalCommands: [],
+      worktreeRoot,
+    };
+  }
 
   const analysis = analyzeShellCommand(command, {
     cwd: baseCwd,
@@ -382,16 +456,7 @@ export function evaluateShellCommandTier1(
     };
   }
 
-  // Raw-level high-risk checks (network device paths and user-supplied patterns).
-  if (/\/dev\/(?:tcp|udp)\//i.test(command)) {
-    return {
-      decision: "high-risk",
-      reasons: ["shell network device access (/dev/tcp or /dev/udp)"],
-      canonicalCommands,
-      worktreeRoot,
-      analysis,
-    };
-  }
+  // Raw-level user-supplied high-risk patterns.
   if (policy.extraHighRiskPatterns?.some((re) => re.test(command))) {
     return {
       decision: "high-risk",
@@ -433,6 +498,7 @@ export function evaluateShellCommandTier1(
       homeDir,
       allowTmpRedirects,
       policy,
+      depth,
     });
     reasons.push(...segResult.reasons);
     if (segResult.decision === "high-risk") {
@@ -493,6 +559,7 @@ interface SegmentEvalContext {
   readonly homeDir: string;
   readonly allowTmpRedirects: boolean;
   readonly policy: GatePolicyOptions;
+  readonly depth: number;
 }
 
 function evaluateSegment(
@@ -517,12 +584,25 @@ function evaluateSegment(
     return { decision: "high-risk", reasons: ["unresolvable dynamic write target"] };
   }
 
+  // 1b. Quote-aware shell network pseudo-device redirections (`/dev/tcp/...`, `/dev/udp/...`).
+  for (const target of [...seg.writeTargets, ...seg.readTargets]) {
+    if (target.source !== "redirect") continue;
+    const candidate = target.resolved ?? target.raw;
+    if (/^\/dev\/(?:tcp|udp)\//i.test(candidate)) {
+      return {
+        decision: "high-risk",
+        reasons: ["shell network device access (/dev/tcp or /dev/udp)"],
+      };
+    }
+  }
+
   // 2. Recursively check embedded commands in $(...), backticks, <(...), unquoted heredocs.
   for (const embedded of seg.flags.embeddedCommands) {
-    const inner = evaluateShellCommandTier1(
+    const inner = evaluateShellCommandTier1AtDepth(
       embedded,
       { cwd: seg.effectiveCwd, worktreeRoot: ctx.worktreeRoot },
       ctx.policy,
+      ctx.depth + 1,
     );
     if (inner.decision === "high-risk") {
       return {
@@ -609,6 +689,21 @@ function evaluateSegment(
     const inlineRisk = checkNestedShellC(args, seg.effectiveCwd, ctx);
     if (inlineRisk !== undefined) {
       return { decision: "high-risk", reasons: [inlineRisk] };
+    }
+    for (const body of seg.flags.heredocBodies) {
+      if (!body.trim()) continue;
+      const inner = evaluateShellCommandTier1AtDepth(
+        body,
+        { cwd: seg.effectiveCwd, worktreeRoot: ctx.worktreeRoot },
+        ctx.policy,
+        ctx.depth + 1,
+      );
+      if (inner.decision === "high-risk") {
+        return {
+          decision: "high-risk",
+          reasons: [`high-risk command inside ${exe} heredoc: ${inner.reasons[0] ?? body.slice(0, 60)}`],
+        };
+      }
     }
   }
   if (exe === "awk" && args.some((a) => /\bsystem\s*\(/.test(a))) {
@@ -1126,10 +1221,11 @@ function checkFindExecRisk(
       cmdTokens.push(t);
     }
     if (cmdTokens.length === 0) continue;
-    const inner = evaluateShellCommandTier1(
+    const inner = evaluateShellCommandTier1AtDepth(
       cmdTokens.join(" "),
       { cwd: effectiveCwd, worktreeRoot: ctx.worktreeRoot },
       ctx.policy,
+      ctx.depth + 1,
     );
     if (inner.decision === "high-risk") {
       return `high-risk command inside \`find ${a}\`: ${inner.reasons[0] ?? cmdTokens[0]}`;
@@ -1148,10 +1244,11 @@ function checkNestedShellC(
     if (a === "--" || !a.startsWith("-")) break;
     if (/^-[^-]*c[^-]*$/.test(a) || a === "-c") {
       const payload = args[i + 1]!;
-      const inner = evaluateShellCommandTier1(
+      const inner = evaluateShellCommandTier1AtDepth(
         payload,
         { cwd: effectiveCwd, worktreeRoot: ctx.worktreeRoot },
         ctx.policy,
+        ctx.depth + 1,
       );
       if (inner.decision === "high-risk") {
         return `high-risk nested shell command: ${inner.reasons[0] ?? payload.slice(0, 60)}`;

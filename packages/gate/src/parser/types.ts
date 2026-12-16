@@ -29,6 +29,7 @@ export interface SegmentFlags {
   readonly hasProcessSubstitution: boolean;
   readonly hasHeredoc: boolean;
   readonly hasQuotedHeredoc: boolean;
+  readonly heredocBodies: readonly string[];
   readonly hasBackground: boolean;
   readonly inSubshell: boolean;
   readonly pipedFrom: boolean;

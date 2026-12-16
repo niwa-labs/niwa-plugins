@@ -43,6 +43,7 @@ export interface RedirectExtraction {
   readonly readTargets: readonly TargetPath[];
   readonly hasHeredoc: boolean;
   readonly hasQuotedHeredoc: boolean;
+  readonly heredocBodies: readonly string[];
   readonly hasDynamicWriteTarget: boolean;
   readonly embeddedCommands: readonly string[];
   readonly unparseable: boolean;
@@ -148,42 +149,188 @@ function readRedirectWord(input: string, start: number): ParsedWord {
   };
 }
 
+interface SegmentHeredocMarker {
+  readonly marker: string;
+  readonly stripTabs: boolean;
+  readonly quoted: boolean;
+}
+
+function findHeaderHeredocMarkers(firstLine: string): SegmentHeredocMarker[] {
+  const markers: SegmentHeredocMarker[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let previousExpansionEnd = -1;
+
+  for (let i = 0; i < firstLine.length; i += 1) {
+    const ch = firstLine[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (isShellCommentStart(firstLine, i, inSingle, inDouble, previousExpansionEnd)) {
+      break;
+    }
+    if (!inSingle) {
+      const exp = readShellExpansion(firstLine, i, !inDouble);
+      if (exp) {
+        previousExpansionEnd = exp.end;
+        i = exp.end - 1;
+        continue;
+      }
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+
+    if (ch === "<" && firstLine[i + 1] === "<" && firstLine[i - 1] !== "<" && firstLine[i + 2] !== "<") {
+      let j = i + 2;
+      const stripTabs = firstLine[j] === "-";
+      if (stripTabs) j += 1;
+      while (j < firstLine.length && (firstLine[j] === " " || firstLine[j] === "\t")) j += 1;
+      if (j >= firstLine.length) continue;
+
+      const wordStart = j;
+      let marker = "";
+      let quote: "'" | '"' | undefined;
+      let quoted = false;
+      while (j < firstLine.length) {
+        const c = firstLine[j]!;
+        if (quote) {
+          if (c === quote) {
+            quote = undefined;
+            j += 1;
+            continue;
+          }
+          if (c === "\\" && quote === '"' && /[$`"\\\n]/.test(firstLine[j + 1] ?? "")) {
+            marker += firstLine[j + 1]!;
+            j += 2;
+            continue;
+          }
+          marker += c;
+          j += 1;
+          continue;
+        }
+        if (/[\s;&|<>()]/.test(c)) break;
+        if (c === "'" || c === '"') {
+          quote = c;
+          quoted = true;
+          j += 1;
+          continue;
+        }
+        if (c === "\\") {
+          if (j + 1 >= firstLine.length) {
+            marker = "";
+            break;
+          }
+          quoted = true;
+          marker += firstLine[j + 1]!;
+          j += 2;
+          continue;
+        }
+        marker += c;
+        j += 1;
+      }
+      if (quote === undefined && marker.length > 0 && j > wordStart) {
+        markers.push({ marker, stripTabs, quoted });
+        i = j - 1;
+      }
+    }
+  }
+  return markers;
+}
+
 /**
  * Strip heredoc body lines that belong to a single segment before extracting
- * redirections from its header line. Also checks unquoted heredocs for
- * command substitutions (`$(...)` / backticks).
+ * redirections from its header line. Preserves each extracted body (without its
+ * closing delimiter line) so callers can inspect bodies fed into shell
+ * interpreters, and scans unquoted heredocs for command substitutions.
  */
 function stripSegmentHeredocBodies(segment: string): {
   header: string;
   hasHeredoc: boolean;
   hasQuotedHeredoc: boolean;
+  heredocBodies: string[];
   embeddedCommands: string[];
+  unparseable: boolean;
+  reasons: string[];
 } {
   const nlIdx = segment.indexOf("\n");
   if (nlIdx === -1) {
-    return { header: segment, hasHeredoc: false, hasQuotedHeredoc: false, embeddedCommands: [] };
+    return {
+      header: segment,
+      hasHeredoc: false,
+      hasQuotedHeredoc: false,
+      heredocBodies: [],
+      embeddedCommands: [],
+      unparseable: false,
+      reasons: [],
+    };
   }
-  const firstLine = segment.slice(0, nlIdx);
-  // Check whether firstLine actually introduces a heredoc (`<<` not `<<<`).
-  const match = /(?:^|[^<])<<(-?)\s*(['"\\]?)([A-Za-z0-9_.-]+)\2/.exec(firstLine);
-  if (!match) {
-    return { header: segment, hasHeredoc: false, hasQuotedHeredoc: false, embeddedCommands: [] };
+  const rawFirstLine = segment.slice(0, nlIdx);
+  const firstLine = rawFirstLine.endsWith("\r") ? rawFirstLine.slice(0, -1) : rawFirstLine;
+  const markers = findHeaderHeredocMarkers(firstLine);
+  if (markers.length === 0) {
+    return {
+      header: segment,
+      hasHeredoc: false,
+      hasQuotedHeredoc: false,
+      heredocBodies: [],
+      embeddedCommands: [],
+      unparseable: false,
+      reasons: [],
+    };
   }
-  const quoted = match[2] !== "" || /<<-?\s*['"\\]/.test(match[0]);
-  const body = segment.slice(nlIdx + 1);
-  const embeddedCommands: string[] = [];
 
-  // In an unquoted heredoc, shell executes $(...) and backticks in the body.
-  if (!quoted) {
-    for (let i = 0; i < body.length; i += 1) {
-      if (body[i] === "\\") {
-        i += 1;
-        continue;
-      }
-      const exp = readShellExpansion(body, i, false);
-      if (exp) {
-        if (exp.kind === "command") embeddedCommands.push(exp.script);
-        i = exp.end - 1;
+  const heredocBodies: string[] = [];
+  const embeddedCommands: string[] = [];
+  const reasons: string[] = [];
+  let unparseable = false;
+  let hasQuotedHeredoc = false;
+
+  let pos = nlIdx + 1;
+  for (const m of markers) {
+    if (m.quoted) hasQuotedHeredoc = true;
+    const bodyLines: string[] = [];
+    while (pos < segment.length) {
+      const lf = segment.indexOf("\n", pos);
+      const next = lf === -1 ? segment.length : lf + 1;
+      const rawLine = segment.slice(pos, lf === -1 ? segment.length : lf);
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      const candidate = m.stripTabs ? line.replace(/^\t+/, "") : line;
+      pos = next;
+      if (candidate === m.marker) break;
+      bodyLines.push(line);
+    }
+    const body = bodyLines.join("\n");
+    heredocBodies.push(body);
+
+    // In an unquoted heredoc, shell executes $(...) and backticks in the body.
+    if (!m.quoted) {
+      for (let i = 0; i < body.length; i += 1) {
+        if (body[i] === "\\") {
+          i += 1;
+          continue;
+        }
+        const exp = readShellExpansion(body, i, false);
+        if (exp) {
+          if (exp.malformed) {
+            unparseable = true;
+            reasons.push("malformed shell expansion inside unquoted heredoc");
+          }
+          if (exp.kind === "command") embeddedCommands.push(exp.script);
+          i = exp.end - 1;
+        }
       }
     }
   }
@@ -191,8 +338,11 @@ function stripSegmentHeredocBodies(segment: string): {
   return {
     header: firstLine,
     hasHeredoc: true,
-    hasQuotedHeredoc: quoted,
+    hasQuotedHeredoc,
+    heredocBodies,
     embeddedCommands,
+    unparseable,
+    reasons,
   };
 }
 
@@ -215,11 +365,12 @@ export function extractRedirects(
   const writeTargets: TargetPath[] = [];
   const readTargets: TargetPath[] = [];
   const embeddedCommands: string[] = [...heredocInfo.embeddedCommands];
-  const reasons: string[] = [];
+  const reasons: string[] = [...heredocInfo.reasons];
   let hasHeredoc = heredocInfo.hasHeredoc;
   let hasQuotedHeredoc = heredocInfo.hasQuotedHeredoc;
+  const heredocBodies = heredocInfo.heredocBodies;
   let hasDynamicWriteTarget = false;
-  let unparseable = false;
+  let unparseable = heredocInfo.unparseable;
 
   let cleaned = "";
   let inSingle = false;
@@ -430,6 +581,7 @@ export function extractRedirects(
     readTargets,
     hasHeredoc,
     hasQuotedHeredoc,
+    heredocBodies,
     hasDynamicWriteTarget,
     embeddedCommands,
     unparseable,
