@@ -4,6 +4,7 @@
  * `app.workflow.start`, `app.remove`, `app.open`, `app.report`.
  */
 
+import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
@@ -39,12 +40,17 @@ import { checkDataSchemaCompatibility, evaluateReleasePolicy } from "./policy.ts
 import {
   AppActivated,
   AppApproved,
+  AppAudience,
   AppId,
   AppOpened,
+  AppPermissionsSchema,
   AppPublished,
   AppRemoved,
   AppReported,
   AppVersion,
+  AppWorkflowBindingSchema,
+  AppWorkflowRequested,
+  AppWorkflowStarted,
   appActivate,
   appApprove,
   appGet,
@@ -55,6 +61,7 @@ import {
   appRemove,
   appReport,
   appWorkflowStart,
+  appWorkflowProvenance,
 } from "./records.ts";
 import type {
   AppApprovalStatus,
@@ -134,6 +141,23 @@ function isAppOwner(caller: Caller): boolean {
 
 function assertAppVisibility(row: { ownerOnly: number } | undefined, id: AppId, caller: Caller): void {
   if (row?.ownerOnly && !isAppOwner(caller)) {
+    throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
+  }
+}
+
+function readAudience(row: AppRow): string[] | undefined {
+  return row.audienceJson === null ? undefined : AppAudience.parse(JSON.parse(row.audienceJson));
+}
+
+function requestDigest(value: unknown): AppVersion {
+  return AppVersion.parse(createHash("sha256").update(stableJson(value)).digest("hex"));
+}
+
+function assertViewer(row: AppRow | undefined, id: AppId, caller: Caller, viewerId?: string): void {
+  assertAppVisibility(row, id, caller);
+  if (viewerId === undefined) return;
+  if (!isAppOwner(caller)) throw new DeniedError("Only a trusted owner may bind an app viewer");
+  if (viewerId === "owner" || (row?.ownerOnly && !readAudience(row)?.includes(viewerId))) {
     throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
   }
 }
@@ -301,7 +325,34 @@ function assertExpectedHead(
   }
 }
 
-function projectVersionSummary(row: AppVersionRow, activeHead: string | null): AppVersionSummary {
+function pendingPermissions(row: AppVersionRow): string[] {
+  if (row.pendingPermissionsJson === null) throw new AppRefusal("corrupt-version", "Pending release has no permission list");
+  return z.array(z.string().min(1)).parse(JSON.parse(row.pendingPermissionsJson));
+}
+
+function approvedGrants(app: AppRow, version: AppVersionRow) {
+  const actions = new Set(parseJsonStringArray(app.approvedActionsJson) ?? []);
+  const external = new Set(parseJsonStringArray(app.approvedExternalJson) ?? []);
+  const perms = version.permissionsJson === null ? undefined : AppPermissionsSchema.parse(JSON.parse(version.permissionsJson));
+  for (const p of perms?.plugins ?? []) actions.add(p);
+  for (const a of perms?.actions ?? []) actions.add(a);
+  if (perms?.sessions === true) actions.add("sessions");
+  if (perms?.requests === true) actions.add("requests");
+  for (const origin of perms?.external ?? []) external.add(origin);
+  return {
+    approvedActionsJson: actions.size ? JSON.stringify([...actions]) : app.approvedActionsJson,
+    approvedExternalJson: external.size ? JSON.stringify([...external]) : app.approvedExternalJson,
+  };
+}
+
+function approvedCapabilities(deps: AppsActionDeps, app: AppRow, version: AppVersionRow,
+  bindings = parseWorkflowBindings(version.workflowBindingsJson, version.workflowsJson)) {
+  return computeAppEffectivePolicy(deps,
+    { ...app, permissionsJson: version.permissionsJson, ...approvedGrants(app, version) }, bindings).capabilities;
+}
+
+function projectVersionSummary(row: AppVersionRow, activeHead: string | null,
+  owner?: { deps: AppsActionDeps; app: AppRow }): AppVersionSummary {
   const external = parseJsonStringArray(row.externalJson);
   const workflowBindings = parseWorkflowBindings(row.workflowBindingsJson, row.workflowsJson);
   const triggers = parseJson<AppTriggerSpec[]>(row.triggerSetJson, []);
@@ -310,6 +361,8 @@ function projectVersionSummary(row: AppVersionRow, activeHead: string | null): A
 
   return {
     version: AppVersion.parse(row.version),
+    ...(owner ? { capabilities: approvedCapabilities(owner.deps, owner.app, row, workflowBindings) } : {}),
+    ...(owner && row.approvalStatus === "pendingApproval" ? { pendingPermissions: pendingPermissions(row) } : {}),
     title: row.title,
     ...(row.description === null ? {} : { description: row.description }),
     ...(row.icon === null ? {} : { icon: row.icon }),
@@ -359,6 +412,21 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
   const resolveAuthor = deps.resolveAuthor ?? resolveSessionAuthor;
   const locks = new AppLockTable();
 
+  // Purge deletes application state, but it must not make an old session or
+  // receipt valid again when the same id and bundle are published anew.
+  function lastGeneration(id: AppId): number {
+    const journal = api.journal?.();
+    if (!journal) throw new NotSent("Cannot verify prior app generations without the journal");
+    let generation = 0;
+    for (const kind of [AppPublished, AppActivated]) {
+      for (const record of journal.find({ type: kind.name, field: "id", equals: id })) {
+        if (record.actor.issuedBy !== "apps") continue;
+        generation = Math.max(generation, kind.schema.parse(record.data).generation ?? 0);
+      }
+    }
+    return generation;
+  }
+
   const publishAction = action(appPublish, {
     recovery: "repeat",
     effect: "write",
@@ -372,12 +440,24 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const homeDir = home();
         const timestamp = Math.trunc(now());
         const existingApp = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
-        assertAppVisibility(existingApp, id, ctx.caller);
-        if (input.ownerOnly && !isAppOwner(ctx.caller)) {
+        assertViewer(existingApp, id, ctx.caller, input.viewerId);
+        const requireUnusedId = (row: AppRow | undefined) => {
+          if (input.createOnly && row) throw new AppRefusal("head-conflict", "App id is already reserved");
+        };
+        requireUnusedId(existingApp);
+        if (input.viewerId !== undefined && (input.audience || input.ownerOnly)) {
+          throw new DeniedError("App audience must be assigned by the trusted publisher");
+        }
+        if ((input.ownerOnly || input.audience) && !isAppOwner(ctx.caller)) {
           throw new DeniedError("Only the owner may create an owner-only app");
         }
-        const ownerOnly = existingApp ? existingApp.ownerOnly === 1 : input.ownerOnly === true;
-        if (existingApp && input.ownerOnly !== undefined && ownerOnly !== input.ownerOnly) {
+        if (input.ownerOnly && input.audience) throw new Error("Choose either ownerOnly or audience");
+        const audience = existingApp ? readAudience(existingApp) : input.audience?.toSorted();
+        // The owner-only storage flag keeps private apps hidden from all direct delegates,
+        // including older consumers and surface projections without a verified audience.
+        const ownerOnly = existingApp ? existingApp.ownerOnly === 1 : input.ownerOnly === true || audience !== undefined;
+        if (existingApp && ((input.ownerOnly !== undefined && (ownerOnly && !audience) !== input.ownerOnly) ||
+            (input.audience && stableJson(input.audience.toSorted()) !== stableJson(audience ?? null)))) {
           throw new Error("App visibility is fixed at creation");
         }
         const currentHead =
@@ -412,9 +492,10 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         const hashed = hashBundleFiles(collected.files);
         const version = hashed.version;
         const discoveredWorkflows = discoverBundleWorkflows(collected.files);
-        if (ownerOnly && discoveredWorkflows.length !== 0) {
+        if (ownerOnly && !audience && discoveredWorkflows.length !== 0) {
           throw new Error("Owner-only apps cannot register shared workflows");
         }
+        if (audience && config?.triggers?.length) throw new Error("Private apps cannot register shared triggers");
         const callerAuthor = resolveAuthor(ctx.caller, api.journal?.());
 
         // Check idempotent re-publish of the exact same active release.
@@ -568,6 +649,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         if (policyEval.approvalStatus === "pendingApproval") {
           ctx.db.transaction((tx) => {
             const latestApp = tx.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+            requireUnusedId(latestApp);
             const txHead =
               latestApp !== undefined && latestApp.removedAt === null && latestApp.head !== null
                 ? AppVersion.parse(latestApp.head)
@@ -592,6 +674,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
                   approvedExternalJson: null,
                   pinned: meta.pinned ? 1 : 0,
                   ownerOnly: ownerOnly ? 1 : 0,
+                  audienceJson: audience ? JSON.stringify(audience) : null,
                   removedAt: null,
                   createdAt: timestamp,
                   updatedAt: timestamp,
@@ -696,11 +779,12 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         //    in ONE atomic SQLite transaction with CAS `expectedHead` check!
         const committed = ctx.db.transaction((tx) => {
           const latestApp = tx.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+          requireUnusedId(latestApp);
           const txHead =
             latestApp !== undefined && latestApp.removedAt === null && latestApp.head !== null
               ? AppVersion.parse(latestApp.head)
               : undefined;
-          const prevGen = latestApp?.generation ?? 0;
+          const prevGen = latestApp?.generation || lastGeneration(id);
 
           assertExpectedHead(id, input.expectedHead, txHead, prevGen);
 
@@ -740,6 +824,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
                 approvedExternalJson,
                 pinned: meta.pinned ? 1 : 0,
                 ownerOnly: ownerOnly ? 1 : 0,
+                audienceJson: audience ? JSON.stringify(audience) : null,
                 removedAt: null,
                 createdAt: timestamp,
                 updatedAt: timestamp,
@@ -921,7 +1006,11 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const pinnedOnly = input.pinnedOnly ?? false;
       const limit = input.limit ?? DEFAULT_LIST_LIMIT;
       const owner = isAppOwner(ctx.caller);
-      const filterHash = hashCursorFilter(owner ? { includeRemoved, pinnedOnly } : { includeRemoved, pinnedOnly, owner });
+      if (input.viewerId !== undefined && (!owner || input.viewerId === "owner")) {
+        throw new DeniedError("A delegated audience requires an authenticated viewer");
+      }
+      const filterHash = hashCursorFilter(input.viewerId !== undefined ? { includeRemoved, pinnedOnly, viewerId: input.viewerId }
+        : owner ? { includeRemoved, pinnedOnly } : { includeRemoved, pinnedOnly, owner });
       const cursorKey =
         input.cursor === undefined
           ? undefined
@@ -935,6 +1024,10 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       if (!includeRemoved) baseConditions.push(isNull(appsTable.removedAt));
       if (pinnedOnly) baseConditions.push(eq(appsTable.pinned, 1));
       if (!owner) baseConditions.push(eq(appsTable.ownerOnly, 0));
+      if (input.viewerId !== undefined) {
+        baseConditions.push(or(eq(appsTable.ownerOnly, 0),
+          sql`EXISTS (SELECT 1 FROM json_each(${appsTable.audienceJson}) WHERE value = ${input.viewerId})`));
+      }
 
       const countQuery = db.client.select({ count: sql<number>`count(*)` }).from(appsTable);
       const total =
@@ -1076,7 +1169,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const id = input.id;
       const detail = input.detail ?? "summary";
       const row = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
-      assertAppVisibility(row, id, ctx.caller);
+      assertViewer(row, id, ctx.caller, input.viewerId);
       if (row === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -1162,7 +1255,8 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           .orderBy(desc(appVersionsTable.createdAt), asc(appVersionsTable.version))
           .limit(versionLimit)
           .all();
-        versions = versionRows.map((ver) => projectVersionSummary(ver, removed ? null : row.head));
+        versions = versionRows.map((ver) => projectVersionSummary(ver, removed ? null : row.head,
+          isAppOwner(ctx.caller) && input.viewerId === undefined ? { deps, app: row } : undefined));
         versionsTruncated = !input.versionDigest && versions.length < versionsCount;
       }
 
@@ -1233,6 +1327,9 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
 
       return {
         id,
+        ...(row.ownerOnly && input.viewerId === undefined
+          ? (row.audienceJson === null ? { ownerOnly: true as const } : { audience: readAudience(row)! })
+          : {}),
         ...(head === undefined ? {} : { version: head, head }),
         generation: row.generation,
         title: row.title,
@@ -1293,6 +1390,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       readonly version: AppVersion;
       readonly forceIncompatibleSchema?: boolean;
       readonly approving?: boolean;
+      readonly viewerId?: string;
       readonly expectedHead?: AppVersion | null;
     },
   ): Promise<{
@@ -1308,7 +1406,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     const timestamp = Math.trunc(now());
 
     const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
-    assertAppVisibility(appRow, id, ctx.caller);
+    assertViewer(appRow, id, ctx.caller, args.viewerId);
     if (appRow === undefined) {
       throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
     }
@@ -1378,18 +1476,10 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     const nextGeneration = ctx.db.transaction((tx) => {
       const freshApp = tx.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
       assertExpectedHead(id, args.expectedHead, freshApp?.head && freshApp.removedAt === null ? AppVersion.parse(freshApp.head) : undefined, freshApp?.generation ?? 0);
-      const gen = (freshApp?.generation ?? 0) + 1;
+      const gen = (freshApp?.generation || lastGeneration(id)) + 1;
 
-      const prevApproved = new Set(parseJsonStringArray(freshApp?.approvedActionsJson ?? null) ?? []);
-      const prevExternal = new Set(parseJsonStringArray(freshApp?.approvedExternalJson ?? null) ?? []);
+      if (!freshApp) throw new AppRefusal("unknown-app", "App no longer exists");
       if (approving) {
-        const versionPerms = parseJson<AppPermissions | undefined>(versionRow.permissionsJson, undefined);
-        for (const p of versionPerms?.plugins ?? []) prevApproved.add(p);
-        for (const a of versionPerms?.actions ?? []) prevApproved.add(a);
-        if (versionPerms?.sessions === true) prevApproved.add("sessions");
-        if (versionPerms?.requests === true) prevApproved.add("requests");
-        for (const ext of versionPerms?.external ?? []) prevExternal.add(ext);
-
         tx.update(appVersionsTable)
           .set({ approvalStatus: "approved", pendingPermissionsJson: null })
           .where(and(eq(appVersionsTable.appId, String(id)), eq(appVersionsTable.version, String(version))))
@@ -1411,8 +1501,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           externalJson: versionRow.externalJson,
           dataSchemaJson: versionRow.dataSchemaJson,
           permissionsJson: versionRow.permissionsJson,
-          approvedActionsJson: prevApproved.size > 0 ? JSON.stringify([...prevApproved]) : freshApp?.approvedActionsJson ?? null,
-          approvedExternalJson: prevExternal.size > 0 ? JSON.stringify([...prevExternal]) : freshApp?.approvedExternalJson ?? null,
+          ...(approving ? approvedGrants(freshApp, versionRow) : {}),
           removedAt: null,
           updatedAt: timestamp,
         })
@@ -1499,6 +1588,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const db = requireDb(api.db);
       return locks.run(String(input.id), async () => {
         const res = await activateReleaseGeneration(ctx, db, {
+          viewerId: input.viewerId,
           id: input.id,
           version: input.version,
           expectedHead: input.expectedHead,
@@ -1530,17 +1620,31 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const db = requireDb(api.db);
       const approve = input.approve !== false;
       return locks.run(String(input.id), async () => {
-        const appRow = db.client.select({ ownerOnly: appsTable.ownerOnly }).from(appsTable).where(eq(appsTable.id, String(input.id))).get();
-        assertAppVisibility(appRow, input.id, ctx.caller);
+        const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, input.id)).get();
+        assertViewer(appRow, input.id, ctx.caller, input.viewerId);
+        if (!appRow) throw new AppRefusal("unknown-app", "App no longer exists");
+        assertExpectedHead(input.id, input.expectedHead,
+          appRow?.head && appRow.removedAt === null ? AppVersion.parse(appRow.head) : undefined, appRow?.generation ?? 0);
+        const versionRow = db.client.select().from(appVersionsTable)
+          .where(and(eq(appVersionsTable.appId, input.id), eq(appVersionsTable.version, input.version))).get();
+        if (!versionRow) throw new AppRefusal("unknown-version", "Unknown app release");
+        if (versionRow.approvalStatus !== "pendingApproval") {
+          throw new AppRefusal("not-approved", "Release is not awaiting approval");
+        }
+        if (input.expectedPermissions !== undefined &&
+            stableJson(input.expectedPermissions.toSorted()) !== stableJson(pendingPermissions(versionRow).toSorted())) {
+          throw new AppRefusal("head-conflict", "Pending app permissions changed");
+        }
+        if (input.expectedCapabilities !== undefined &&
+            stableJson(input.expectedCapabilities) !== stableJson(approvedCapabilities(deps, appRow, versionRow))) {
+          throw new AppRefusal("head-conflict", "Pending app capabilities changed");
+        }
+        if (input.expectedAudience !== undefined &&
+            stableJson(input.expectedAudience?.toSorted() ?? null) !==
+              stableJson(readAudience(appRow) ?? (appRow.ownerOnly ? ["owner"] : null))) {
+          throw new AppRefusal("head-conflict", "Pending app audience changed");
+        }
         if (!approve) {
-          const versionRow = db.client
-            .select()
-            .from(appVersionsTable)
-            .where(and(eq(appVersionsTable.appId, String(input.id)), eq(appVersionsTable.version, String(input.version))))
-            .get();
-          if (versionRow === undefined) {
-            throw new AppRefusal("unknown-version", `app "${String(input.id)}" has no release "${String(input.version)}"`);
-          }
           ctx.db.transaction((tx) => {
             tx.update(appVersionsTable)
               .set({ approvalStatus: "rejected" })
@@ -1557,6 +1661,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
         }
 
         const res = await activateReleaseGeneration(ctx, db, {
+          viewerId: input.viewerId,
           id: input.id,
           version: input.version,
           expectedHead: input.expectedHead,
@@ -1579,50 +1684,102 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     recovery: "do-not-repeat",
     effect: "record",
     world: "niwa",
-    run: async (input, ctx) => {
+    // The same lock covers publish, approval, activation and removal. Keep it
+    // through the actual start and receipt, not just the head lookup.
+    run: (input, ctx) => locks.run(String(input.id), async () => {
       const db = requireDb(api.db);
-      const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(input.id))).get();
-      assertAppVisibility(appRow, input.id, ctx.caller);
-      if (appRow === undefined) {
-        throw new AppRefusal("unknown-app", `there is no app "${String(input.id)}"`);
-      }
+      const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, input.id)).get();
+      assertViewer(appRow, input.id, ctx.caller, input.viewerId);
+      if (!appRow) throw new AppRefusal("unknown-app", `there is no app "${input.id}"`);
       if (appRow.removedAt !== null || appRow.head === null || appRow.generation <= 0) {
-        throw new AppRefusal("removed", `app "${String(input.id)}" has no active release`);
+        throw new AppRefusal("removed", `app "${input.id}" has no active release`);
       }
-
-      const genRow = db.client
-        .select()
-        .from(appGenerationsTable)
-        .where(and(eq(appGenerationsTable.appId, String(input.id)), eq(appGenerationsTable.generation, appRow.generation)))
+      const digest = AppVersion.parse(appRow.head);
+      assertExpectedHead(input.id, input.expectedHead, digest, appRow.generation);
+      if (input.expectedGeneration !== undefined && input.expectedGeneration !== appRow.generation) {
+        throw new AppRefusal("head-conflict", "App generation changed. Reload the app before starting a workflow.");
+      }
+      const generation = db.client.select().from(appGenerationsTable)
+        .where(and(eq(appGenerationsTable.appId, input.id), eq(appGenerationsTable.generation, appRow.generation)))
         .get();
-      if (genRow === undefined) {
-        throw new AppRefusal("corrupt-version", `active generation ${String(appRow.generation)} missing for app "${String(input.id)}"`);
+      if (!generation || generation.digest !== digest) {
+        throw new AppRefusal("corrupt-version", `Missing or inconsistent active generation for "${input.id}"`);
       }
-
-      const bindings = parseWorkflowBindings(genRow.workflowBindingsJson);
-      const binding = bindings[input.workflow];
-      if (binding === undefined) {
-        throw new AppRefusal(
-          "unknown-workflow",
-          `app "${String(input.id)}" generation ${String(appRow.generation)} has no workflow "${input.workflow}"`,
-        );
+      const release = db.client.select().from(appVersionsTable)
+        .where(and(eq(appVersionsTable.appId, input.id), eq(appVersionsTable.version, digest))).get();
+      if (release?.approvalStatus !== "approved") throw new AppRefusal("not-approved", "App release is not approved");
+      const bindings = z.record(z.string(), AppWorkflowBindingSchema).parse(JSON.parse(generation.workflowBindingsJson));
+      const binding = Object.hasOwn(bindings, input.workflow) ? bindings[input.workflow] : undefined;
+      if (!binding) throw new AppRefusal("unknown-workflow", `Unknown local workflow "${input.workflow}"`);
+      if (!binding.workflowVersion) throw new AppRefusal("corrupt-version", "App workflow has no pinned version");
+      if ((input.expectedWorkflowId !== undefined && binding.workflowId !== input.expectedWorkflowId) ||
+          (input.expectedWorkflowVersion !== undefined && binding.workflowVersion !== input.expectedWorkflowVersion)) {
+        throw new AppRefusal("head-conflict", "App workflow binding changed. Reload the app.");
       }
-
+      // Socket operation ids do not cover direct host calls. Reserve the key
+      // durably under the app lock before dispatch. If the process disappears
+      // between dispatch and the receipt, never guess that the effect was lost.
+      let requestKey: AppVersion | undefined;
+      if (input.requestId !== undefined || input.viewerId !== undefined) {
+        if (!input.viewerId) throw new DeniedError("A retry key requires an authenticated app viewer");
+        const journal = api.journal?.();
+        if (!journal) throw new NotSent("Cannot deduplicate launches without the journal");
+        requestKey = requestDigest([input.viewerId, input.id, input.requestId === undefined
+          ? ["operation", ctx.operationId] : ["request", input.requestId]]);
+        const fingerprint = requestDigest({ ...input, digest, generation: appRow.generation,
+          workflowId: binding.workflowId, workflowVersion: binding.workflowVersion });
+        const requested = journal.find({ type: AppWorkflowRequested.name, field: "requestKey", equals: requestKey });
+        if (requested.length) {
+          if (requested.length !== 1 || requested[0]?.actor.issuedBy !== "apps" ||
+              AppWorkflowRequested.schema.parse(requested[0].data).fingerprint !== fingerprint) {
+            throw new AppRefusal("head-conflict", "This request key was already used for a different launch");
+          }
+          const receipts = journal.find({ type: AppWorkflowStarted.name, field: "requestKey", equals: requestKey });
+          if (receipts.length !== 1 || receipts[0]?.actor.issuedBy !== "apps") {
+            throw new AppRefusal("head-conflict", "Launch outcome is unresolved. Inspect the original request before retrying.");
+          }
+          return AppWorkflowStarted.schema.parse(receipts[0].data);
+        }
+        await ctx.emit(AppWorkflowRequested, { requestKey, fingerprint, workflowId: binding.workflowId });
+      }
       const started = await ctx.step(workflowStart, {
         id: binding.workflowId,
-        ...(binding.workflowVersion === undefined ? {} : { version: binding.workflowVersion }),
+        version: binding.workflowVersion,
         ...(input.args === undefined ? {} : { args: input.args }),
-        label: `app:${String(input.id)}@${genRow.digest.slice(0, 8)}:${input.workflow}`,
+        label: `app:${input.id}@${digest.slice(0, 8)}:${input.workflow}`,
       });
-
-      return {
-        run: String(started.run),
-        appId: input.id,
-        digest: AppVersion.parse(genRow.digest),
-        generation: appRow.generation,
-        workflowId: binding.workflowId,
-        ...(binding.workflowVersion === undefined ? {} : { workflowVersion: binding.workflowVersion }),
+      const result = {
+        run: String(started.run), appId: input.id, digest, generation: appRow.generation,
+        workflowId: binding.workflowId, workflowVersion: binding.workflowVersion,
       };
+      await ctx.emit(AppWorkflowStarted, {
+        ...result, workflow: input.workflow,
+        ...(requestKey === undefined ? {} : { requestKey }),
+        ...(input.viewerId === undefined ? {} : { viewerId: input.viewerId }),
+      });
+      return result;
+    }),
+  });
+
+  const provenanceAction = action(appWorkflowProvenance, {
+    recovery: "repeat",
+    effect: "read",
+    world: "niwa",
+    run: (input, ctx) => {
+      if (!isAppOwner(ctx.caller)) throw new DeniedError("App launch records are private");
+      const journal = api.journal?.();
+      if (!journal) throw new NotSent("Cannot verify app launches without the journal");
+      const entries = [...new Set(input.runs)].flatMap(run => {
+        const records = journal.find({ type: AppWorkflowStarted.name, field: "run", equals: run });
+        const rec = records.length === 1 ? records[0] : undefined;
+        if (!rec || rec.actor.issuedBy !== "apps") return [];
+        const launch = AppWorkflowStarted.schema.parse(rec.data);
+        return launch.run === run ? [launch] : [];
+      });
+      if (!input.workflowIds?.length) return { entries };
+      const managed = requireDb(api.db).client.select({ id: appWorkflowArtifactsTable.workflowId })
+        .from(appWorkflowArtifactsTable).where(inArray(appWorkflowArtifactsTable.workflowId, input.workflowIds)).all();
+      return { entries, managed: managed.map(row => row.id) };
     },
   });
 
@@ -1640,7 +1797,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       return locks.run(String(id), async () => {
         const timestamp = Math.trunc(now());
         const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
-        assertAppVisibility(appRow, id, ctx.caller);
+        assertViewer(appRow, id, ctx.caller, input.viewerId);
         if (appRow === undefined) {
           throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
         }
@@ -1737,7 +1894,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const db = requireDb(api.db);
       const id = input.id;
       const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
-      assertAppVisibility(appRow, id, ctx.caller);
+      assertViewer(appRow, id, ctx.caller, input.viewerId);
       if (appRow === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -1776,8 +1933,8 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
       const source = input.source === undefined ? undefined : sanitizeReportText(input.source, 256);
       const timestamp = Math.trunc(now());
 
-      const appRow = db.client.select({ ownerOnly: appsTable.ownerOnly }).from(appsTable).where(eq(appsTable.id, String(id))).get();
-      assertAppVisibility(appRow, id, ctx.caller);
+      const appRow = db.client.select().from(appsTable).where(eq(appsTable.id, String(id))).get();
+      assertViewer(appRow, id, ctx.caller, input.viewerId);
       if (appRow === undefined) {
         throw new AppRefusal("unknown-app", `there is no app "${String(id)}"`);
       }
@@ -1870,6 +2027,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
     activateAction,
     approveAction,
     workflowStartAction,
+    provenanceAction,
     removeAction,
     openAction,
     reportAction,

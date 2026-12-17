@@ -39,6 +39,11 @@ export const AppVersion = z
   .brand<"AppVersion">();
 export type AppVersion = z.infer<typeof AppVersion>;
 
+/** Opaque viewer identities are assigned by the authenticated embedding service. */
+const ViewerId = z.string().min(1).max(256).regex(/^\S+$/);
+export const AppAudience = z.array(ViewerId).min(1).max(256)
+  .refine(ids => new Set(ids).size === ids.length, "Duplicate app viewer");
+
 /** Parse and validate an `AppVersion`. */
 export function appVersion(value: string): AppVersion {
   return AppVersion.parse(value);
@@ -274,8 +279,33 @@ export const AppReported = record(
 );
 export type AppReportedData = z.infer<typeof AppReported.schema>;
 
+/** Only Apps may attest to a run. Labels and workflow ids are never evidence of a launch. */
+export const AppWorkflowRequested = record(
+  "app.workflow.requested",
+  z.strictObject({ requestKey: AppVersion, fingerprint: AppVersion, workflowId: z.string().min(1) }),
+  { providerOnly: "apps" },
+);
+
+export const AppWorkflowStarted = record(
+  "app.workflow.started",
+  z.object({
+    run: z.string().min(1),
+    appId: AppId,
+    digest: AppVersion,
+    generation: z.number().int().positive(),
+    workflow: z.string().min(1),
+    workflowId: z.string().min(1),
+    workflowVersion: z.string().min(1),
+    viewerId: ViewerId.optional(),
+    requestKey: AppVersion.optional(),
+  }),
+  { providerOnly: "apps" },
+);
+export type AppWorkflowStartedData = z.infer<typeof AppWorkflowStarted.schema>;
+
 /** All record types declared by `@niwa-labs/niwa-apps`. */
-export const APP_TYPES = [AppPublished, AppActivated, AppApproved, AppRemoved, AppOpened, AppReported] as const;
+export const APP_TYPES = [AppPublished, AppActivated, AppApproved, AppRemoved, AppOpened, AppReported,
+  AppWorkflowRequested, AppWorkflowStarted] as const;
 
 export function appPublished(id?: string): TypeQuery<AppPublishedData> {
   return queryOf(AppPublished, id === undefined ? undefined : { id: AppId.parse(id) });
@@ -337,6 +367,9 @@ export type AppSummary = z.infer<typeof AppSummarySchema>;
 
 export const AppVersionSummarySchema = z.object({
   version: AppVersion,
+  pendingPermissions: z.array(z.string()).optional(),
+  capabilities: AppEffectivePolicySchema.shape.capabilities.optional()
+    .describe("Owner only. Capabilities this release would have after approval."),
   title: z.string().min(1),
   description: z.string().optional(),
   icon: z.string().optional(),
@@ -388,6 +421,8 @@ export type AppReportEntry = z.infer<typeof AppReportEntrySchema>;
 
 export const AppDetailSchema = z.object({
   id: AppId,
+  ownerOnly: z.literal(true).optional(),
+  audience: AppAudience.optional(),
   version: AppVersion.optional(),
   head: AppVersion.optional(),
   generation: z.number().int().nonnegative(),
@@ -429,6 +464,8 @@ export type AppDetail = z.infer<typeof AppDetailSchema>;
 
 export const AppPublishInput = z
   .object({
+    createOnly: z.boolean().optional().describe("Require an unused id, including pending and removed apps"),
+    viewerId: ViewerId.optional(),
     id: AppId.describe("Lowercase app identifier (e.g. 'todo', 'pr-review')"),
     dir: z.string().trim().min(1).optional().describe("Local directory path containing the app bundle"),
     file: z.string().trim().min(1).optional().describe("Single HTML, TS, or TSX file path to publish"),
@@ -446,6 +483,7 @@ export const AppPublishInput = z
     allowIncompatibleSchema: z.boolean().optional().describe("Explicitly permit switching across incompatible data schemas"),
     pinned: z.boolean().optional().describe("Pin the app in Cockpit gallery/navigation"),
     ownerOnly: z.boolean().optional().describe("Set owner-only visibility when creating an app. Later releases inherit it."),
+    audience: AppAudience.optional().describe("Owner-managed private viewers. Fixed at creation. Omit for a shared app."),
     note: z.string().trim().min(1).max(500).optional().describe("Release note for this version"),
   })
   .superRefine((input, ctx) => {
@@ -487,6 +525,7 @@ export const AppPublishOutput = z.object({
 export type AppPublishOutput = z.infer<typeof AppPublishOutput>;
 
 export const AppListInput = z.object({
+  viewerId: ViewerId.optional().describe("Owner only. Restrict results to the authenticated viewer."),
   includeRemoved: z.boolean().optional().describe("Include soft-removed apps (default false)"),
   pinnedOnly: z.boolean().optional().describe("Only return pinned apps (default false)"),
   limit: z.number().int().min(1).max(100).optional().describe("Max apps per page (default 20, max 100)"),
@@ -502,6 +541,7 @@ export const AppListOutput = z.object({
 export type AppListOutput = z.infer<typeof AppListOutput>;
 
 export const AppGetInput = z.object({
+  viewerId: ViewerId.optional().describe("Owner only. Enforce the authenticated viewer's audience."),
   id: AppId.describe("App identifier"),
   versions: z.boolean().optional().describe("Include version history list (default false)"),
   versionDigest: AppVersion.optional().describe("Select a single release when reading version history"),
@@ -512,6 +552,7 @@ export const AppGetInput = z.object({
 });
 
 export const AppActivateInput = z.object({
+  viewerId: ViewerId.optional(),
   expectedHead: AppVersion.nullable().optional().describe("Only switch when the active digest still matches"),
   id: AppId.describe("App identifier"),
   version: AppVersion.describe("Existing approved 64-hex version digest to activate"),
@@ -538,6 +579,12 @@ export const AppActivateOutput = z.object({
 export type AppActivateOutput = z.infer<typeof AppActivateOutput>;
 
 export const AppApproveInput = z.object({
+  viewerId: ViewerId.optional(),
+  expectedPermissions: z.array(z.string().min(1)).optional().describe("Require the exact permissions reviewed for the pending release"),
+  expectedCapabilities: AppEffectivePolicySchema.shape.capabilities.optional()
+    .describe("Require the exact capabilities shown during review"),
+  expectedAudience: AppAudience.nullable().optional()
+    .describe("Require the reviewed audience, null for a shared app or ['owner'] for an owner-only app"),
   expectedHead: AppVersion.nullable().optional().describe("Only switch when the active digest still matches"),
   id: AppId.describe("App identifier"),
   version: AppVersion.describe("Pending release digest to approve or reject"),
@@ -555,9 +602,15 @@ export const AppApproveOutput = z.object({
 });
 export type AppApproveOutput = z.infer<typeof AppApproveOutput>;
 
-export const AppWorkflowStartInput = z.object({
+export const AppWorkflowStartInput = z.strictObject({
   id: AppId.describe("App identifier"),
   workflow: z.string().trim().min(1).describe("Local workflow name declared in the active release (workflows/<name>.ts)"),
+  expectedGeneration: z.number().int().positive().optional(),
+  expectedHead: AppVersion.optional(),
+  expectedWorkflowId: z.string().min(1).optional(),
+  expectedWorkflowVersion: z.string().min(1).optional(),
+  viewerId: ViewerId.optional().describe("Owner only. Bind the run to an authenticated viewer."),
+  requestId: z.string().min(1).max(128).optional().describe("Stable request key scoped to this app and authenticated viewer"),
   args: z.unknown().optional().describe("Optional input arguments for the workflow"),
 });
 
@@ -567,11 +620,12 @@ export const AppWorkflowStartOutput = z.object({
   digest: AppVersion,
   generation: z.number().int().positive(),
   workflowId: z.string().min(1),
-  workflowVersion: z.string().min(1).optional(),
+  workflowVersion: z.string().min(1),
 });
 export type AppWorkflowStartOutput = z.infer<typeof AppWorkflowStartOutput>;
 
 export const AppRemoveInput = z.object({
+  viewerId: ViewerId.optional(),
   id: AppId.describe("App identifier"),
   purge: z.boolean().optional().describe("Also delete stored bundle/user files on disk and all KV entries in namespace app:<id>"),
 });
@@ -586,6 +640,7 @@ export const AppRemoveOutput = z.object({
 export type AppRemoveOutput = z.infer<typeof AppRemoveOutput>;
 
 export const AppOpenInput = z.object({
+  viewerId: ViewerId.optional(),
   id: AppId.describe("App identifier to open"),
   path: z.string().trim().min(1).max(1024).optional().describe("Optional internal subpath inside the app"),
 });
@@ -600,6 +655,7 @@ export const AppOpenOutput = z.object({
 export type AppOpenOutput = z.infer<typeof AppOpenOutput>;
 
 export const AppReportInput = z.object({
+  viewerId: ViewerId.optional(),
   id: AppId.describe("App identifier"),
   version: AppVersion.describe("64-hex version digest of the running app"),
   kind: AppReportKind.optional().describe('Report kind: "error" (default), "unhandledrejection", or "custom"'),
@@ -663,6 +719,16 @@ export const appWorkflowStart = actionRef("app.workflow.start", {
   input: AppWorkflowStartInput,
   output: AppWorkflowStartOutput,
   target: (input) => appTarget(input.id),
+});
+
+export const appWorkflowProvenance = actionRef("app.workflow.provenance", {
+  description: "Look up provider-attested app launch records for exact run ids.",
+  internal: true,
+  input: z.strictObject({
+    runs: z.array(z.string().min(1)).max(200),
+    workflowIds: z.array(z.string().min(1)).max(200).optional(),
+  }),
+  output: z.object({ entries: z.array(AppWorkflowStarted.schema), managed: z.array(z.string()).optional() }),
 });
 
 export const appRemove = actionRef("app.remove", {

@@ -24,6 +24,7 @@ export const appsTable = sqliteTable(
     approvedExternalJson: text("approved_external_json"),
     pinned: integer("pinned").notNull().default(0),
     ownerOnly: integer("owner_only").notNull().default(0),
+    audienceJson: text("audience_json"),
     removedAt: integer("removed_at"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
@@ -323,5 +324,10 @@ CREATE TABLE IF NOT EXISTS app_workflow_artifacts (
     version: 3,
     name: "add_owner_only_apps",
     sql: "ALTER TABLE apps ADD COLUMN owner_only INTEGER NOT NULL DEFAULT 0;",
+  },
+  {
+    version: 4,
+    name: "add_app_audience",
+    sql: "ALTER TABLE apps ADD COLUMN audience_json TEXT;",
   },
 ];

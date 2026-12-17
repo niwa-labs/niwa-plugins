@@ -33,6 +33,7 @@ import {
   appReport,
   appVersionDir,
   appWorkflowStart,
+  appWorkflowProvenance,
   apps,
   evaluateReleasePolicy,
   type AppTriggerEngine,
@@ -87,6 +88,23 @@ async function startAppsWorld(opts?: { readonly triggers?: boolean }): Promise<A
     },
   };
 }
+
+test("only the trusted gateway may filter private audiences, including counts and direct reads", async () => {
+  const { host, sessionClient } = await startAppsWorld();
+  const app = { id: "private-view", html: "<h1>Alice</h1>", audience: ["alice"] };
+  await host.call(appPublish, app);
+  const user = await sessionClient("viewer", ["app.*"]);
+  expect((await host.call(appList, { viewerId: "alice" })).total).toBe(1);
+  expect((await host.call(appList, { viewerId: "bob" })).total).toBe(0);
+  expect((await user.call(appList, {})).total).toBe(0);
+  await expect(user.call(appList, { viewerId: "alice" })).rejects.toThrow();
+  await expect(user.call(appGet, { id: app.id, viewerId: "alice" })).rejects.toThrow();
+  await expect(host.call(appGet, { id: app.id, viewerId: "bob" })).rejects.toThrow();
+  expect((await host.call(appGet, { id: app.id })).audience).toEqual(["alice"]);
+  expect((await host.call(appGet, { id: app.id, viewerId: "alice" })).audience).toBeUndefined();
+  await expect(host.call(appPublish, { ...app, audience: ["bob"] })).rejects.toThrow("fixed at creation");
+  await expect(host.call(appPublish, { ...app, audience: [] })).rejects.toThrow();
+});
 
 test("owner-only apps stay out of listings, counts, metadata and direct access for callers with Apps grants", async () => {
   const { host, sessionClient } = await startAppsWorld();
@@ -668,6 +686,9 @@ test("app.remove soft-removes reversibly, and app.remove({ purge: true }) delete
     { id: "ephemeral" },
     { id: "ephemeral", purge: true },
   ]);
+  const recreated = await host.call(appPublish, { id: "ephemeral", html: "<!doctype html><title>Ephemeral</title>" });
+  expect(recreated.version).toBe(pub.version);
+  expect(recreated.generation).toBe(restored.generation + 1);
 });
 
 test("app.list supports pinnedOnly filter and cursor pagination", async () => {
@@ -871,7 +892,7 @@ test("activating an older version restores its workflows map and concurrent publ
   expect([c1.version, c2.version]).toContain(finalState.version!);
 });
 
-test("plugin exposes summary, skill, all 9 actions, and live status counts", async () => {
+test("plugin exposes summary, skill, launch provenance, and live status counts", async () => {
   const { host } = await startAppsWorld();
 
   const described = await host.describe();
@@ -892,6 +913,7 @@ test("plugin exposes summary, skill, all 9 actions, and live status counts", asy
     "app.publish",
     "app.remove",
     "app.report",
+    "app.workflow.provenance",
     "app.workflow.start",
   ]);
 
@@ -1300,6 +1322,8 @@ test("generation-atomic publish/rollback restores exact prior workflow & trigger
 
   // Start a run on v2 (pinned to v2's digest/workflow), then immediately roll back to v1!
   const v2Started = await host.call(appWorkflowStart, { id: "gen-app", workflow: "job" });
+  const proof = await host.call(appWorkflowProvenance, { runs: [v2Started.run, "run-unknown"] });
+  expect(proof.entries).toEqual([{ ...v2Started, workflow: "job" }]);
   expect(v2Started.generation).toBe(2);
   expect(v2Started.digest).toBe(v2.version);
 
@@ -1313,6 +1337,11 @@ test("generation-atomic publish/rollback restores exact prior workflow & trigger
   expect(detailGen3.triggers.map((t) => t.id)).toEqual(["on-open-v1"]);
 
   const v3Started = await host.call(appWorkflowStart, { id: "gen-app", workflow: "job" });
+  for (const mismatch of [{ expectedGeneration: 1 }, { expectedHead: v2.version },
+    { expectedWorkflowVersion: v2Started.workflowVersion }, { expectedWorkflowId: v2Started.workflowId }]) {
+    await expect(host.call(appWorkflowStart, { id: "gen-app", workflow: "job", ...mismatch })).rejects.toThrow();
+  }
+  await expect(host.call(appWorkflowStart, { id: "gen-app", workflow: "constructor" })).rejects.toThrow();
   expect(v3Started.generation).toBe(3);
   expect(v3Started.digest).toBe(v1.version);
 
@@ -1385,4 +1414,66 @@ test("app.report sanitizes tokens/HTML and deduplicates identical errors within 
   expect(detail.reports?.[0]?.message).not.toContain("niwa_tok_leak999");
   expect(detail.reports?.[0]?.message).not.toContain("<div>");
   expect(detail.reports?.[0]?.stack).not.toContain("abc123");
+});
+
+test("viewer retry keys survive concurrent direct calls and host restart without a second run", async () => {
+  const home = await tempHome();
+  const start = async () => {
+    const host = createNiwa({ home: home.path });
+    host.use(kv(), apps(), workflow());
+    await host.serve();
+    return host;
+  };
+  let host = await start();
+  try {
+    const dir = makeTempDir("niwa-app-retry-");
+    mkdirSync(join(dir, "workflows"));
+    writeFileSync(join(dir, "index.html"), "<h1>Retry</h1>");
+    writeFileSync(join(dir, "workflows", "run.ts"),
+      'export default workflow({description:"Test retry key",output:z.string()},async()=>"done");');
+    const app = await host.call(appPublish, { id: "retry", dir, createOnly: true });
+    const input = { id: "retry", workflow: "run", expectedHead: app.version, expectedGeneration: app.generation,
+      viewerId: "alice", requestId: "request" };
+    const [one, two] = await Promise.all([host.call(appWorkflowStart, input), host.call(appWorkflowStart, input)]);
+    expect(two).toEqual(one);
+    expect((await host.call(workflowWait, { run: one.run, timeoutMs: 10000 })).outcome?.status).toBe("done");
+    await host.close();
+    host = await start();
+    expect(await host.call(appWorkflowStart, input)).toEqual(one);
+    await expect(host.call(appWorkflowStart, { ...input, args: { changed: true } })).rejects.toThrow("different launch");
+    const bob = await host.call(appWorkflowStart, { ...input, viewerId: "bob" });
+    expect(bob.run).not.toBe(one.run);
+    await host.call(workflowWait, { run: bob.run, timeoutMs: 10000 });
+    await host.call(appRemove, { id: "retry" });
+    await expect(host.call(appPublish, { id: "retry", dir, expectedHead: null, createOnly: true })).rejects.toThrow("reserved");
+  } finally {
+    await host.close();
+    await home.cleanup();
+  }
+}, 30000);
+
+test("approval is pinned to the pending digest, active head and exact reviewed permission set", async () => {
+  const { host } = await startAppsWorld();
+  const input = { id: "approve-bound", html: "<h1>Pending</h1>", permissions: { actions: ["forge.pr.list"] } };
+  const pub = await host.call(appPublish, { ...input, createOnly: true });
+  await expect(host.call(appPublish, { ...input, expectedHead: null, createOnly: true })).rejects.toThrow("reserved");
+  const pending = await host.call(appGet, { id: input.id, versions: true, versionDigest: pub.version });
+  expect(pending.versions?.[0]?.pendingPermissions).toEqual(["forge.pr.list"]);
+  const expectedCapabilities = pending.versions![0]!.capabilities!;
+  expect(expectedCapabilities).toEqual({ state: true, files: true, workflows: false, sessions: false, requests: false });
+  const decision = { id: input.id, version: pub.version, expectedHead: null, expectedPermissions: ["forge.pr.list"],
+    expectedCapabilities, expectedAudience: null };
+  const restricted = await host.call(appGet, { id: input.id, versions: true, viewerId: "employee" });
+  expect(restricted.versions?.[0]?.capabilities).toBeUndefined();
+  expect(restricted.versions?.[0]?.pendingPermissions).toBeUndefined();
+  await expect(host.call(appApprove, { ...decision, expectedAudience: ["other"] })).rejects.toThrow("audience changed");
+  await expect(host.call(appApprove, { ...decision, expectedPermissions: [] })).rejects.toThrow("permissions changed");
+  await expect(host.call(appApprove, { ...decision, approve: false, expectedHead: pub.version })).rejects.toThrow("head conflict");
+  const changed = await host.call(appPublish, { ...input, permissions: { ...input.permissions, files: false, workflows: true } });
+  expect(changed.version).toBe(pub.version);
+  await expect(host.call(appApprove, decision)).rejects.toThrow("capabilities changed");
+  const current = { ...expectedCapabilities, files: false, workflows: true };
+  expect((await host.call(appApprove, { ...decision, expectedCapabilities: current })).activated).toBe(true);
+  expect((await host.call(appGet, { id: input.id })).policy.capabilities).toEqual(current);
+  await expect(host.call(appApprove, { ...decision, approve: false, expectedHead: pub.version })).rejects.toThrow("awaiting approval");
 });

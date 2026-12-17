@@ -76,11 +76,14 @@ function readAppRows(api: PluginApi, ids?: readonly string[]): AppSurfaceRow[] {
   if (!api.db.open) return [];
   if (ids !== undefined && ids.length === 0) return [];
 
-  const appRows =
+  const rows =
     ids === undefined
       ? api.db.client.select().from(appsTable).all()
       : api.db.client.select().from(appsTable).where(inArray(appsTable.id, [...ids])).all();
 
+  // Multi-user projections can use a shared host transport. The audience is
+  // established by app.list/get, never by the owner flag of that transport.
+  const appRows = rows.filter(row => row.audienceJson === null);
   if (appRows.length === 0) return [];
   const targetIds = appRows.map((row) => row.id);
 

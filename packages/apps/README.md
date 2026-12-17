@@ -10,6 +10,7 @@ Apps are static bundles (single HTML files, multi-file static or `.ts`/`.tsx` fo
 - `app.list` — list published apps (with pinned filter and pagination).
 - `app.get` — read active version, workflow map, stored files, version history, and runtime error reports.
 - `app.activate` — switch or roll back the active version pointer while preserving `app:<id>` state and files.
+- `app.workflow.start` — start a local workflow with its pinned workflow ID and version. Pass `expectedGeneration`, `expectedHead` and `expectedWorkflowVersion` when starting from a rendered release.
 - `app.open` — record `app.opened` so an open Cockpit navigates to the app.
 - `app.report` — record a client runtime error (`app.reported`).
 - `app.remove` — remove an app (`purge: true` also deletes bundle versions, stored files, and `app:<id>` KV keys).
@@ -23,6 +24,28 @@ retain their usual grants. Audit records for owner-only apps omit display
 metadata and report details. These apps can call allowed workflow actions,
 but cannot register bundled workflows in the shared workflow catalogue.
 
+An embedding service with an owner connection can publish a private app for
+an immutable `audience` of opaque viewer IDs. It must derive `viewerId` from
+the authenticated session on the server for every Apps call. Direct delegates
+cannot supply the viewer or see these private apps. The literal `owner`
+remains reserved for the host owner. Keep personal data out of registered
+workflow scripts and their contracts. Private apps cannot install triggers.
+Use `createOnly: true` to reserve a new ID even when a pending or removed
+app has no active head. For a reviewed release, request the specific
+`versionDigest` with `versions: true` using the owner connection.
+Pass the exact `version`, `expectedHead`, `expectedPermissions`,
+`expectedCapabilities` and `expectedAudience` to `app.approve`. The latter
+is the private viewer list, `["owner"]` for owner-only apps or `null` for
+shared apps. Approval and rejection check these values under the app lock.
+
+The start action shares the app lock with publishing, approval, activation and
+removal. A trusted gateway can also bind a stable `requestId` to a viewer.
+An identical retry returns the original run even after a restart. A changed
+payload fails. If a launch was reserved and its receipt never arrived, the
+gateway must reconcile the original request before attempting another start.
+Republishing a purged ID advances the generation even with identical files.
+The internal `app.workflow.provenance` read is restricted to the host owner.
+
 ## Records
 
 - `app.published`
@@ -30,6 +53,8 @@ but cannot register bundled workflows in the shared workflow catalogue.
 - `app.removed`
 - `app.opened`
 - `app.reported`
+- `app.workflow.requested` records a viewer's reserved launch without raw inputs.
+- `app.workflow.started` binds the run to the release, workflow and viewer.
 
 ## Examples
 

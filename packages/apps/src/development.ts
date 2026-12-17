@@ -1,12 +1,15 @@
 import type { AppPublishInput } from "./records.ts";
 
-export function developmentApp(expectedHead: string | null = null): AppPublishInput {
+/** A host can pin the installed dev/start workflow without giving the frame registry access. */
+export function developmentApp(expectedHead: string | null = null, options: { devWorkflow?: string } = {}): AppPublishInput {
+  if (options.devWorkflow !== undefined && !/^[a-zA-Z0-9._:/-]{1,160}$/.test(options.devWorkflow))
+    throw new Error("Invalid development workflow id");
   return {
     id: "development",
     title: "Разработка",
     expectedHead,
     permissions: { actions: ["workflow.runs", "workflow.inspect"] },
-    html: documentHtml,
+    html: documentHtml.replace("DEV_WORKFLOW_PIN", JSON.stringify(options.devWorkflow ?? null)),
   };
 }
 const documentHtml = `<!doctype html><html lang="ru"><head>
@@ -20,7 +23,7 @@ header,nav,.line,.row,.panel{display:flex;align-items:center;gap:12px;flex-wrap:
 header,.line{justify-content:space-between}
 header{margin-bottom:20px;align-items:baseline}nav{gap:6px;max-width:100%}
 button,select,input[type="search"]{font:inherit;color:inherit;min-width:0;background:var(--card);border:1px solid var(--border);border-radius:3px;padding:6px 9px;min-height:34px}
-select,button,summary{cursor:pointer}select{max-width:210px}input[type="search"]{width:125px}
+select,button,summary{cursor:pointer}select{max-width:min(38vw,320px);text-overflow:ellipsis}input[type="search"]{width:125px}
 :focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 h1{font-size:clamp(24px,3vw,34px);line-height:1.18;letter-spacing:-.035em;margin:4px 0 8px}h2{font-size:17px;margin:0}
 small,footer,output,summary,.hint{color:var(--quiet);font-size:13px}
@@ -30,6 +33,25 @@ time,.number,.status,.clock,.axis,.tag,output,.branch{font:13px/1.5 var(--font-m
 .jump:hover{color:var(--live);text-decoration:underline;background:transparent}.dark .jump:hover{color:var(--brand-top)}
 .panel{border-block:1px solid var(--border);padding:13px 0;gap:6px 18px}.panel h2{font-size:16px}.panel small{flex-basis:100%}.panel p{margin:0}
 .chart{margin:23px 0 10px}
+.route{color:var(--quiet);font:13px/1.6 var(--font-mono,monospace);margin-top:5px}
+.route strong{color:var(--live)}.route em{font-style:normal;color:var(--ink)}.route small{display:block;font:14px/1.5 var(--font-sans,system-ui)}
+.panel .summary{flex-basis:100%;max-width:82ch;white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
+.compare{padding-block:18px;border-top:1px solid var(--border)}.compare h2{margin-bottom:5px}
+.compare .shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:18px;margin-block-start:12px}
+.compare figure{margin:0;min-width:0}.compare figcaption{font-size:13px;font-weight:600;margin-bottom:6px}
+.compare figure:last-child figcaption{color:var(--primary)}
+.compare img{display:block;width:100%;height:auto;border:1px solid var(--border);background:var(--muted)}
+.panel .warning{color:var(--ask)}.panel .receipt{flex-basis:100%;line-height:1.55;min-width:0}
+.receipt summary{padding:3px 0;font:13px/1.6 var(--font-mono,monospace)}
+.receipt div{font:13px/1.6 var(--font-mono,monospace);color:var(--quiet);white-space:pre-wrap}
+.receipt div+div{margin-top:6px}.receipt .full{font:inherit;color:var(--foreground)}
+#history{margin-top:22px;border-width:0;background:transparent;color:var(--live);padding-inline:0}
+[hidden]{display:none!important}.blocked,.unconfirmed{--tone:var(--ask)}
+.panel.blocked h2,.panel.unconfirmed h2,.panel.failed h2{color:var(--tone)}
+.env{font:12px/1.55 var(--font-mono,monospace);color:var(--quiet)}
+.lane.done .status,.lane.completed .status{color:var(--ok)}
+.lane.stage-error .name,.lane.stage-error .status{color:var(--fail)}
+.lane.stage-blocked .name,.lane.stage-blocked .status{color:var(--ask)}
 .tag,.status{color:var(--tone)}.done,.completed{--tone:var(--ok)}.running,.current{--tone:var(--live)}.paused,.waiting{--tone:var(--ask)}.failed,.unknown{--tone:var(--fail)}.ahead,.skipped,.cancelled,.superseded{--tone:var(--quiet)}
 .lane{display:grid;grid-template-columns:minmax(180px,1fr) 110px minmax(180px,28%) 108px;column-gap:13px;align-items:center;min-height:38px;border-bottom:1px solid var(--border);padding:0 10px}
 .name{position:relative;padding-left:17px;min-width:0}.phase .name{font-weight:600}.number{display:inline-block;min-width:30px;color:var(--quiet)}.step .name{padding-left:47px;font-size:14px}
@@ -40,7 +62,10 @@ time,.number,.status,.clock,.axis,.tag,output,.branch{font:13px/1.5 var(--font-m
 .branches summary{font-size:13px;padding:6px 0 6px 57px}
 .meter{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:10px 0 16px}
 .progress{width:min(100%,270px);height:10px;background:light-dark(#c2cede,#43505e)}
-.progress>div{height:100%;background:var(--live)}.complete .progress>div{background:var(--ok)}
+.progress>div{height:100%;background:var(--live)}
+.meter.interrupted .progress>div{background:var(--ok)}.meter.interrupted .progress{display:flex;height:8px}.meter.interrupted .progress>.interruption{background:var(--tone)}
+.lane .status.failed{color:var(--fail)}.lane .status.done{color:var(--ok)}
+.lane .status.unconfirmed{color:var(--ask)}.phase .branch{padding-left:30px;font-weight:400}.complete .progress>div{background:var(--ok)}
 .meter small{font-size:14px;line-height:20px;font-variant-numeric:tabular-nums}
 .meter strong{color:var(--foreground);font-weight:600}
 .step[data-track="0"]{--lane:var(--live)}
@@ -74,12 +99,12 @@ summary{padding:10px 0;color:var(--live)}footer{margin-top:16px}output{font-size
 </style></head>
 <body><main><header><output id="sync"></output>
 <nav><input type="search" id="search" aria-label="Поиск по названию или ID" placeholder="Поиск"><select id="runs" aria-label="Запуск"></select><button id="refresh" hidden aria-label="Повторить">↻</button></nav></header>
-<div id="view">Читаю запуски…</div></main>
+<div id="view">Читаю запуски…</div><button id="history" hidden>Более ранние запуски</button></main>
 <script>
-const api=window.niwa, $=id=>document.getElementById(id), view=$("view"), picker=$("runs"), search=$("search");
-const titles={done:"Завершено",completed:"Готово",failed:"Ошибка",running:"В работе",paused:"На паузе",current:"Сейчас",ahead:"Не начато",waiting:"Ожидание",unknown:"Исход неизвестен",skipped:"Пропущено",cancelled:"Отменено",superseded:"Заменено",finished:"Завершено"};
+const devPin=DEV_WORKFLOW_PIN, api=window.niwa, $=id=>document.getElementById(id), view=$("view"), picker=$("runs"), search=$("search");
+const titles={blocked:"Нужна помощь",unconfirmed:"Нет подтверждения",done:"Завершено",completed:"Готово",failed:"Ошибка",running:"В работе",paused:"На паузе",current:"Сейчас",ahead:"Не начато",waiting:"Ожидание",unknown:"Исход неизвестен",skipped:"Пропущено",cancelled:"Отменено",superseded:"Заменено",finished:"Завершено"};
 function add(parent,tag,text,cls=""){const el=document.createElement(tag);el.className=cls;el.textContent=text;parent.append(el);return el}
-function jump(parent,type,id){const el=add(parent,"button",(type==="request"?"Открыть вопрос":"Открыть запуск")+" ↗","jump");el.title=id;el.dataset.entity=id;el.dataset.key=type+":"+id;el.onclick=()=>api.ui.navigate("niwa://entity/"+type+"/"+encodeURIComponent(id)).catch(()=>{$("sync").textContent="Переход недоступен"})}
+function jump(parent,type,id,label){const el=add(parent,"button",(label||({request:"Открыть вопрос",mission:"Доска Swarm",session:"Сессия исполнителя",run:"Открыть запуск"})[type])+" ↗","jump");el.title=id;el.dataset.entity=id;el.dataset.key=type+":"+id;el.onclick=()=>api.ui.navigate("niwa://entity/"+type+"/"+encodeURIComponent(id)).catch(()=>{$("sync").textContent="Переход недоступен"})}
 function elapsed(ms){if(!Number.isFinite(ms)||ms<0)return "—";if(ms<1000)return Math.round(ms)+" мс";if(ms<10000)return (ms/1000).toFixed(2).replace(".",",")+" с"; const s=Math.round(ms/1000);return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0")).join(":")}
 // Keep live nodes (including keyboard focus and the open state of details).
 // Updates only touch changed attributes, text or newly appearing rows.
@@ -103,21 +128,73 @@ function reconcile(parent,next){
  }
  while(current){const next=current.nextSibling;current.remove();current=next}
 }
+const engines={session:"Один исполнитель",workflow:"Сценарий проекта",swarm:"Swarm",pstack:"P-Stack"};
+const ends={research:"Исследование",local:"Локальные изменения",pr:"Pull request",merge:"Слияние",release:"Выпуск",deploy:"Выкладка"};
+const phaseNames={Route:"Допуск",Execute:"Выполнение",Verify:"Проверка",Deliver:"Результат"};
+const stepNames={"dev.internal.plan":"Проверка прав и проекта","dev.internal.capture":"Снимок интерфейса","dev.internal.check":"Проверка проекта","dev.internal.team":"Старт координатора","dev.internal.status":"Результат миссии","dev.internal.child":"Запуск сценария","dev.internal.result":"Проверка результата","dev.internal.supply":"Передача на поставку","dev.internal.verify":"Подтверждение версии","session.start":"Запуск исполнителя","session.ask":"Работа исполнителя","session.end":"Закрытие сессии","niwa.wait":"Ожидание результата"};
+const reasons={"matched a pinned project procedure":"Для этой задачи есть сценарий проекта","bounded read-only investigation":"Исследование без изменения файлов","one executor and project checks":"Локальная правка с проверками проекта","investigation with sources":"Исследование с проверкой источников","verified pull request with separate roles":"Раздельные роли и обязательная проверка PR","coordinator manages changing work streams":"Координатор распределяет работу по мере уточнения задачи","host policy selected an eligible executor":"Исполнитель определён политикой проекта","available team for local work":"Доступна команда для локальной работы"};
+function routing(goal,meta){
+ const route=add(goal,"div","","route");
+ add(route,"strong",engines[meta.executor]||meta.executor);
+ if(ends[meta.task?.delivery]){add(route,"span","  /  ");add(route,"em",ends[meta.task.delivery])}
+ if(meta.task?.target)add(route,"span"," · "+meta.task.target);
+ if(meta.reason)add(route,"small",reasons[meta.reason]||meta.reason);
+}
+function report(panel,result,status){
+ add(panel,"h2",({done:"Результат подтверждён",failed:"Проверка не пройдена",blocked:"Задача остановлена",unconfirmed:"Итог нужно сверить"})[status]||titles[status]);
+ if(!result){add(panel,"p","Полный результат недоступен. Откройте запуск для сверки.","warning");return}
+ if(result.summary){
+   const exit=/^Check (\\d+) exited \\((\\d+)\\)$/.exec(result.summary);
+   add(panel,"p",exit?"Проверка "+exit[1]+" завершилась с кодом "+exit[2]:result.summary,"summary");
+ }
+ const facts=[...new Set([result.receipt,result.pr,result.revision,...(result.evidence||[])].filter(x=>typeof x==="string"&&x))];
+ if(status==="done"&&result.revision)add(panel,"code",result.revision.slice(0,12),"env");
+ if(facts.length||result.summary){
+   const evidence=add(panel,"details","","receipt");evidence.dataset.key="receipt";
+   add(evidence,"summary",facts.length?"Подробности и источники · "+facts.length:"Подробности");
+   if(result.summary)add(evidence,"div",result.summary,"full");
+   for(const fact of facts)add(evidence,"div",fact);
+ }
+}
+function compare(view,visual,parts){
+ const section=add(view,"section","","compare");section.dataset.key="visual-"+visual.after;
+ add(section,"h2","Что изменилось");
+ add(section,"small",visual.title+" · "+visual.width+" × "+visual.height+" · "+(visual.theme==="dark"?"тёмная тема":"светлая тема"));
+ if(!parts){add(section,"p","Снимки недоступны. Откройте подробности запуска.");return}
+ const shots=add(section,"div","","shots");
+ for(const part of parts){
+  const figure=add(shots,"figure"),label=part.phase==="before"?"Было":"Стало";
+  add(figure,"figcaption",label);
+  const image=add(figure,"img");image.alt=label+" · "+visual.title;
+  image.width=visual.width;image.height=visual.height;image.src="data:image/png;base64,"+part.png;
+ }
+}
 function render(entry,d){
  const view=document.createElement("div");
  const s=d.status, steps=d.steps||[], outcome=s.outcome||{}, q=s.requests||[], done=s.state==="finished", now=Date.now();
- const status=outcome.status||(q.length?"waiting":s.state), hero=add(view,"div","","hero line"), goal=add(hero,"div","");
+ const meta=d.development, result=meta&&outcome.status==="done"?outcome.result:null;
+ const status=meta&&outcome.status==="done"?(result?.status==="done"&&result.receipt?"done":["failed","blocked"].includes(result?.status)?result.status:"unconfirmed"):outcome.status||(q.length?"waiting":s.state), hero=add(view,"div","","hero line"), goal=add(hero,"div","");
  add(goal,"span",q.length?"Нужно решение":titles[status],"tag "+status);
- add(goal,"h1",entry.name); jump(goal,"run",entry.run);
+ add(goal,"h1",entry.name);
+ if(meta)routing(goal,meta);
+ const links=add(goal,"div","","row");jump(links,"run",entry.run);
+ if(meta){
+   const child=result?.child||d.related?.run,mission=result?.mission||d.related?.mission,session=result?.session||d.related?.session;
+   if(child)jump(links,"run",child,"Запуск исполнителя");
+   if(mission)jump(links,"mission",mission);
+   if(session)jump(links,"session",session);
+ }
  const beginnings=steps.map(t=>Date.parse(t.startedAt)), endings=steps.map(t=>t.endedAt?Date.parse(t.endedAt):done?Date.parse(t.startedAt):now);
- const start=Math.min(...beginnings,Date.parse(entry.requestedAt)), end=done?Math.max(...endings):now;
- const clock=add(hero,"div","");add(clock,"small",done?"До последнего шага":"Прошло");add(clock,"div",elapsed(end-start),"clock");
+ const start=Math.min(...beginnings,Date.parse(entry.requestedAt)), end=done?(Date.parse(d.origin?.finishedAt)||Math.max(...endings)):now;
+ const clock=add(hero,"div","");add(clock,"small",done?(d.origin?.finishedAt?"Заняло":"До последнего шага"):"Прошло");add(clock,"div",elapsed(end-start),"clock");
  const phases=d.phases||[];
+ const broken=meta&&done&&status!=="done" ? phases.findLastIndex(p=>p.state!=="ahead"&&p.state!=="skipped") : -1;
  const panel=add(view,"div","","panel "+status);
  if(q.length){
  const asks=steps.filter(t=>t.action==="request.ask"&&!t.endedAt);
  const ask=q.length===1&&asks.length===1?asks[0]:null;
  add(panel,"h2",ask&&ask.label!==ask.action?ask.label.replaceAll("_"," "):"Ожидает ответа");const row=add(panel,"div","","row");for(const id of q)jump(row,"request",id)}
+ else if(meta&&done&&outcome.status==="done")report(panel,result,status);
  else if(done){
  add(panel,"h2",outcome.status==="done"?"Сценарий завершён":titles[status]);
  const result=outcome.result;
@@ -126,28 +203,41 @@ function render(entry,d){
   const proof=add(panel,"p","","proof "+(v.ok?"done":"failed"));
   add(proof,"code","workflow.check");add(proof,"span",v.ok?"проверка пройдена":"найдены ошибки");
  }
- else add(panel,"p","Отдельная проверка не подтверждена");
+ else if(outcome.status==="done")add(panel,"p",d.checkUnavailable?"Нет доступа к результату проверки":"Отдельная проверка не подтверждена");
+ else if(outcome.error?.message)add(panel,"p",outcome.error.message,"summary");
  if(typeof result?.commit==="string"&&/^[a-f0-9]{7,64}$/i.test(result.commit))add(panel,"code","Коммит из результата · "+result.commit);
  }else{
  add(panel,"h2",s.hold?"Операции приостановлены":s.state==="paused"?"Требуется решение":s.waiting?"Ожидание события":"В работе");
- for(const t of steps.filter(t=>!t.endedAt&&t.status==="running").slice(0,4))add(panel,"p",t.action);
+ for(const t of steps.filter(t=>!t.endedAt&&t.status==="running").slice(0,4))add(panel,"p",meta?stepNames[t.action]||t.action:t.action);
  }
  if(!done&&typeof d.check?.ok==="boolean"){
   const proof=add(panel,"small","","proof "+(d.check.ok?"done":"failed"));
   add(proof,"code","workflow.check");add(proof,"span",d.check.ok?"Последняя проверка пройдена":"Проверка выявила ошибки");
  }
- if(d.usage)add(panel,"small",d.usage.total.toLocaleString("ru")+" токенов · $"+d.usage.costUsd.toFixed(4));
+ if(d.usage&&Number.isFinite(d.usage.total)){
+  const c=d.usageCoverage;
+  const bits=[(meta?"В этом запуске · ":"")+d.usage.total.toLocaleString("ru")+" токенов"];
+  if(c&&c.reported<c.ended)bits.push("учтено ходов "+c.reported+" из "+c.ended);
+  if(c?.incomplete)bits.push("неполные данные");
+  if(Number.isFinite(d.usage.costUsd)&&(c?c.priced>0:d.usage.costUsd>0)){
+   bits.push("$"+d.usage.costUsd.toFixed(4)+(c&&c.priced<c.ended?" за "+c.priced+" из "+c.ended+" ходов":""));
+  }
+  add(panel,"small",bits.join(" · "));
+ }
+ if(result?.visual)compare(view,result.visual,d.images);
  const chart=add(view,"div","","chart line");add(chart,"h2","Ход работы");
  const total=phases.length;
  if(total){
-  const count=phases.filter(phase=>phase.state==="done").length;
-  const complete=count===total&&outcome.status==="done";
-  const meter=add(view,"div","","meter"+(complete?" complete":""));meter.dataset.key="progress";
+  const interrupted=meta&&done&&status!=="done";
+  const count=phases.filter((phase,i)=>phase.state==="done"&&i!==broken).length;
+  const complete=count===total&&status==="done";
+  const meter=add(view,"div","","meter"+(complete?" complete":""));meter.dataset.key="progress"; if(interrupted)meter.classList.add("interrupted",status);
   const progress=add(meter,"div","","progress");
   progress.setAttribute("role","progressbar");progress.setAttribute("aria-label","Завершено известных этапов");
   progress.setAttribute("aria-valuemin","0");progress.setAttribute("aria-valuemax",String(total));progress.setAttribute("aria-valuenow",String(count));
   add(progress,"div","").style.width=(100*count/total)+"%";
-  const caption=add(meter,"small","Готово ");add(caption,"strong",count+" из "+total);
+  if(broken>=0)add(progress,"div","","interruption").style.width=(100/total)+"%";
+  const caption=add(meter,"small",interrupted?"Пройдено ":"Готово ");add(caption,"strong",count+" из "+total);
   add(caption,"span",total%10===1&&total%100!==11?" известного этапа":" известных этапов");
  }
  const intervals=document.createElement("details");intervals.dataset.key="intervals";intervals.className="intervals";
@@ -155,7 +245,7 @@ function render(entry,d){
  if(!steps.length)add(view,"p","Пока нет доступных шагов","hint");
  const axis=add(view,"div","","lane axis");add(axis,"span","Этап и шаг");add(axis,"span","Статус");
  add(axis,"span","От старта","interval");add(axis,"span","Время").setAttribute("aria-label","Длительность шага");
- const technical=steps.filter(t=>t.action==="niwa.now"&&!t.branch);
+ const technical=steps.filter(t=>(t.action==="niwa.now"||meta&&t.action==="session.end"&&t.status==="completed")&&!t.branch);
  const tech=document.createElement("details");tech.dataset.key="tech";tech.className="technical";add(tech,"summary","Технические шаги · "+technical.length);
  const short={done:"Готово",ahead:"Не начато",current:"В работе",waiting:"Ждёт",unknown:"Неясно",cancelled:"Отмена",skipped:"Пропуск",paused:"Пауза"};
  function lane(parent,key,label,state,from,to,number,branch,active=false){
@@ -184,6 +274,13 @@ function render(entry,d){
   tracks.set(t.branch,index);
  }
  function checkStatus(row,t){
+   if(t.action==="dev.internal.check"&&t.status==="completed"){
+     const cell=row.querySelector(".status");
+     if(t.id!==d.localCheckId||typeof d.localCheck?.passed!=="boolean"){cell.textContent="Выполнено";return}
+     cell.textContent=d.localCheck.passed?"Пройдено":"Ошибка";
+     cell.classList.add(d.localCheck.passed?"done":"failed");
+     return;
+   }
    if(t.action!=="workflow.check"||t.id!==d.checkedId||typeof d.check?.ok!=="boolean")return;
    const cell=row.querySelector(".status");
    cell.textContent=d.check.ok?"Пройдено":"Ошибка";
@@ -191,7 +288,7 @@ function render(entry,d){
  }
  function step(t,parent=view){
    const i=steps.indexOf(t);
-   const name=t.action==="request.ask"?"Запрос решения":t.label!==t.action?t.label.replaceAll("_"," "):({"workflow.check":"Проверка сценария","session.ask":"Экспертная проверка","session.start":"Запуск исполнителя"})[t.action]||t.action;
+   const name=meta&&stepNames[t.action]?stepNames[t.action]:t.action==="request.ask"?"Запрос решения":t.label!==t.action?t.label.replaceAll("_"," "):({"workflow.check":"Проверка сценария","session.ask":"Экспертная проверка","session.start":"Запуск исполнителя"})[t.action]||t.action;
    const state=t.action==="request.ask"&&!t.endedAt&&q.length?"waiting":t.status;
    const row=lane(technical.includes(t)?tech:parent,"step:"+t.id,name,state,beginnings[i],endings[i],0,t.branch,!t.phase&&!t.endedAt&&!done);
    if(t.branch)row.dataset.track=String(tracks.get(t.branch));
@@ -205,7 +302,11 @@ function render(entry,d){
   const single=group.length===1&&!group[0].branch&&!technical.includes(group[0])?group[0]:null;
   const merge=single&&((state==="waiting"&&single.action==="request.ask")||(state==="done"&&single.status==="completed"));
   const label=merge&&single.action!=="request.ask"&&single.label!==single.action?single.label.replaceAll("_"," "):phase.title;
-  const row=lane(view,"phase:"+phase.title,phase.title,state,from,to,index+1,label===phase.title?null:label,active);
+  const name=meta?phaseNames[phase.title]||phase.title:phase.title;
+  const row=lane(view,"phase:"+phase.title,name,state,from,to,index+1,meta&&merge?stepNames[single.action]:label===phase.title?null:label,active);
+  if(index===broken&&["failed","blocked","unconfirmed"].includes(status)){
+    row.classList.add(status==="failed"?"stage-error":"stage-blocked");row.querySelector(".status").textContent=status==="failed"?"Ошибка":"Нет итога";
+  }
   if(merge){row.title=single.action;checkStatus(row,single);}
   else {
    const branches=group.filter(t=>t.branch);
@@ -224,29 +325,83 @@ function render(entry,d){
  if(!phases.length)add(view,"p","Сценарий не объявил этапы","hint");
  reconcile($("view"),view);
 }
-let entries=[], selected="", seq=0, busy=false;
+let entries=[], selected="", seq=0, busy=false, nextCursor, oldPage=false;
+const historyButton=$("history");
+async function developmentData(d,run){
+ const plan=d.steps?.find(t=>t.action==="dev.internal.plan");
+ if(!plan||(devPin&&d.origin?.workflow!==devPin))return;
+ const read=async q=>{
+   const data=await api.call("workflow.inspect",{run,...q});
+   if(data.run!==run)throw Error("wrong run");
+   return data;
+ };
+ // Never infer success from the outer workflow, an execution label or agent prose.
+ const origin=(await read({section:"origin",includeArgs:true,maxBytes:65536})).origin;
+ const result=d.status.outcome;
+ if(result?.truncated)d.status=(await read({section:"status",includeResult:true,maxBytes:65536})).status;
+ const args=origin?.args;
+ if(plan.status!=="completed")return;
+ d.development=args&&Object.hasOwn(engines,args.executor)?args:{executor:d.status.outcome?.result?.executor||"DevStart"};
+ const visual=d.status.outcome?.result?.visual;
+ if(visual&&args?.task?.visual===visual.scenario){
+   const parts=d.steps.filter(t=>t.action==="dev.internal.capture"&&t.status==="completed");
+   if(parts.length===2)try{
+     const previews=await Promise.all(parts.map(async t=>{
+       const {step}=await read({step:t.id,includeResult:true,includeArgs:false,maxBytes:65536});
+       if(step?.id!==t.id)throw Error("wrong preview");
+       return step.result;
+     }));
+     const images=["before","after"].map(phase=>previews.find(p=>p?.phase===phase&&p.id===visual.scenario&&p.hash===visual[phase]
+       &&p.width===visual.width&&p.height===visual.height&&p.theme===visual.theme
+       &&typeof p.png==="string"&&p.png.length<=61440&&/^iVBORw0KGgo[A-Za-z0-9+/]+=*$/.test(p.png)));
+     if(images.every(Boolean))d.images=images;
+   }catch{d.images=undefined}
+ }
+ const gate=d.steps.findLast(t=>t.action==="dev.internal.check"&&t.status==="completed");
+ if(gate){
+   const {step}=await read({step:gate.id,includeResult:true,includeArgs:false});
+   if(step?.id===gate.id){d.localCheck=step.result;d.localCheckId=step.id}
+ }
+ const start=d.steps.find(t=>["dev.internal.child","dev.internal.team","session.start"].includes(t.action)&&t.status==="completed");
+ if(start&&!d.status.outcome?.result){
+   const {step}=await read({step:start.id,includeResult:true});
+   if(step?.id===start.id)d.related=step.result;
+ }
+}
 function options(){
  const term=search.value.trim().toLowerCase();
  if(document.activeElement===picker)return;
- const signature=JSON.stringify([term,selected,entries.map(r=>[r.run,r.name])]);
+ const signature=JSON.stringify([term,selected,entries.map(r=>[r.run,r.name,r.state,r.requests])]);
  if(picker.dataset.signature===signature)return;
  picker.dataset.signature=signature;
  picker.replaceChildren();
  const choice=add(picker,"option","Сменить запуск");choice.value="";choice.disabled=true;choice.selected=true;
- for(const r of entries.filter(r=>(r.name+" "+r.run).toLowerCase().includes(term))){
- const option=add(picker,"option",r.name+(entries.filter(x=>x.name===r.name).length>1?" · "+r.run.slice(-6):""));option.value=r.run}
- if(picker.length===1)choice.textContent="Нет совпадений";
+ const found=entries.filter(r=>(r.name+" "+r.run).toLowerCase().includes(term));
+ const group=r=>r.state==="finished"?2:r.requests?0:1;
+ for(const [i,title] of ["Нужно решение","В работе","Закончились"].entries()){
+   const set=found.filter(r=>group(r)===i);
+   if(!set.length)continue;
+   const box=add(picker,"optgroup","");box.label=title+" · "+set.length;
+   for(const r of set){
+     const at=new Date(r.requestedAt).toLocaleString("ru",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});
+     const option=add(box,"option",r.name+(found.some(x=>x.run!==r.run&&x.name===r.name)?" · "+at:""));option.value=r.run;
+   }
+ }
+ if(!found.length)choice.textContent="Нет совпадений";
 }
-async function load(refresh=true){
+async function load(refresh=true,cursor){
  const token=++seq;busy=true;$("refresh").hidden=true;
  try{
  if(!(await api.viewer()).isOwner)throw Error("owner");
  if(refresh){
- const list=await api.call("workflow.runs",{limit:80});if(token!==seq)return;
+ const list=await api.call("workflow.runs",{limit:80,...(devPin?{workflow:devPin}:{}),...(cursor?{cursor}:{})});if(token!==seq)return;
  entries=list.entries;
- if(!entries.some(r=>r.run===selected))selected=entries[0]?.run||"";
+ oldPage=!!cursor;nextCursor=list.nextCursor;
+ historyButton.hidden=!nextCursor&&!oldPage;
+ historyButton.textContent=nextCursor?"Более ранние запуски":"К последним запускам";
+ if(!entries.some(r=>r.run===selected))selected=(entries.find(r=>r.requests&&r.state!=="finished")||entries.find(r=>r.state!=="finished")||entries[0])?.run||"";
  options();
- $("sync").textContent=(list.hasMore?"Последние "+entries.length+" из "+list.total+" · ":"")+"Обновлено "+new Date().toLocaleTimeString("ru");
+ $("sync").textContent=(list.hasMore||oldPage?(oldPage?"На странице ":"Последние ")+entries.length+" из "+list.total+" · ":"")+"Обновлено "+new Date().toLocaleTimeString("ru");
  }
  const entry=entries.find(r=>r.run===selected);
  if(!entry){view.textContent="Запусков пока нет. Здесь появятся этапы зарегистрированных сценариев.";return}
@@ -259,23 +414,26 @@ async function load(refresh=true){
    if(page.run!==run)throw Error();
    d.steps.push(...(page.steps||[]));d.nextCursor=page.nextCursor;d.hasMore=page.hasMore;
  }
+ if(token!==seq)return;
+ await developmentData(d,run);
  const check=d.steps?.findLast(t=>t.action==="workflow.check"&&t.status==="completed");
  if(check&&!d.hasMore&&token===seq){
    // A workflow's own success flag never attests to a check.
    try{
     const proof=await api.call("workflow.inspect",{run,step:check.id,includeResult:true});
     if(proof.run===run&&proof.step?.id===check.id){d.check=proof.step.result;d.checkedId=check.id}
-   }catch{}
+   }catch{d.checkUnavailable=true}
  }
  if(token!==seq)return;
  if(d.run!==selected||!d.status)throw Error();
  render(entry,d);
  }catch{if(token===seq){$("refresh").hidden=false;view.replaceChildren();add(view,"h1",entry.name);jump(view,"run",entry.run);add(view,"p","Подробности недоступны. Проверьте право workflow.inspect.")}}
- }catch{if(token===seq){$("refresh").hidden=false;picker.replaceChildren();entries=[];view.textContent="Запуски недоступны. Нужны личный доступ и право workflow.runs.";$("sync").textContent=""}}
+ }catch{if(token===seq){$("refresh").hidden=false;picker.replaceChildren();entries=[];historyButton.hidden=true;view.textContent="Запуски недоступны. Нужны личный доступ и право workflow.runs.";$("sync").textContent=""}}
  finally{if(token===seq)busy=false}
 }
 picker.onchange=()=>{if(picker.value){selected=picker.value;picker.selectedIndex=0;view.textContent="Открываю…";load(false)}};
 search.oninput=()=>{options();if(picker.length===2&&search.value){picker.selectedIndex=1;picker.onchange()}};
+historyButton.onclick=()=>{if(!busy){search.value="";selected="";load(true,nextCursor)}};
 $("refresh").onclick=()=>load();
-load(); setInterval(()=>{if(!busy&&!document.hidden&&document.activeElement!==picker&&document.activeElement!==search)load()},10000);
+load(); setInterval(()=>{if(!busy&&!document.hidden&&document.activeElement!==picker&&document.activeElement!==search)load(!oldPage)},10000);
 </script></body></html>`;
