@@ -27,7 +27,7 @@ export const DevStarted = z.strictObject({
 export type DevStarted = z.infer<typeof DevStarted>;
 
 export const devStart = actionRef("dev.start", {
-  description: "Start development after agreeing a brief. Describe the work, not the engine. Returns a durable run for workflow.inspect / workflow.wait. No publication by default.",
+  description: "Start development after agreeing a brief. Describe the work, not the engine. Returns a durable run for workflow.inspect or CLI `niwa wait`. No publication by default.",
   input: DevBrief,
   output: DevStarted,
   target: (input) => fileTarget(realpathSync(input.cwd)),
