@@ -19,11 +19,11 @@ export function initiativeApps(options: { personal?: boolean } = {}): AppPublish
       permissions: {
         actions:
           page === "apps"
-            ? ["app.list"]
+            ? ["app.list", "initiative.view", "initiative.preview"]
             : page === "rin"
               ? ["rin.now", "initiative.view"]
               : page === "attention"
-                ? ["initiative.view", "initiative.inbox"]
+                ? ["initiative.view", "initiative.inbox", "initiative.preview"]
                 : ["initiative.view"],
       },
       html: documentFor(page, title),

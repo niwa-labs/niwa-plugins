@@ -422,3 +422,96 @@ test("isolated model adapter denies tools and closes even on an injected effect"
   await expect(analyze(scope, { evidence: [] })).rejects.toThrow();
   expect(calls).toEqual(["session.start", "session.ask", "session.end"]);
 });
+
+test("accepted generated proposals call the generator once and retain the evidence authorization", async () => {
+  let allow = true, calls = 0;
+  const o = observer(async (_, scan) => ({
+    kind: "propose", title: "Сводка", expected: "Сравнить статусы поручений", generation: { kind: "report" },
+    refs: scan.evidence.map((e) => e.id),
+  }));
+  o.authorize = () => allow;
+  const w = await world({
+    observer: o,
+    generation: {
+      authorize: () => true,
+      generate: async () => {
+        calls++;
+        return { source: "deliveries", title: "Статусы", description: "Поручения", columns: [{ field: "status", label: "Статус" }],
+          groupBy: "status", sortBy: "status", layout: "table", order: "asc", aggregate: "total" };
+      },
+      apps: async () => { throw new Error("No publication without consent") },
+    },
+  });
+  const view = () => w.owner.call(initiativeView, {});
+  await signal(w, "Опять нужна сводка", false, true);
+  await signal(w, "Сравнить статусы поручений", true, true);
+  await advanceScan(w, 1);
+  await eventually(async () => (await view()).proposals.length === 1);
+  const proposal = (await view()).proposals[0]!;
+  expect(proposal.generation?.kind).toBe("report");
+  expect(calls).toBe(0);
+  await w.owner.call(initiativeDecide, { rule: proposal.rule, allow: true });
+  await eventually(async () => (await view()).generations?.[0]?.phase === "draft");
+  await expect(w.owner.call(initiativeDecide, { rule: proposal.rule, allow: true })).rejects.toThrow();
+  expect(calls).toBe(1);
+  expect((await view()).items).toHaveLength(0);
+  allow = false;
+  expect((await view()).generations).toEqual([]);
+  expect(await w.records("initiative.changed")).toHaveLength(0);
+}, 20_000);
+
+test("reserved duties are created only by authorized sources and revocation also covers the deadline", async () => {
+  let visible = true, inspections = 0;
+  const w = await world({
+    authorizeDuty: (_, key, op) => key !== duty.key || (op === "signal" || (op === "read" && visible)),
+    inspect: async () => { inspections++; return "receipt:" + duty.key },
+  });
+  await expect(w.owner.call(initiativeSubmit, duty)).rejects.toThrow();
+  await w.owner.call(push, { duty: { ...duty, dueAt: start + 10 } });
+  await eventually(async () => (await w.records("timer.sleep.requested")).length > 0);
+  await expect(w.owner.call(initiativeCheck, { key: duty.key, status: "done", receipt: "receipt:" + duty.key })).rejects.toThrow();
+  expect((await w.owner.call(initiativeGet, { key: duty.key })).status).toBe("pending");
+  visible = false;
+  await w.clock.advance(30);
+  await eventually(async () => (await w.records("timer.slept")).length > 0);
+  expect((await w.owner.call(initiativeView, {})).items).toEqual([]);
+  await expect(w.owner.call(initiativeGet, { key: duty.key })).rejects.toThrow();
+  expect(inspections).toBe(0);
+});
+
+
+test("an absent effect is rechecked after restart, alerts once and closes only on verified proof", async () => {
+  let lookups = 0;
+  const policy = {
+    inspect: async () => {
+      lookups++;
+      if (lookups === 1) return undefined;
+      if (lookups === 2) return "mistaken-receipt";
+      return "receipt:" + duty.key;
+    },
+    recheckMs: 1000,
+  };
+  const first = await world(policy);
+  await first.owner.call(initiativeSubmit, { ...duty, dueAt: start + 50 });
+  await eventually(async () => (await first.records("timer.sleep.requested")).length === 1);
+  await first.clock.advance(60);
+  await eventually(async () => (await first.records("timer.sleep.requested")).length === 2);
+  expect(lookups).toBe(1);
+  expect((await first.owner.call(initiativeGet, { key: duty.key })).status).toBe("attention");
+  expect(await first.records("initiative.attention")).toHaveLength(1);
+  await first.close();
+  cleanup.pop();
+  const again = await world(policy, first.home.path);
+  await again.clock.advance(1061);
+  await eventually(async () => (await again.records("timer.sleep.requested")).length === 3);
+  expect(lookups).toBe(2);
+  expect((await again.owner.call(initiativeView, {})).uncertain).toContain(duty.key);
+  expect(await again.records("initiative.attention")).toHaveLength(1);
+  await again.clock.advance(1001);
+  await eventually(async () => (await again.owner.call(initiativeGet, { key: duty.key })).status === "done");
+  expect((await again.owner.call(initiativeGet, { key: duty.key })).receipt).toBe("receipt:" + duty.key);
+  expect((await again.records("initiative.attention")).map((e) => (e.data as { open: boolean }).open)).toEqual([true, false]);
+  await again.clock.advance(10000);
+  expect(lookups).toBe(3);
+  expect(await again.records("timer.sleep.requested")).toHaveLength(3);
+}, 20_000);

@@ -145,6 +145,103 @@ reject it. Expiry is a timer with no model call. Impact still takes the
 immediate path. Confirmation describes an inference, not proof of cause.
 Repeated requests must be explicitly classified by the trusted source with
 request set to true. A proposal citing at least two such records creates no
-work until the owner decides. Approval sends the displayed terms through
-the ordinary duty trigger once. Use a configured rule for recurring authority.
+work until the owner decides. By default approval sends the displayed terms
+through the ordinary duty trigger once. Use a configured rule for recurring authority.
 No generated code or app installation is executed by the observer.
+
+## Private reports and generated apps
+
+Enable `generation` when a host has a restricted model session and the Apps
+service. Ordinary duties never start a generator. A direct `initiative.generate`
+is an assignment to prepare a private draft. An observer can also offer one
+through `generation` on a proposal. It needs the usual two independent request
+records and an explicit `initiative.decide`. A decision about the proposal
+grants neither publication nor additional permissions.
+
+The generators receive the requested outcome, approved field names and a
+previous design when revising. The host checks a closed schema, builds the
+document, validates data access and compiles the browser script. An optional
+pure workflow calculates a total, mean or maximum from supplied group sizes.
+Source rows stay out of the model input and the bundle. Keep secrets and raw
+personal details out of briefs and labels. Do not send credentials, original
+messages, bearer tokens or raw source rows in descriptions.
+
+### Wiring a personal or corporate host
+
+Pass a host-scoped Apps client and a separate sandboxed session client. Bind
+the session client to the shared turn, session, rate and timeout controls.
+The session must use an empty working directory and enforce an empty tool
+allowlist. The Apps client accepts only the four operations in `GenerationOptions`.
+Check live permissions within the client on every call. The service must share
+the Apps storage directory with Initiative. Use `appsHome` only when Apps
+itself has a storage override.
+
+```ts
+import {
+  initiative, sessionGenerator, type GenerationOptions, type InitiativeOptions,
+} from "@niwa-labs/niwa-initiative";
+
+// Both clients are trusted host dependencies. Keep them out of the model session.
+type GeneratorHost = Parameters<typeof sessionGenerator>[0];
+function personalGeneration(
+  session: GeneratorHost,
+  apps: GenerationOptions["apps"],
+  approve: NonNullable<GenerationOptions["approve"]>,
+  authorize: GenerationOptions["authorize"],
+): GenerationOptions {
+  return { generate: sessionGenerator(session), apps, approve, authorize };
+}
+
+function corporateInitiative(
+  resolve: InitiativeOptions["resolve"],
+  session: GeneratorHost,
+  apps: GenerationOptions["apps"],
+  authorize: GenerationOptions["authorize"],
+  sources: NonNullable<GenerationOptions["sources"]>,
+) {
+  return initiative({
+    resolve,
+    generation: {
+      generate: sessionGenerator(session), apps, authorize, sources,
+      audience: scope => scope.namespace === "org" ? [scope.user] : undefined,
+    },
+  });
+}
+```
+
+For Rin, use `fullPersonalInitiative` in the Rin composition. Pass `session`
+to the composition and supply `generation` with the host's `authorize`,
+`apps` and optional `approve` callbacks. It binds the generator itself. Use
+`rin.initiative.request` to obtain the owner's decision on the exact intent.
+An approval callback may call only `app.approve` with the provided fixed
+arguments and the existing owner authority. Omit it on a corporate host
+whose reviewers use a separate Apps approval service.
+
+For a multi-user corporate host, bind `scope.user` to the same opaque user
+identifier as the Apps gateway. Reconstruct the active user on each call and
+check each source against current directory and project permissions. Supply
+safe projection readers that report unavailability explicitly. Filter and sort
+the authorized source before paging. The input bound is 20,000 rows. A larger
+source fails explicitly. Each response contains up to 500 matches. Continue
+with the same snapshot and offset set to nextOffset. Refresh from the start
+after a change.
+The browser checks every page before displaying totals, then shows 100 rows
+at a time. No raw case transcripts or service tokens belong in a projection.
+Return an undefined audience on identity failure to block the operation.
+
+Use `resolve(caller, name, input)` to validate the authenticated caller and
+the exact intent. Generated pages call only `initiative.dataset`. Workflow
+bundles also declare the local workflows capability for the reviewed pure
+calculation. A trusted personal agent may request and inspect its own work. Independently guard review,
+permission approval and restore. The built-in frontends read the preview.
+A general Apps grant must never confer a release decision. Review the
+[wire contract](CONTRACT.md) and [host integration tests](../../scripts/initiative-generation.test.ts).
+
+### Delivery follow-up
+
+When `inspect` is configured, an overdue delivery is checked against its
+authoritative store and then checked again every `recheckMs` (default 15
+minutes) until verified, cancelled or revoked. Absence and transport failure
+open at most one attention item. A verified receipt closes it once. The durable
+reservation survives restarts. `authorizeDuty(scope,key,operation)` can reserve
+trusted-source keys and independently block manual submission or verification.

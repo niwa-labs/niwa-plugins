@@ -10,7 +10,13 @@ export interface Handoff {
   call(scope: Scope, op: "submit" | "get", duty: Duty, signal?: AbortSignal): Promise<Delivery>;
   intervalMs?: number;
 }
-export function installLinks(api: PluginApi, transport: Handoff, scope: (c: Caller, a: string) => Scope, notify: boolean) {
+export function installLinks(
+  api: PluginApi,
+  transport: Handoff,
+  scope: (c: Caller, a: string, input: unknown) => Scope,
+  notify: boolean,
+  permit: (s: Scope, key: string, op: "delegate" | "refresh" | "read") => boolean,
+) {
   api.declare(Linked);
   const interval = transport.intervalMs ?? 900000;
   if (!Number.isSafeInteger(interval) || interval < 1000) throw new Error("Invalid reconciliation interval");
@@ -31,9 +37,12 @@ export function installLinks(api: PluginApi, transport: Handoff, scope: (c: Call
         (result.status === "done" && !result.receipt)
       )
         throw new Error("Unverified remote result");
-    } catch {
+    } catch (error) {
+      if (!(error instanceof DeniedError)) console.error("initiative: remote delivery lookup failed. Check the handoff transport and receipt.");
       return db.transaction((tx) => check(tx, s, { key, status: "unknown" }, notify, true));
     }
+    if (!permit(s, key, "read") || !permit(s, key, op === "submit" ? "delegate" : "refresh") ||
+        !transport.authorize(s, duty)) throw new DeniedError("Handoff revoked");
     return db.transaction((tx) => check(tx, s, { key, status: result.status, receipt: result.receipt }, notify, true));
   }
   api.action(
@@ -42,8 +51,9 @@ export function installLinks(api: PluginApi, transport: Handoff, scope: (c: Call
       effect: "write",
       recovery: "do-not-repeat",
       run: async (d, ctx) => {
-        const s = scope(ctx.caller, initiativeDelegate.name);
-        if (!transport.authorize(s, d)) throw new DeniedError("Handoff not authorized");
+        const s = scope(ctx.caller, initiativeDelegate.name, d);
+        if (!permit(s, d.key, "delegate") || !permit(s, d.key, "read") || !transport.authorize(s, d))
+          throw new DeniedError("Handoff not authorized");
         // Reserve before crossing the transport boundary. A crash here leaves a get-only link.
         const { prior, item } = ctx.db.transaction((tx) => ({
           prior: read<Episode>(tx, id(s, "duty", d.key)),
@@ -59,7 +69,8 @@ export function installLinks(api: PluginApi, transport: Handoff, scope: (c: Call
       effect: "write",
       recovery: "repeat",
       run: async ({ key }, ctx) => {
-        const s = scope(ctx.caller, initiativeRefresh.name);
+        const s = scope(ctx.caller, initiativeRefresh.name, { key });
+        if (!permit(s, key, "refresh") || !permit(s, key, "read")) throw new DeniedError("Handoff not authorized");
         const row = ctx.db.transaction((tx) => get(tx, s, key));
         if (!row.remote) throw new Error("Not a remote link");
         return sync(ctx.db, s, row.item, "get", ctx.signal);
@@ -80,7 +91,8 @@ export function installLinks(api: PluginApi, transport: Handoff, scope: (c: Call
       n = Number(key.slice(end + 1));
     if (!Number.isSafeInteger(n) || n < 0) return;
     const row = ctx.db.transaction((tx) => read<Episode>(tx, token));
-    if (!row?.remote || terminal(row.item)) return;
+    if (!row?.remote || terminal(row.item) || !permit(row.scope, row.item.key, "refresh") ||
+      !permit(row.scope, row.item.key, "read")) return;
     const result = await sync(ctx.db, row.scope, row.item, "get");
     if (
       !terminal(result) &&

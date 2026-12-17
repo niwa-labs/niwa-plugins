@@ -34,6 +34,18 @@ time,#sync,.source{font:12px/1.6 var(--font-mono,monospace)}
 .dark .line button{background:transparent;border-color:var(--border)}
 .dark .line button:hover{background:var(--card);color:var(--brand-top)}
 [hidden]{display:none!important}code{user-select:all;overflow-wrap:anywhere}
+article aside.draft,article aside.approval{--tone:var(--state-decision,var(--primary))}
+article aside.active,article aside.restored{--tone:var(--state-done,var(--primary))}
+article aside.blocked{--tone:var(--destructive)}
+article aside.building,article aside.publishing{--tone:var(--primary)}
+article button.open{color:var(--primary);background:transparent;text-align:left;padding:2px 0;border:none;min-height:28px}
+article button.open:hover{color:var(--foreground);text-decoration:underline}
+article p{max-width:74ch}article .meta{display:flex;align-items:baseline;gap:6px 12px;flex-wrap:wrap}
+.meta b{font:12px var(--font-mono,monospace);color:var(--muted-foreground)}
+article .preview{border-left:2px solid var(--primary);padding-left:12px;margin:6px 0}
+.preview p{font-size:14px}.preview code{max-height:17em;overflow:auto;tab-size:2}
+@media(min-width:700px){article{display:grid;grid-template-columns:158px minmax(0,1fr);align-items:baseline}article>div{grid-column:2}article>div:only-child{grid-column:1/-1}article aside{grid-area:1/1;line-height:1.55}}
+@media(max-width:699px){article{padding:13px 0}article aside{min-height:0}}
 </style></head>
 <body><main><header><div><h1>${title}</h1><span id="sync" role="status">Загрузка…</span></div>
 <button id="reload" hidden>Повторить</button></header><section id="rows"></section></main>
@@ -51,7 +63,7 @@ function failed(el,error){
 }
 function button(parent,label,fn){
  const b=node(parent,"button",label);
- b.addEventListener("click",async()=>{try{await fn()}catch(err){failed(parent,err)}});
+ b.addEventListener("click",async()=>{try{await fn()}catch(err){failed(parent,err)}});return b;
 }
 function card(parent,title,detail,status){
  const line=node(parent,"article"), body=node(line,"div");node(body,"strong",title);
@@ -63,11 +75,13 @@ function fold(parent,title){
  const box=node(parent,"details");node(box,"summary",title);return box;
 }
 function delivery(parent,d){
- const body=card(parent,d.subject,d.expected,d.status);
+ const run=/^dev:(run-[A-Za-z0-9._-]+)$/.exec(d.key)?.[1];
+ const body=card(parent,run&&d.subject==="Разработка · "+run?"Разработка":d.subject,run?null:d.expected,d.status);
+ if(run)button(body,"Ход работы ↗",()=>bridge.ui.navigate("niwa://entity/run/"+encodeURIComponent(run))).className="open";
  if(d.dueAt!=null)node(body,"time","Срок · "+date(d.dueAt));
  if(d.remote)node(body,"small","Передано исполнителю").className="source";
  if(d.uncertain)node(body,"p","Исход неизвестен. Сначала сверьте результат у исполнителя.").className="caution";
- if(d.status==="attention"&&!d.uncertain)node(body,"p","Подтверждения пока нет. Уточните результат у исполнителя.");
+ if(d.status==="attention"&&!d.uncertain)node(body,"p",run?"Запуск не дал подтверждённого результата. Откройте ход работы, чтобы увидеть причину.":"Подтверждения пока нет. Уточните результат у исполнителя.");
  if(d.updatedAt){
    const stamp=node(body,"time");
    node(stamp,"span",d.receipt?"Квитанция получена · ":"Изменено · ").className="stamp";
@@ -76,6 +90,50 @@ function delivery(parent,d){
  const info=fold(body,d.receipt?"Квитанция и поручение":"Подробности");
  if(d.receipt){node(info,"small","Квитанция");node(info,"code",d.receipt)}
  node(info,"small","Поручение");node(info,"code",d.key);
+}
+const progress={queued:"В очереди",building:"Сборка",draft:"Проверить черновик",publishing:"Публикация",approval:"Нужен допуск",active:"Доступно",blocked:"Остановлено",declined:"Отклонено",restored:"Возвращена версия"};
+const product={app:"Приложение",report:"Отчёт",workflow:"Сценарий"};
+const reportReady=g=>g.kind==="report"&&g.phase==="draft"&&g.digest;
+const attention=g=>!reportReady(g)&&["draft","approval","blocked"].includes(g.phase);
+const ongoing=g=>["queued","building","publishing"].includes(g.phase);
+const newest=(a,b)=>b.updatedAt-a.updatedAt;
+function generation(parent,g){
+ const body=card(parent,g.subject,g.reason||g.expected,g.phase);
+ if(reportReady(g))body.parentElement.querySelector("aside").className="done";
+ body.parentElement.querySelector("aside").textContent=reportReady(g)?"Готов для агента":g.phase==="active"&&g.current===false?"Предыдущая версия":progress[g.phase];
+ const line=node(body,"div");line.className="meta";
+ node(line,"b",product[g.kind]);node(line,"time",date(g.updatedAt));
+ if(g.version)node(line,"b",g.version.slice(0,10));
+ if(g.phase==="active"&&g.current===true&&g.kind!=="report"){
+   button(line,"Открыть ↗",()=>bridge.ui.navigate("niwa://entity/app/"+encodeURIComponent(g.id))).className="open";
+ }
+ if((page==="apps"||page==="attention")&&g.digest&&["draft","approval"].includes(g.phase)){
+   const box=fold(body,"Состав, данные и права");
+   box.addEventListener("toggle",async()=>{
+     if(!box.open||box.dataset.requested)return;
+     box.dataset.requested="yes";
+     const panel=node(box,"div","Читаю черновик…");panel.className="preview";
+     try{
+       const p=await bridge.call("initiative.preview",{key:g.key});
+       panel.replaceChildren();
+       if(p.generation.digest!==g.digest||p.generation.phase!==g.phase||p.generation.version!==g.version){
+         node(panel,"p","Версия изменилась. Обновите страницу для сверки.");return;
+       }
+       node(panel,"p","Источник · "+p.source+"  /  Строк в проверке · "+p.rows);
+       if(p.audience.length)node(panel,"p","Аудитория · "+p.audience.join(", "));
+       if(p.permissions.length)node(panel,"p","Разрешения · "+p.permissions.join(", "));
+       if(p.checks.length)node(panel,"p","Проверки · "+p.checks.join(", "));
+       for(const [path,content] of Object.entries(p.files))node(fold(panel,path),"code",content);
+     }catch(err){panel.replaceChildren();failed(panel,err)}
+   });
+ }
+ if(g.digest||g.receipt){
+   const info=fold(body,"Сведения для агента");
+   node(info,"small","Поручение");node(info,"code",g.key);
+   if(g.digest){node(info,"small","Состав черновика");node(info,"code",g.digest)}
+   if(g.version){node(info,"small","Версия");node(info,"code",g.version)}
+   if(g.receipt){node(info,"small","Подтверждение");node(info,"code",g.receipt)}
+ }
 }
 function section(parent,title,items,render){
  if(!items.length)return;
@@ -96,6 +154,11 @@ async function pages(action,field){
 }
 async function render(el){
  if(page==="apps"){
+   try{
+     const {generations=[]}=await bridge.call("initiative.view",{});
+     section(el,"Проверить перед публикацией",generations.filter(attention).sort(newest),generation);
+     section(el,"Готовятся",generations.filter(ongoing).sort(newest),generation);
+   }catch(err){failed(el,err)}
    const all=await pages("app.list","apps");
    const active=all.filter(a=>a.head&&!a.removed&&a.id!=="initiative-apps");
    const show=(parent,a)=>{
@@ -107,7 +170,8 @@ async function render(el){
  }else if(page==="rin"){
    const {personal,board}=await bridge.call("rin.now",{limit:10});
    try{
-     const {items,uncertain}=await bridge.call("initiative.view",{});
+     const {items,uncertain,generations=[]}=await bridge.call("initiative.view",{});
+     section(el,"Приложения и отчёты",generations.filter(attention).sort(newest),generation);
      const open=items.filter(d=>d.status==="attention"), pending=items.filter(d=>d.status==="pending"||d.status==="waiting");
      section(el,"Нужно ваше внимание",open,(p,d)=>card(p,d.subject,uncertain.includes(d.key)?"Сверьте исход перед повтором":d.expected));
      section(el,"Жду подтверждения",pending,(p,d)=>card(p,d.subject,d.dueAt?date(d.dueAt):d.expected));
@@ -128,7 +192,7 @@ async function render(el){
        });
      }catch(err){failed(el,err)}
    }
-   const {items,findings,proposals,uncertain,delegated,connections=[]}=await bridge.call("initiative.view",{});
+   const {items,findings,proposals,uncertain,delegated,connections=[],generations=[]}=await bridge.call("initiative.view",{});
    const remoteKeys=new Set(delegated),unknownKeys=new Set(uncertain);
    for(const item of items){item.remote=remoteKeys.has(item.key);item.uncertain=unknownKeys.has(item.key)}
    function evidence(parent,f){
@@ -136,6 +200,7 @@ async function render(el){
      if(f.totalChars>f.evidence.join("").length)node(fold(body,"Все сведения · "+f.totalChars+" знаков"),"code",f.readHint);
    }
    if(page==="attention"){
+     section(el,"Приложения и отчёты",generations.filter(attention).sort(newest),generation);
      section(el,"Проверить",items.filter(d=>d.status==="attention"),delivery);
      section(el,"Наблюдаемый ущерб",findings.filter(f=>f.impact),evidence);
      section(el,"Новые выводы",findings.filter(f=>f.conclusion),evidence);
@@ -144,8 +209,12 @@ async function render(el){
        node(fold(body,"Основание"),"code",[r.rule,...(r.refs||[])].join(" · "));
      });
    }else if(page==="assigned"){
+     section(el,"Готовятся",generations.filter(ongoing).sort(newest),generation);
      section(el,"В работе",items.filter(d=>!["done","cancelled"].includes(d.status)),delivery);
    }else{
+     section(el,"Приложения и отчёты",generations.filter(g=>reportReady(g)||(["active","restored"].includes(g.phase)&&g.receipt)).sort(newest),generation);
+     const past=generations.filter(g=>g.phase==="declined");
+     if(past.length)section(fold(el,"Отклонённые черновики"),"",past.sort(newest),generation);
      section(el,"Готово",items.filter(d=>d.status==="done"&&d.receipt),delivery);
      const cancelled=items.filter(d=>d.status==="cancelled");
      if(cancelled.length)section(fold(el,"Отменённые"),"",cancelled,delivery);

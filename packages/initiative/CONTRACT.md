@@ -1,10 +1,10 @@
 # Initiative v1
 
-Import from `@niwa-labs/initiative` in the composition, or its `/records` entry for plugin action refs. Plugin name initiative. Install once after timer and before workflow. No Rin or Astra dependency.
+Import from `@niwa-labs/niwa-initiative` in the composition, or its `/records` entry for plugin action refs. Plugin name initiative. Install once after timer and before workflow. No Rin or external host dependency.
 
 ```ts
-import { initiative, initiativeApps } from "@niwa-labs/initiative"
-import type { Caller, StoredRecord } from "@niwa-labs/core"
+import { initiative, initiativeApps } from "@niwa-labs/niwa-initiative"
+import type { Caller, StoredRecord } from "@niwa-labs/niwa/core"
 type Duty = {key:string,subject:string,expected:string,dueAt?:number}
 type Delivery = Duty & {status:"pending"|"waiting"|"attention"|"done"|"cancelled",receipt?:string}
 type Scope = {namespace:string,user:string}
@@ -32,7 +32,7 @@ Namespace and user are nonempty strings up to 128 characters each. Use opaque st
 
 Expose astra_duty_submit(Duty) and astra_duty_get({key}) over authenticated corporate MCP. Derive the person from transport, authorize before calling, return Delivery via structuredContent or JSON text. Key matches ^[A-Za-z0-9._:-]{1,128}$, nonblank subject <=500 and expected <=2000, dueAt safe nonnegative epoch ms. Rin retains a private reference and polls get after uncertainty. Only Astra executes.
 
-Apps IDs initiative-attention, initiative-assigned, initiative-results, initiative-apps. Optional initiative-rin for personal hosts only. Publish explicitly as owner on a fixture, inspect policy before activation, keep default approval and viewer checks. Never overwrite an existing user release. Grant only initiative.view for duty data. Corporate adapters can feed normalized duties via submit/check or trusted sources.
+Apps IDs initiative-attention, initiative-assigned, initiative-results, initiative-apps. Optional initiative-rin for personal hosts only. Publish explicitly as owner on a fixture, inspect policy before activation, keep default approval and viewer checks. Never overwrite an existing user release. Grant initiative.view for duty data. The Attention and Apps pages additionally read initiative.preview for a selected private draft. Corporate adapters can feed normalized duties via submit/check or trusted sources.
 
 Rin adapter exports callAstra(call, "astra_duty_submit" | "astra_duty_get", duty, signal?) from rin/packages/rin/src/astra-mcp.ts. The trusted call(tool:string,args:Record<string,unknown>,signal?:AbortSignal) returns Promise<unknown>. Both calls require the original duty locally to verify returned terms. Only key is sent to get. No implicit retries. Check and decide are blocked in Apps even with wildcard plugin permissions. Use resolve to deny non-verifiers, plus optional verify(scope,duty,receipt):boolean for local receipt validation.
 
@@ -74,7 +74,7 @@ No actor rights or alert decisions are derived from correlation.
 ## Observation v2
 
 Optional additive configuration on initiative(). Disabled unless supplied.
-All types and the factory are exported from @niwa-labs/initiative.
+All types and the factory are exported from @niwa-labs/niwa-initiative.
 
 ```ts
 type Evidence = { id:string; source:string; topic:string; evidence:string; request?:boolean }
@@ -103,8 +103,9 @@ the host from journal sequence. Enrichment runs only for a prior hypothesis.
 A second call with new evidence is required for confirmation. Public reads
 stay on initiative.view (findings and proposals), decisions on initiative.decide.
 A proposal needs two requests. Approval creates one ordinary pending duty
-under its exact proposal rule key. No new tool grants, application installation,
-model control of routing, or changes to the Astra delegation contract.
+under its exact proposal rule key, unless it has an explicit generation target.
+A generation target queues a single private draft under that same key. Both
+paths retain their evidence scopes. An observer never obtains tool grants.
 
 ## Appearance and receipts
 
@@ -116,3 +117,99 @@ Local view items may include updatedAt, the journal timestamp for the current
 state. It is not a remote delivery timestamp or part of astra_duty_get.
 The personal Rin summary additionally reads initiative.view. Development is
 separate and excluded from initiativeApps in both modes.
+
+## Generation
+
+All action references and wire schemas are exported from
+`@niwa-labs/niwa-initiative/records`. The root also exports `sessionGenerator`,
+`GenerationOptions`, `GenerationBrief`, `GenerationPlan` and `Blueprint`.
+Without `generation` the actions are absent. An ordinary duty, check or
+recurring-rule activation never requests an app.
+
+```ts
+type GenerationTarget = {
+  kind: "app" | "workflow" | "report";
+  update?: { id: string; expectedHead: string };
+};
+type GenerationRequest = Duty & GenerationTarget;
+type Generation = GenerationRequest & {
+  id: string;
+  phase: "queued" | "building" | "draft" | "publishing" | "approval" |
+    "active" | "blocked" | "declined" | "restored";
+  digest?: string;
+  version?: string;
+  previousVersion?: string;
+  current?: boolean;
+  reason?: string;
+  receipt?: string;
+  updatedAt: number;
+};
+```
+
+An observer may add `generation: GenerationTarget` to `kind: "propose"`.
+The approved title and expected result form the request. The key is the
+proposal's rule. The host checks evidence scope on reads and before effects.
+A revoked source or identity blocks work. Repeating the same key returns the
+existing job. Changing its terms fails.
+
+| Host action | Input | Result |
+| --- | --- | --- |
+| `initiative.generate` | `GenerationRequest` | Queued job or existing job |
+| `initiative.generation` | `{key}` | Scoped status and receipt |
+| `initiative.preview` | `{key}` | `{generation, files, checks, permissions, audience, source, rows}` |
+| `initiative.report` | `{key,digest}` | Fresh authorized rows for a private report in draft |
+| `initiative.review` | `{key,digest,allow}` | Publication queued or draft declined |
+| `initiative.approve` | `{key,version,allow}` | Optional exact owner decision queued |
+| `initiative.restore` | `{key,version}` | Restore of the predecessor requested under a head guard |
+| `initiative.dataset` | `{id,digest}` | Fresh authorized fields for a verified current app |
+
+Both data reads return `{rows,truncated}`. They select only checked columns,
+apply all reviewed filters to the first 500 source records, and flag an
+incomplete source page. A private report can be read without Apps publication.
+A report is never activated by reading it. `initiative.view` includes an
+optional `generations` array without draft source files. A viewer receives only
+the jobs they can currently read.
+
+The host names apps `generated-` plus 40 lowercase hex digits derived from the
+scope and first request key. Use a fresh request key for an update. Supply
+the previous job's `id` and `version` as `update.id` and `update.expectedHead`.
+Only current, verified predecessors of the same kind and scope qualify.
+Audience is immutable, defaults to the owner, and is never model-selected.
+The server compares it again at publication and on later reads.
+
+The draft `digest` seals the approved terms, rendering template, data selection,
+workflow, audience and permissions. Review all `files` and `checks` before
+giving the trusted agent this decision. The model supplies a typed view, no
+shell command, directory, permission list or executable script. An unsupported
+request is blocked with the missing capability. A server feature needs its
+own authorized development request.
+
+The Apps `version` is the SHA-256 content address of the exact source files.
+Publication uses `createOnly` for a new ID and `expectedHead` for every change.
+A release in `approval` needs an independent owner decision. An existing Apps
+administrator may call `app.approve({id,version,expectedHead:previousVersion ?? null,approve})`.
+A composition that deliberately supplies `GenerationOptions.approve` can use
+`initiative.approve` with an explicit authorization for the exact decision.
+Initiative never auto-approves new permissions. Preapproved permissions
+remain subject to the existing Apps policy.
+
+A read-back checks the active pointer, approved version, audience, immutable
+workflow binding, file hashes, built HTML, reported runtime errors and live
+data source. Only then does Initiative issue an activation receipt. A receipt
+records a verified activation. Check `current` and the current Apps head before
+acting on a historical receipt. Restoring a version requires the current
+release's digest in `version`. It uses `app.activate` under the same head guard
+and verifies the predecessor again.
+
+For `kind: "workflow"` the app also binds `analyze`. An authorized agent can
+start it with `app.workflow.start({id,workflow:"analyze",expectedHead:version,
+expectedGeneration:generation,args:{counts}})`. Read `generation` from
+`app.get` first. Pass 1–500 integer group sizes from 0 to 500. The pure
+calculation returns `{groups,value}`. It has no triggers or outbound calls.
+
+Queue claims are durable. A stopped build is never replayed as a new model
+session. An uncertain release is inspected by its exact known digest, without
+repeating the write. Approval changes are observed or reconciled by timer.
+A missing confirmation opens a single attention item. A verified result or
+decline closes it. To avoid a blind retry, a blocked write with unknown effect
+requires inspection of Apps before proposing another change.
