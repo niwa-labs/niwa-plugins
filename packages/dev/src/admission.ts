@@ -1,4 +1,4 @@
-import { actionName, fillRule, isRuleTemplate, providerWrote, record, recordId, runIdOfPrincipal } from "@niwa-labs/niwa/core";
+import { actionName, fillRule, isRuleTemplate, providerWrote, record, recordId, runIdOfPrincipal, ValidationError } from "@niwa-labs/niwa/core";
 import type { Caller, OperationId, Principal } from "@niwa-labs/niwa/core";
 import type { PluginApi } from "@niwa-labs/niwa/plugin";
 import { harnessList, sessionOverview } from "@niwa-labs/niwa/sessions/records";
@@ -127,11 +127,23 @@ export async function admit(
     }
     if (executor === "pstack") {
       if (!installed("pstack.preflight")) return "Install P-Stack with role preflight support";
-      const result = await api.call(actionName("pstack.preflight"), {
-        playbook, complexity: task.complexity, risk: task.risk, budget: task.budget,
-        independent: !!task.independentReview, forge: project.pstack?.host,
-      }, { as: asCaller(caller), signal });
-      z.object({ available: z.literal(true) }).parse(result);
+      let raw: unknown;
+      try {
+        // pstack.preflight is an internal read-only readiness probe; caller execution permissions
+        // were already verified against the playbook's `uses` above and are enforced at launch.
+        raw = await api.call(actionName("pstack.preflight"), {
+          playbook, complexity: task.complexity, risk: task.risk, budget: task.budget,
+          independent: !!task.independentReview, forge: project.pstack?.host,
+        }, { signal });
+      } catch (error) {
+        if (signal?.aborted || error instanceof ValidationError) throw error;
+        return error instanceof Error && error.message.trim() ? error.message : "P-Stack preflight unavailable";
+      }
+      const parsed = z.union([
+        z.strictObject({ available: z.literal(true) }),
+        z.strictObject({ available: z.literal(false), reason: text }),
+      ]).parse(raw);
+      if (!parsed.available) return parsed.reason;
     }
     return undefined;
   });
