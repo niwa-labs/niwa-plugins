@@ -260,15 +260,15 @@ export default workflow(
                     ? []
                     : p.role === "coordinator"
                       ? [
-                          "Isolated-branch workflow: each worker edits in a dedicated local Git worktree branch and must make a local git commit (never git push) before review; verifiers inspect submitted branches from this root checkout via git diff, git show, or git archive without reading outside the repository.",
+                          "Isolated-branch workflow: each worker edits in a dedicated local Git worktree branch and must make a local git commit (never git push or git stash) before review; verifiers inspect submitted branches from this root checkout via git diff, git show, or git archive without reading outside the repository.",
                         ]
                       : p.role === "verifier"
                         ? [
-                            "Isolated-branch review rule: inspect worker commits strictly inside this repository using `git diff <base>..<commit>`, `git show <commit>`, or `git archive <commit>` (into a temporary directory inside the repo if needed, and remove it afterward). Do not probe paths outside the repository such as `~/.niwa/worktrees/*`; workers commit locally on their branches before submitting for review.",
+                            "Isolated-branch review rule: inspect worker commits strictly inside this repository using `git diff <base>..<commit>`, `git show <commit>`, or `git archive <commit>` (into a temporary directory inside the repo if needed, and remove it afterward), and never run `git stash`. Do not probe paths outside the repository such as `~/.niwa/worktrees/*`; workers commit locally on their branches before submitting for review.",
                           ]
                         : p.workspaceMode === "branch"
                           ? [
-                              "Isolated-branch commit rule: you work in a dedicated local Git worktree branch. Before submitting for review or posting final results, create a local `git commit` on your branch (NEVER `git push` or publish) so verifiers can inspect your commit from the root checkout, and report your branch name, commit SHA, base commit, and diff digest.",
+                              "Isolated-branch commit rule: you work in a dedicated local Git worktree branch. NEVER run `git stash` (`refs/stash` is shared across all worktrees). Before submitting for review or posting final results, create a local `git commit` on your branch (NEVER `git push` or publish) so verifiers can inspect your commit from the root checkout, and report your branch name, commit SHA, base commit, and diff digest.",
                             ]
                           : [];
 

@@ -4,10 +4,16 @@ import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { action } from "@niwa-labs/niwa/core";
 import type { Action, ActionContext, Caller, StoredRecord } from "@niwa-labs/niwa/core";
 import { gitRootResolve } from "@niwa-labs/niwa/git/records";
-import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/niwa/plugin";
+import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, offerKey, plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
-import { harnessList, sessionOverview, SessionTurnSettled } from "@niwa-labs/niwa/sessions/records";
+import {
+  SESSION_ENVIRONMENT_CONTEXT,
+  harnessList,
+  sessionOverview,
+  SessionTurnSettled,
+} from "@niwa-labs/niwa/sessions/records";
+import type { EnvironmentContextProvider } from "@niwa-labs/niwa/sessions/records";
 import { workflowStart } from "@niwa-labs/niwa/workflow/records";
 
 import { authorizeVerb, ensureMissionExists, resolveSwarmActor } from "./acl.ts";
@@ -174,6 +180,7 @@ import {
 import type { MissionPolicy } from "./roster.ts";
 import { captureDirectoryManifest, createWorkspaceInTx } from "./workspace.ts";
 import { createSwarmSurface, swarmDecisionKey, swarmUiModule } from "./surface.ts";
+import { createSwarmEnvironmentContextProvider } from "./system-rules.ts";
 
 export * from "./records.ts";
 export * from "./db.ts";
@@ -201,6 +208,18 @@ export type { CleanupResult } from "./cleanup.ts";
 export { missionCleanupPolicy } from "./roster.ts";
 export { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
 export { createSwarmSurface, swarmDecisionKey, swarmUiModule } from "./surface.ts";
+export {
+  SWARM_BASE_SYSTEM_RULES,
+  SWARM_COORDINATOR_ADDENDUM,
+  SWARM_COORDINATOR_SYSTEM_RULES,
+  SWARM_SYSTEM_PROVIDER_ID,
+  SWARM_SYSTEM_SECTION_ID,
+  createSwarmEnvironmentContextProvider,
+  detectSwarmRoleFromDb,
+  detectSwarmRoleFromSnapshot,
+  swarmSystemSections,
+} from "./system-rules.ts";
+export type { SwarmSystemRole } from "./system-rules.ts";
 
 export interface ResolvedRootInfo {
   readonly id: string;
@@ -361,6 +380,14 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           description: "Deterministic supervisor for one independent Swarm mission",
         });
       }
+
+      // Degrade gracefully when Swarm is mounted standalone in a host without `sessions`.
+      const optionalEnvironmentContext = offerKey<EnvironmentContextProvider>(
+        SESSION_ENVIRONMENT_CONTEXT.name,
+        SESSION_ENVIRONMENT_CONTEXT.reader,
+        { optional: true },
+      );
+      api.offer(optionalEnvironmentContext, createSwarmEnvironmentContextProvider(api.db));
 
       const presets = options.presets ?? DEFAULT_PRESETS;
       const presetsById = new Map(presets.map((p) => [p.id, p]));
