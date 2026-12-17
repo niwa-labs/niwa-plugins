@@ -84,6 +84,7 @@ export default workflow(
       "request.create",
       "request.cancel",
       "swarm.bind",
+      "swarm.bind-session",
       "swarm.drain",
       "swarm.ack",
       "swarm.checkpoint",
@@ -127,7 +128,7 @@ export default workflow(
     for (let iter = 0; ; iter += 1) {
       const batch = (await niwa.call(
         "swarm.drain",
-        { mission, epoch, limit: 32 },
+        { mission, epoch, limit: 32, batch: `drain-${epoch}-${iter}` },
         { key: `drain-${epoch}-${iter}` },
       )) as DrainBatch;
 
@@ -136,6 +137,7 @@ export default workflow(
         await niwa.parallel(
           batch.commands.map((cmd) => async () => {
             const baseKey = `cmd-${cmd.id}-f${cmd.fence}`;
+            let unboundSession: string | undefined;
             try {
               let result: Record<string, unknown> = {};
 
@@ -188,12 +190,11 @@ export default workflow(
                       ? { profile: p.model.sessionProfile }
                       : {
                           harness: p.model.harness,
-                          model: p.model.model,
+                          ...(p.model.model === "default" ? {} : { model: p.model.model }),
                           ...(p.model.effort ? { effort: p.model.effort } : {}),
                         }),
                     prompt: "",
                     context: "isolated",
-                    mode: "auto",
                     persistent: true,
                     ...(cwd ? { cwd } : {}),
                     ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
@@ -202,10 +203,27 @@ export default workflow(
                   { key: `${baseKey}-start` },
                 )) as { session: string; ref?: string; mark?: string };
 
+                // No model turn can race ahead of the session principal and generation binding.
+                unboundSession = started.session;
+                await niwa.call("swarm.bind-session", {
+                  mission, epoch, id: cmd.id, fence: cmd.fence, session: started.session,
+                  ...(treeId ? { treeId, cwd } : {}),
+                }, { key: `${baseKey}-bind-session` });
+                unboundSession = undefined;
+
                 const memberPrompt = [
                   `[Niwa Swarm] mission=${mission} member=@${p.memberName} role=${p.role}${cwd ? ` cwd=${cwd}` : ""}`,
-                  `Use Niwa MCP \`swarm.post\` (mission="${mission}", unique key, body starting with "@coordinator") to report progress, blockers, and final results (branch name, commit SHA, checks run).`,
-                  `Read board updates via \`swarm.read\` and park via \`swarm.wait\` if waiting on others.`,
+                  ...(p.role === "coordinator" ? [
+                    "You are the mission coordinator. Start now. Do not wait for the owner to join or select a team.",
+                    "Read swarm.status and swarm.plan.get. Turn the goal into verifiable work in swarm.plan.patch.",
+                    "Choose the smallest suitable team. Use swarm.add for workers and independent reviewers, with clear briefs, ownership and acceptance criteria.",
+                    "Use swarm.post to coordinate and publish progress, results and blockers. Use swarm.decision for a required owner decision.",
+                    "Verify deliverables, independent review and evidence. Call swarm.finish with the current planRev, concise owner-facing summary, summaryRef and evidence when the goal is satisfied.",
+                    "When waiting for replies use swarm.wait and end your turn. The board wakes you on a mention.",
+                  ] : [
+                    `Use Niwa MCP \`swarm.post\` (mission="${mission}", unique key, body starting with "@coordinator") to report progress, blockers, and final results (branch name, commit SHA, checks run).`,
+                    "Read board updates via swarm.read and park via swarm.wait if waiting on others.",
+                  ]),
                   "",
                   p.briefText,
                 ].join("\n");
@@ -241,7 +259,8 @@ export default workflow(
                     {
                       session: p.session,
                       operation: p.wakeOp ?? cmd.operationKey,
-                      message: p.message ?? p.body ?? "",
+                      message: p.message ?? p.body ??
+                        `[Niwa Swarm] mission=${mission}: new board messages for you. Read swarm.read now and continue the mission.`,
                     },
                     { key: `${baseKey}-submit` },
                   )) as { handle: { session: string; operation: string; turn?: number } };
@@ -304,12 +323,11 @@ export default workflow(
                       ? { profile: p.to.sessionProfile }
                       : {
                           harness: p.to.harness,
-                          model: p.to.model,
+                          ...(p.to.model === "default" ? {} : { model: p.to.model }),
                           ...(p.to.effort ? { effort: p.to.effort } : {}),
                         }),
                     prompt: "",
                     context: "isolated",
-                    mode: "auto",
                     persistent: true,
                     ...(p.cwd ? { cwd: p.cwd } : {}),
                     ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
@@ -344,7 +362,16 @@ export default workflow(
                 { key: `${baseKey}-ack` },
               );
             } catch (err) {
-              const message = err instanceof Error ? err.message : String(err);
+              let message = err instanceof Error ? err.message : String(err);
+              if (unboundSession) {
+                try {
+                  await niwa.call("session.end", {
+                    session: unboundSession, reason: "Swarm provision binding failed",
+                  }, { key: `${baseKey}-end-unbound` });
+                } catch (cleanupError) {
+                  message += `; closing ${unboundSession} failed: ${String(cleanupError)}`;
+                }
+              }
               await niwa.call(
                 "swarm.ack",
                 {

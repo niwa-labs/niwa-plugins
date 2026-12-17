@@ -32,6 +32,7 @@ export const swarmMissionsTable = sqliteTable(
     nextTick: integer("next_tick"),
     lastActivityAt: integer("last_activity_at").notNull(),
     summaryRef: text("summary_ref"),
+    summary: text("summary"),
     closingReason: text("closing_reason"),
   },
   (t) => [
@@ -94,6 +95,7 @@ export const swarmGenerationsTable = sqliteTable(
     gen: integer("gen").notNull(),
     isCurrent: integer("is_current").notNull().default(1),
     startKey: text("start_key").notNull().unique(),
+    ownsSession: integer("owns_session").notNull().default(1),
     session: text("session").unique(),
     mark: text("mark").unique(),
     model: text("model").notNull(),
@@ -519,6 +521,7 @@ export const swarmCommandsTable = sqliteTable(
     state: text("state").notNull(),
     epoch: integer("epoch").notNull(),
     fence: integer("fence").notNull(),
+    claimBatch: text("claim_batch"),
     due: integer("due").notNull(),
     resultRef: text("result_ref"),
     resultJson: text("result_json"),
@@ -560,6 +563,10 @@ export const swarmLaunchKeysTable = sqliteTable(
     principal: text("principal").notNull(),
     key: text("key").notNull(),
     digest: text("digest").notNull(),
+    authority: text("authority").notNull().default("legacy"),
+    shutdown: text("shutdown", { mode: "json" }).$type<{
+      outcome: "failed" | "cancelled"; reason: string; pausedRun?: string;
+    }>(),
     m: text("m").notNull().unique(),
     state: text("state").notNull(),
   },

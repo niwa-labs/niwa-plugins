@@ -91,12 +91,13 @@ export type SwarmVerb =
   | "artifact.import"
   | "artifact.read"
   | "bind"
+  | "bind-session"
   | "drain"
   | "ack"
   | "checkpoint"
   | "tick";
 
-const INTERNAL_VERBS = new Set<SwarmVerb>(["bind", "drain", "ack", "checkpoint", "tick"]);
+const INTERNAL_VERBS = new Set<SwarmVerb>(["bind", "bind-session", "drain", "ack", "checkpoint", "tick"]);
 
 const EXTERNAL_ALLOWED_VERBS = new Set<SwarmVerb>([
   "list",
@@ -232,7 +233,7 @@ export function resolveSwarmActor(
           .from(swarmRunsTable)
           .where(and(eq(swarmRunsTable.m, mission.id), eq(swarmRunsTable.run, runId)))
           .get();
-        if (runRow !== undefined && (runRow.state === "active" || opts.allowSupervisorUnboundRun)) {
+        if (runRow?.state === "active" && runRow.epoch === mission.epoch) {
           return {
             kind: "supervisor",
             principalId: `run:${runId}`,
@@ -242,7 +243,7 @@ export function resolveSwarmActor(
             epoch: runRow.epoch,
           };
         }
-        if (opts.allowSupervisorUnboundRun && mission.run === null) {
+        if (opts.allowSupervisorUnboundRun) {
           return {
             kind: "supervisor",
             principalId: `run:${runId}`,

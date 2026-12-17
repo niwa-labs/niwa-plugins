@@ -3,11 +3,14 @@ import type { PluginApi } from "@niwa-labs/niwa/plugin";
 import { gitWorktreeCleanup, gitWorktreeGet, gitWorktreeUnpin } from "@niwa-labs/niwa/git/records";
 import type { WorktreeCleanupPolicy, WorktreeCleanupResult } from "@niwa-labs/niwa/git/records";
 import { sessionEnd, sessionInterrupt, sessionOperationCancel } from "@niwa-labs/niwa/sessions/records";
+import { workflowCancel } from "@niwa-labs/niwa/workflow/records";
 import type { SwarmArtifactRegistry } from "./artifacts.ts";
 import { cancelPendingCommandsInTx } from "./commands.ts";
+import { TERMINAL_MISSION_STATES } from "./contracts.ts";
 import type { MissionState } from "./contracts.ts";
 import {
   swarmAssignmentsTable,
+  swarmCommandsTable,
   swarmGenerationsTable,
   swarmMembersTable,
   swarmMissionsTable,
@@ -47,10 +50,10 @@ function isUnregisteredActionError(err: unknown): boolean {
  * Idempotent mission cleanup handler (Section 3.1):
  * 1. Closes admission (`closing`).
  * 2. Cancels pending commands & queued host operations, interrupts active turns, ends every owned physical generation.
- * 3. Releases ONLY this mission's ownership claims (NEVER another mission's!).
+ * 3. Ends every owned session before touching managed worktrees.
  * 4. Cleans managed worktrees via `git.worktree.cleanup` according to policy (`"on-land" | "always" | "keep"`),
  *    NEVER touching `"inherit"` checkouts, and retaining dirty/unlanded/mismatched trees as `dirty-retained`.
- * 5. If any session end or worktree cleanup fails/is uncertain, retains ownership + `closing` state with cleanup debt for retry.
+ * 5. Releases this mission's ownership on success. On uncertainty, retains claims and cleanup debt for retry.
  */
 export async function runMissionCleanup(params: {
   api: PluginApi;
@@ -60,6 +63,7 @@ export async function runMissionCleanup(params: {
   reason: string;
   actorId: string;
   cleanup?: WorktreeCleanupPolicy;
+  pausedRun?: string;
   now: () => number;
 }): Promise<CleanupResult> {
   const { api, artifacts, missionId, targetOutcome, reason, actorId, now } = params;
@@ -70,10 +74,10 @@ export async function runMissionCleanup(params: {
     .from(swarmMissionsTable)
     .where(eq(swarmMissionsTable.id, missionId))
     .get();
-  if (mission === undefined) {
+  if (!mission || TERMINAL_MISSION_STATES.has(mission.state as MissionState)) {
     return {
       mission: missionId,
-      finalState: targetOutcome,
+      finalState: (mission?.state ?? targetOutcome) as CleanupResult["finalState"],
       endedSessions: [],
       releasedClaims: 0,
       removedWorktrees: [],
@@ -134,6 +138,16 @@ export async function runMissionCleanup(params: {
   const unpinnedWorktrees: string[] = [];
   const retainedAssets: string[] = [];
 
+  if (params.pausedRun && mission.run === params.pausedRun) {
+    // Includes a session the host may have opened just before losing its start receipt.
+    // The engine owns those resources even when no generation binding reached Swarm.
+    try {
+      await api.call(workflowCancel, { run: params.pausedRun });
+    } catch (error) {
+      debt.push(`cancel interrupted supervisor ${params.pausedRun}: ${String(error)}`);
+    }
+  }
+
   // Step 2: Cancel queued/running host operations owned by this mission
   const openAssignments = db.client
     .select()
@@ -174,7 +188,7 @@ export async function runMissionCleanup(params: {
     .all();
 
   for (const g of liveGenerations) {
-    if (g.session !== null) {
+    if (g.ownsSession && g.session !== null) {
       try {
         await api.call(sessionInterrupt, { session: g.session });
       } catch {
@@ -195,7 +209,9 @@ export async function runMissionCleanup(params: {
 
     db.transaction((tx) => {
       tx.update(swarmGenerationsTable)
-        .set({ isCurrent: 0, status: "ended", ended: now() })
+        .set({ isCurrent: 0, status: "ended", ended: now(),
+          ...(g.ownsSession ? {} : { session: null, mark: null }),
+        })
         .where(
           and(
             eq(swarmGenerationsTable.m, missionId),
@@ -207,17 +223,10 @@ export async function runMissionCleanup(params: {
     });
   }
 
-  // Step 4: Release ONLY this mission's ownership claims
-  const releasedClaims = db.transaction((tx) =>
-    releaseOwnershipClaimsInTx({
-      tx,
-      missionId,
-      actorId,
-      now: now(),
-    }),
-  );
-
-  // Step 5: Clean managed worktrees using shared git.worktree.cleanup policy; NEVER remove inherit checkouts!
+  // An unconfirmed session end leaves a possible writer. Keep its ownership and checkout
+  // intact until a subsequent cleanup can verify that the writer is gone.
+  const sessionsEnded = debt.length === 0;
+  // Step 4: Clean managed worktrees using shared git.worktree.cleanup policy; NEVER remove inherit checkouts!
   const workspaces = db.client
     .select()
     .from(swarmWorkspacesTable)
@@ -236,7 +245,7 @@ export async function runMissionCleanup(params: {
   const cleanupActionRegistered =
     typeof api.actionMeta === "function" ? api.actionMeta(gitWorktreeCleanup.name) !== undefined : true;
 
-  for (const ws of workspaces) {
+  for (const ws of sessionsEnded ? workspaces : []) {
     if (ws.mode === "inherit") {
       // NEVER remove the original checkout (Section 3.4)
       retainedAssets.push(`workspace:${ws.id} (inherit checkout preserved)`);
@@ -319,7 +328,7 @@ export async function runMissionCleanup(params: {
     }
   }
 
-  // Step 6: Transition to terminal state ONLY if zero cleanup debt!
+  // Step 5: Retain ownership on debt. Release claims atomically with the terminal receipt.
   if (debt.length > 0) {
     db.transaction((tx) => {
       tx.update(swarmMissionsTable)
@@ -331,7 +340,7 @@ export async function runMissionCleanup(params: {
       mission: missionId,
       finalState: "closing",
       endedSessions,
-      releasedClaims,
+      releasedClaims: 0,
       removedWorktrees,
       unpinnedWorktrees,
       retainedAssets,
@@ -339,6 +348,7 @@ export async function runMissionCleanup(params: {
     };
   }
 
+  let releasedClaims = 0;
   db.transaction((tx) => {
     const cur = tx
       .select()
@@ -346,8 +356,15 @@ export async function runMissionCleanup(params: {
       .where(eq(swarmMissionsTable.id, missionId))
       .get()!;
     const prevState = cur.state as MissionState;
-    const nextRev = cur.rev + 1;
+    if (TERMINAL_MISSION_STATES.has(prevState)) return;
     const at = now();
+    releasedClaims = releaseOwnershipClaimsInTx({ tx, missionId, actorId, now: at });
+    const nextRev = cur.rev + 1;
+
+    // A non-repeatable interrupted startup has no future ACK. A late ACK from an already
+    // running operation may observe cancellation but must never recreate a closed generation.
+    tx.update(swarmCommandsTable).set({ state: "cancelled", reason: "Mission closed" })
+      .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.state, "claimed"))).run();
 
     // Mark surviving non-killed members as stopped
     tx.update(swarmMembersTable)
@@ -419,7 +436,7 @@ export async function runMissionCleanup(params: {
         epoch: cur.epoch,
         sections: ["overview", "roster"],
         entityIds: [missionId],
-        actionable: false,
+        actionable: true,
       },
     );
 

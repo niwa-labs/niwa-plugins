@@ -474,4 +474,17 @@ CREATE TABLE IF NOT EXISTS swarm_outbox (
 CREATE INDEX IF NOT EXISTS swarm_outbox_pending_idx ON swarm_outbox (sent_at, id);
 `,
   },
+  {
+    version: 2,
+    name: "swarm_launch_authority_and_coordinator_lifecycle",
+    sql: `
+ALTER TABLE swarm_missions ADD COLUMN summary TEXT;
+ALTER TABLE swarm_commands ADD COLUMN claim_batch TEXT;
+ALTER TABLE swarm_generations ADD COLUMN owns_session INTEGER NOT NULL DEFAULT 1 CHECK (owns_session IN (0, 1));
+ALTER TABLE swarm_launch_keys ADD COLUMN authority TEXT NOT NULL DEFAULT 'legacy';
+ALTER TABLE swarm_launch_keys ADD COLUMN shutdown TEXT CHECK (shutdown IS NULL OR json_valid(shutdown));
+CREATE INDEX IF NOT EXISTS swarm_launch_keys_shutdown_idx ON swarm_launch_keys (m) WHERE shutdown IS NOT NULL;
+CREATE INDEX IF NOT EXISTS swarm_launch_keys_state_idx ON swarm_launch_keys (state, m);
+`,
+  },
 ];

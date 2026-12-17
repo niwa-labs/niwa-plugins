@@ -35,6 +35,7 @@ function scriptGlobals(): ScriptGlobals {
 export interface StartMissionOptions {
   readonly rootPin: RootPin;
   readonly profile: string;
+  readonly autoStartCoordinator?: boolean;
   readonly goal?: GoalInput;
   readonly goalRef?: string;
   readonly policyRev?: number;
@@ -44,7 +45,7 @@ export interface StartMissionOptions {
 export interface StartMissionResult {
   readonly mission: string;
   readonly run?: string;
-  readonly state?: "creating";
+  readonly state?: "creating" | "manual";
   readonly rev: number;
   readonly open_board: string;
 }
@@ -60,6 +61,7 @@ export async function startMission(
     {
       rootPin: opts.rootPin,
       profile: opts.profile,
+      ...(opts.autoStartCoordinator === undefined ? {} : { autoStartCoordinator: opts.autoStartCoordinator }),
       ...(opts.goal === undefined ? {} : { goal: opts.goal }),
       ...(opts.goalRef === undefined ? {} : { goalRef: opts.goalRef }),
       ...(opts.policyRev === undefined ? {} : { policyRev: opts.policyRev }),
@@ -97,7 +99,7 @@ export async function awaitMission(
     return { outcome: initial.state, retainedAssets: [] };
   }
   const waited = await api.wait(
-    { types: [SwarmClosed], filter: { mission: opts.mission } },
+    { types: [SwarmClosed], filter: { mission: opts.mission }, from: 0 },
     {
       ...(opts.timeout === undefined ? {} : { timeout: opts.timeout }),
       label: `${key}-wait`,

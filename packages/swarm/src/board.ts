@@ -310,6 +310,7 @@ export function makePostInTx(params: {
 
   // Validate replyTo exists in SAME mission and is readable by caller
   let rootSeq: number | null = null;
+  let replyAuthor: string | undefined;
   if (params.replyTo !== undefined) {
     const parentPost = tx
       .select()
@@ -332,6 +333,7 @@ export function makePostInTx(params: {
       .where(and(eq(swarmConversationTable.m, missionId), eq(swarmConversationTable.seq, params.replyTo)))
       .get();
     rootSeq = parentConv?.rootSeq ?? params.replyTo;
+    if (parentPost.authorKind === "member") replyAuthor = parentPost.author;
   }
 
   // Load mission members, groups, channels for token resolution
@@ -534,6 +536,12 @@ export function makePostInTx(params: {
         m.role === "narrator" ||
         channelSubs.has(m.name);
       if (!seesChannel) continue;
+      // A reply addresses its immediate author. It neither grants cross-channel
+      // access nor wakes everyone who ever took part in the thread.
+      if (m.name === replyAuthor) {
+        recipients.set(m.name, "reply");
+        continue;
+      }
       const policy = JSON.parse(m.policy) as { waitMode?: "mentions" | "all" };
       if (policy.waitMode === "all") {
         recipients.set(m.name, `channel:${channel}`);

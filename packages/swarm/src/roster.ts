@@ -933,6 +933,9 @@ export function requestModelSwitchInTx(params: {
       ),
     )
     .get();
+  if (currentGen?.ownsSession === 0) {
+    throw new SwarmDeniedError("attached-session", "An attached coordinator cannot be replaced by Swarm");
+  }
   const memberWorkspace = tx
     .select()
     .from(swarmWorkspacesTable)
@@ -957,7 +960,7 @@ export function requestModelSwitchInTx(params: {
       fromGen: member.gen,
       toGen: nextGen,
       startKey: nextStartKey,
-      ...(currentGen?.session ? { oldSession: currentGen.session } : {}),
+      ...(currentGen?.ownsSession && currentGen.session ? { oldSession: currentGen.session } : {}),
       ...(memberWorkspace?.pathRef ? { cwd: memberWorkspace.pathRef } : {}),
       visibleActions: visibleActionsForRole(member.role as MemberRole),
       to,

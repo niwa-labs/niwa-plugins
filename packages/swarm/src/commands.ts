@@ -184,6 +184,7 @@ export function claimCommandsInTx(params: {
   missionId: string;
   epoch: number;
   limit: number;
+  batch?: string;
   now: number;
 }): { commands: SupervisorCommand[]; more: boolean } {
   const { tx, missionId, epoch, limit, now } = params;
@@ -195,6 +196,22 @@ export function claimCommandsInTx(params: {
     .from(swarmCommandsTable)
     .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.state, "claimed")))
     .all();
+
+  const command = (row: typeof swarmCommandsTable.$inferSelect, fence: number): SupervisorCommand => ({
+    id: row.id,
+    kind: row.kind,
+    member: row.member,
+    gen: row.gen,
+    fence,
+    payload: JSON.parse(row.payloadJson) as Record<string, unknown>,
+    operationKey: `${missionId}:${row.id}:g${row.gen ?? 0}:${row.kind}`,
+  });
+  // A crash between committing a drain and persisting its workflow step must not strand the
+  // coordinator. Only a retry of the original drain may see the same in-flight claims and fences.
+  if (params.batch) {
+    const replay = activeClaimed.filter((row) => row.epoch === epoch && row.claimBatch === params.batch);
+    if (replay.length) return { commands: replay.map((row) => command(row, row.fence)), more: false };
+  }
 
   const busyMembers = new Set<string>();
   const staleClaims: (typeof swarmCommandsTable.$inferSelect)[] = [];
@@ -229,22 +246,12 @@ export function claimCommandsInTx(params: {
     }
     const nextFence = row.fence + 1;
     tx.update(swarmCommandsTable)
-      .set({ state: "claimed", epoch, fence: nextFence })
+      .set({ state: "claimed", epoch, fence: nextFence, claimBatch: params.batch ?? null })
       .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, row.id)))
       .run();
 
     if (row.member !== null) busyMembers.add(row.member);
-    const payload = JSON.parse(row.payloadJson) as Record<string, unknown>;
-    const operationKey = `${missionId}:${row.id}:g${row.gen ?? 0}:${row.kind}`;
-    claimed.push({
-      id: row.id,
-      kind: row.kind,
-      member: row.member,
-      gen: row.gen,
-      fence: nextFence,
-      payload,
-      operationKey,
-    });
+    claimed.push(command(row, nextFence));
   }
 
   return { commands: claimed, more };

@@ -238,6 +238,34 @@ describe("Swarm board parser, channels, cursors, and member end-turn wait", () =
     }
   });
 
+  test("reply without a mention wakes only the parent author, once, and remains readable to the team", async () => {
+    const { host, home, mission } = await setupMission();
+    const bind = async (name: string) => {
+      await host.call(swarmAdd, {mission, name, key:"add-" + name, brief:"Check the change"});
+      const member = host.db.client.select().from(swarmMembersTable).where(eq(swarmMembersTable.name, name)).get()!;
+      host.db.client.update(swarmGenerationsTable).set({mark:name+"-1",session:"s-"+name,status:"bound"})
+        .where(eq(swarmGenerationsTable.member, member.id)).run();
+      return openMemberClient(host, home.path, name+"-1");
+    };
+    try {
+      const alice = await bind("alice");
+      const bob = await bind("bob");
+      try {
+        const first = await alice.call(swarmPost, { key:"ask", body:"Can you confirm the parser behavior?" });
+        const reply = {mission, key:"answer", body:"Confirmed by the integration test.", replyTo:first.seq};
+        const posted = await host.call(swarmPost, reply);
+        expect(posted.rootSeq).toBe(first.seq);
+        expect((await host.call(swarmPost,reply)).seq).toBe(posted.seq);
+        const waiting = await alice.call(swarmWait,{since:first.seq,mentions_only:true});
+        expect(waiting).toMatchObject({parked:false});
+        if ("parked" in waiting && !waiting.parked) expect(waiting.items.map(item => item.seq)).toEqual([posted.seq]);
+        expect(await bob.call(swarmWait,{since:first.seq,mentions_only:true})).toMatchObject({parked:true});
+        const read = await bob.call(swarmRead,{seqs:[posted.seq]});
+        expect("items" in read && read.items.map(p=>p.seq)).toEqual([posted.seq]);
+      } finally { await alice.close(); await bob.close(); }
+    } finally { await host.close(); await home.cleanup(); }
+  });
+
   test("sparse #seq lookup never acknowledges unseen lower posts, and member swarm.wait parks end-turn", async () => {
     const ctx = await setupMission();
     try {

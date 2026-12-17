@@ -1,13 +1,13 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { and, asc, desc, eq, gt, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { action } from "@niwa-labs/niwa/core";
 import type { Action, ActionContext, Caller, StoredRecord } from "@niwa-labs/niwa/core";
 import { gitRootResolve } from "@niwa-labs/niwa/git/records";
 import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
-import { harnessList } from "@niwa-labs/niwa/sessions/records";
+import { harnessList, SessionTurnSettled } from "@niwa-labs/niwa/sessions/records";
 import { workflowStart } from "@niwa-labs/niwa/workflow/records";
 
 import { authorizeVerb, ensureMissionExists, resolveSwarmActor } from "./acl.ts";
@@ -21,6 +21,7 @@ import {
   swarmArtifactImport,
   swarmArtifactRead,
   swarmBind,
+  swarmBindSession,
   swarmBuild,
   swarmCancel,
   swarmCapture,
@@ -88,7 +89,6 @@ import {
   SwarmDeniedError,
   SwarmDomainError,
   TERMINAL_MISSION_STATES,
-  openBoardPath,
 } from "./contracts.ts";
 import type {
   CatalogModel,
@@ -130,6 +130,10 @@ import { canonicalDigest, grantExternalAccess, revokeExternalAccess } from "./ex
 import { ExternalWaitTracker, executeExternalWait } from "./external-wait.ts";
 import { applyPlanPatchInTx, checkFinishGates, getPlanView, reportWorkInTx } from "./graph.ts";
 import { computeMetricsSnapshot } from "./metrics.ts";
+import { callerRun, checkDevStartMission, checkDevStartRoot, devStartActor, supervisorCanBind } from "./launch-policy.ts";
+import type { DevStartPolicy } from "./launch-policy.ts";
+import { bindProvisionInTx, currentSession } from "./session-binding.ts";
+import { SupervisorLaunches, autonomousModel } from "./supervisor-launch.ts";
 import { SWARM_MIGRATIONS } from "./migrations.ts";
 import {
   buildMissionRow,
@@ -150,6 +154,7 @@ import {
   SwarmCheckpointed,
   SwarmCreated,
   SwarmDecisionChanged,
+  SwarmGenerationBound,
   SwarmStateChanged,
 } from "./records.ts";
 import {
@@ -163,6 +168,7 @@ import {
   requestKillInTx,
   requestModelSwitchInTx,
   resolveApprovedModel,
+  visibleActionsForRole,
 } from "./roster.ts";
 import type { MissionPolicy } from "./roster.ts";
 import { captureDirectoryManifest, createWorkspaceInTx } from "./workspace.ts";
@@ -208,7 +214,13 @@ export interface PresetDefinition extends PresetView {
   readonly policy: Partial<MissionPolicy>;
 }
 
+export type { DevStartPolicy } from "./launch-policy.ts";
+
 export interface SwarmOptions {
+  /** Permit only the installed dev/start workflow to start and observe its own scoped missions. */
+  readonly devStart?: DevStartPolicy;
+  /** Optional direct attachment for an authenticated host session in an allowed checkout. */
+  readonly currentCoordinator?: DevStartPolicy;
   /** Approved presets exposed by `swarm.presets`, `swarm.preflight`, and `swarm.launch`. */
   readonly presets?: readonly PresetDefinition[];
   /** Approved host build profiles for mandatory 3A `swarm.build` execution. */
@@ -361,6 +373,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
       let clock: () => number = Date.now;
       const now = () => clock();
 
+      const automaticSupervisor = options.autoStartSupervisor !== false && options.registerBuiltinWorkflow !== false;
+      const launches = new SupervisorLaunches(api, artifacts, now, automaticSupervisor);
+
       const surface = createSwarmSurface({ db: api.db, now });
       for (const source of surface.sources) {
         api.offer(SURFACE_SOURCE, source);
@@ -375,16 +390,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         artifacts,
         now,
         sessionIndex,
-        onTerminalLineage(missionId, reason) {
-          void runMissionCleanup({
-            api,
-            artifacts,
-            missionId,
-            targetOutcome: "cancelled",
-            reason,
-            actorId: "handler:swarm/cleanup",
-            now,
-          }).catch(() => {});
+        onTerminalLineage(missionId, reason, outcome, pausedRun) {
+          void launches.close(missionId, { outcome, reason, pausedRun })
+            .catch((error) => console.error(`[swarm] cleanup ${missionId}:`, error));
         },
       });
 
@@ -410,7 +418,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
 
       const loadCatalog = async (ctx: ActionContext): Promise<CatalogModel[]> => {
         if (options.catalog !== undefined) return [...options.catalog];
-        try {
+        if (api.actionMeta(harnessList.name)) {
           const listed = await ctx.step(harnessList, { limit: 100 });
           if (listed.items.length > 0) {
             const fromHost: CatalogModel[] = listed.items.map((h) => ({
@@ -428,10 +436,25 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             const hasDefault = fromHost.some((c) => c.harness === "default" && c.model === "default");
             return hasDefault ? fromHost : [...fromHost, ...DEFAULT_CATALOG];
           }
-        } catch {
-          // Fallback to static default catalog when harness.list is absent in unit tests
         }
         return [...DEFAULT_CATALOG];
+      };
+
+      const launchActor = (
+        ctx: ActionContext,
+        verb: "preflight" | "launch",
+        input: { rootPin: RootPin; profile?: string; autoStartCoordinator?: boolean; cleanup?: string },
+      ): { actor: SwarmActor; delegated?: DevStartPolicy } => {
+        const delegated = devStartActor(api, options.devStart, ctx.caller);
+        if (delegated && options.devStart) {
+          if (!input.autoStartCoordinator || input.cleanup !== undefined) {
+            throw new SwarmDeniedError("dev-start-policy", "Access denied");
+          }
+          checkDevStartRoot(options.devStart, input.rootPin, input.profile ?? "standard");
+          return { actor: delegated, delegated: options.devStart };
+        }
+        const { actor } = resolveAndAuthorize(ctx, verb);
+        return { actor };
       };
 
       const resolveAndAuthorize = (
@@ -440,6 +463,13 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         opts?: { mission?: string; channel?: string; allowSupervisorUnboundRun?: boolean },
       ): { db: PluginDb; actor: SwarmActor; missionId: string } => {
         const db = requireDb(api);
+        if (options.devStart && opts?.mission && (verb === "status" || verb === "cancel")) {
+          const delegated = devStartActor(api, options.devStart, ctx.caller);
+          if (delegated) {
+            checkDevStartMission(api, options.devStart, delegated.principalId, opts.mission);
+            return { db, actor: delegated, missionId: opts.mission };
+          }
+        }
         const actor = resolveSwarmActor(db, ctx.caller, {
           mission: opts?.mission,
           allowSupervisorUnboundRun: opts?.allowSupervisorUnboundRun,
@@ -468,14 +498,19 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           waitBus.handleCommittedRecords(records, waitBusContext);
         });
         journalTracker.sync(api.journal?.());
-        void projector.replayMissed().catch(() => {});
-        return () => {
+        let stopped = false;
+        const replay = projector.replayMissed().then(() => launches.reconcile(() => stopped))
+          .catch((error) => console.error("[swarm] startup reconciliation:", error));
+        return async () => {
+          stopped = true;
+          await replay;
           unsub();
+          await launches.drainCleanup();
           waitBus.shutdown();
         };
       });
 
-      // --- Register all 44 Swarm actions ---
+      // --- Register Swarm actions ---
       const actions: Action<any, any>[] = [
         // 1. swarm.presets
         action(swarmPresets, {
@@ -497,13 +532,27 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           effect: "read",
           recovery: "repeat",
           async run(input, ctx) {
-            resolveAndAuthorize(ctx, "preflight");
+            const { delegated } = launchActor(ctx, "preflight", input);
             const resolved = await resolveRootPin(input.rootPin, ctx);
+            if (delegated) checkDevStartRoot(delegated, input.rootPin, input.profile ?? "standard", resolved);
             const models = await loadCatalog(ctx);
             const preset = presetsById.get(input.profile ?? "standard");
             const risks: string[] = [];
             const blocking: string[] = [];
 
+            if (input.devStartRoot !== undefined) {
+              const policy = options.devStart;
+              if (!policy || input.devStartRoot !== realpathSync(resolved.local)) {
+                blocking.push("DevStart is not enabled for this checkout");
+              } else {
+                try {
+                  checkDevStartRoot(policy, input.rootPin, input.profile ?? "standard", resolved);
+                } catch (error) {
+                  if (!(error instanceof SwarmDeniedError)) throw error;
+                  blocking.push("DevStart is not authorized for this root and profile");
+                }
+              }
+            }
             if (preset === undefined) {
               blocking.push(`Unknown preset "${input.profile}"`);
             }
@@ -533,12 +582,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             // Same approved-catalog gate as `swarm.launch`: the preset coordinator model must be approved.
             if (preset !== undefined) {
               try {
-                resolveApprovedModel(
-                  models,
-                  preset.coordinatorModel ??
-                    preset.policy.coordinatorModel ??
-                    DEFAULT_MISSION_POLICY.coordinatorModel,
-                );
+                const requested = preset.coordinatorModel ?? preset.policy.coordinatorModel ?? DEFAULT_MISSION_POLICY.coordinatorModel;
+                if (input.autoStartCoordinator) await autonomousModel(api, models, requested, automaticSupervisor);
+                else resolveApprovedModel(models, requested);
               } catch (err) {
                 blocking.push(err instanceof Error ? err.message : String(err));
               }
@@ -553,7 +599,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 base: resolved.base,
                 dirtyCount,
               },
-              grants: [
+              grants: delegated ? ["swarm.preflight", "swarm.launch", "swarm.status", "swarm.cancel"] : [
                 "session.start",
                 "session.turn-submit",
                 "git.root.resolve",
@@ -576,10 +622,30 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           effect: "write",
           recovery: "repeat-with-key",
           async run(input, ctx) {
-            const { db, actor } = resolveAndAuthorize(ctx, "launch");
+            const db = requireDb(api);
+            const attached = input.coordinator === "current" ? currentSession(api.journal?.(), ctx.caller) : undefined;
+            const member = attached && resolveSwarmActor(db, ctx.caller);
+            // Once attached, the same principal may replay only the exact launch that attached it.
+            const { actor, delegated } = member?.kind === "member"
+              ? { actor: member, delegated: undefined }
+              : member && options.currentCoordinator
+                ? { actor: member, delegated: options.currentCoordinator }
+                : launchActor(ctx, "launch", input);
+            if (input.autoStartCoordinator && !delegated && actor.kind !== "owner") {
+              throw new SwarmDeniedError("coordinator-launch-denied", "Access denied");
+            }
+            if (input.cleanup === "always" && actor.kind !== "owner") {
+              throw new SwarmDeniedError("owner-cleanup-only", "Force-removing worktrees requires owner authority");
+            }
+            if (attached && delegated) {
+              checkDevStartRoot(delegated, input.rootPin, input.profile);
+              if (input.cleanup || !attached.cwd) throw new SwarmDeniedError("session-scope", "Access denied");
+            }
             const digest = canonicalDigest({
               rootPin: input.rootPin,
               profile: input.profile,
+              ...(input.autoStartCoordinator ? { autoStartCoordinator: true } : {}),
+              ...(attached ? { coordinator: "current" } : {}),
               goal: input.goal ?? null,
               goalRef: input.goalRef ?? null,
               policyRev: input.policyRev ?? null,
@@ -588,17 +654,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             });
 
             // Idempotency deduplication by (principal, key) BEFORE any side effects
-            const existingKey = db.client
-              .select()
-              .from(swarmLaunchKeysTable)
-              .where(
-                and(
-                  eq(swarmLaunchKeysTable.principal, actor.principalId),
-                  eq(swarmLaunchKeysTable.key, input.key),
-                ),
-              )
-              .get();
-            if (existingKey !== undefined) {
+            const getReservation = () => db.client.select().from(swarmLaunchKeysTable)
+              .where(and(eq(swarmLaunchKeysTable.principal, actor.principalId), eq(swarmLaunchKeysTable.key, input.key))).get();
+            const resume = (existingKey: typeof swarmLaunchKeysTable.$inferSelect) => {
               if (existingKey.digest !== digest) {
                 throw new SwarmDomainError({
                   status: "conflict",
@@ -606,29 +664,14 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   message: `Launch key "${input.key}" was already used with different parameters`,
                 });
               }
-              const existingMission = db.client
-                .select()
-                .from(swarmMissionsTable)
-                .where(eq(swarmMissionsTable.id, existingKey.m))
-                .get();
-              if (existingMission !== undefined) {
-                const open_board = openBoardPath(existingMission.id);
-                if (existingMission.run !== null) {
-                  return {
-                    mission: existingMission.id,
-                    run: existingMission.run,
-                    rev: existingMission.rev,
-                    open_board,
-                  };
-                }
-                return {
-                  state: "creating" as const,
-                  mission: existingMission.id,
-                  rev: existingMission.rev,
-                  open_board,
-                };
-              }
+              if (delegated && !attached) checkDevStartMission(api, delegated, actor.principalId, existingKey.m);
+              return launches.result(existingKey);
+            };
+            const existingKey = getReservation();
+            if (member?.kind === "member" && (member.role !== "coordinator" || member.mission !== existingKey?.m)) {
+              throw new SwarmDeniedError("member-launch-denied", "Access denied");
             }
+            if (existingKey) return resume(existingKey);
 
             const preset = presetsById.get(input.profile);
             if (preset === undefined) {
@@ -653,6 +696,10 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             }
 
             const resolvedRoot = await resolveRootPin(input.rootPin, ctx);
+            if (delegated) checkDevStartRoot(delegated, input.rootPin, input.profile, resolvedRoot);
+            if (attached && (!attached.cwd || realpathSync(attached.cwd) !== realpathSync(resolvedRoot.local))) {
+              throw new SwarmDeniedError("coordinator-cwd", "Coordinator session must be in the pinned checkout");
+            }
             const at = now();
 
             // Resolve goal from inline goal, goalRef artifact, or preset defaultGoal
@@ -680,7 +727,20 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             };
             // Same approved-catalog gate as swarm.add / swarm.model; fails before any side effect.
             const launchCatalog = await loadCatalog(ctx);
-            const coordinatorModel = resolveApprovedModel(launchCatalog, basePolicy.coordinatorModel);
+            const coordinatorModel = input.autoStartCoordinator
+              ? await autonomousModel(api, launchCatalog, basePolicy.coordinatorModel, automaticSupervisor)
+              : resolveApprovedModel(launchCatalog, basePolicy.coordinatorModel);
+            // The async root, artifact and catalog lookups can overlap another identical caller.
+            // From this second lookup through the reservation transaction there is no await.
+            if (attached && currentSession(api.journal?.(), ctx.caller).mark !== attached.mark) {
+              throw new SwarmDeniedError("expired-session", "Access denied");
+            }
+            if (delegated && !attached &&
+                devStartActor(api, options.devStart, ctx.caller)?.principalId !== actor.principalId) {
+              throw new SwarmDeniedError("expired-dev-start", "Access denied");
+            }
+            const concurrent = getReservation();
+            if (concurrent) return resume(concurrent);
             const policy: MissionPolicy = {
               ...basePolicy,
               coordinatorModel,
@@ -757,7 +817,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   key: input.key,
                   digest,
                   m: missionId,
-                  state: "reserved",
+                  authority: attached ? "attached" : delegated ? "dev/start" : actor.kind,
+                  state: automaticSupervisor && api.actionMeta(workflowStart.name) ? "starting" : "manual",
                 })
                 .run();
 
@@ -805,7 +866,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   groupId: null,
                   model: JSON.stringify(policy.coordinatorModel),
                   gen: 1,
-                  state: "waiting",
+                  state: input.autoStartCoordinator ? "provisioning" : attached ? "working" : "waiting",
                   workspace: "ws_root",
                   policy: JSON.stringify({ ownedPaths: [], waitMode: "mentions", waitSince: 0, waitingOn: [] }),
                   wait: null,
@@ -823,14 +884,15 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   gen: 1,
                   isCurrent: 1,
                   startKey: coordStartKey,
-                  session: null,
-                  mark: null,
+                  ownsSession: attached ? 0 : 1,
+                  session: attached?.session ?? null,
+                  mark: attached?.mark ?? null,
                   model: JSON.stringify(policy.coordinatorModel),
-                  status: "reserved",
-                  handoffMode: null,
+                  status: attached ? "bound" : "reserved",
+                  handoffMode: attached ? "native" : null,
                   bundleRef: null,
                   previous: null,
-                  launched: null,
+                  launched: attached ? at : null,
                   ended: null,
                 })
                 .run();
@@ -906,6 +968,27 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 },
               );
 
+              if (attached) {
+                tx.emit(SwarmGenerationBound, {
+                  v: 1, mission: missionId, rev: 1, at, actorId: actor.principalId, epoch: 1,
+                  member: "coordinator", gen: 1, session: attached.session, model: coordinatorModel,
+                });
+              }
+              if (input.autoStartCoordinator) {
+                enqueueCommandInTx({
+                  tx, artifacts, missionId,
+                  actor: { kind: "internal", principalId: "handler:swarm/startup", badge: "system" },
+                  key: "coordinator:g1", kind: "provision", member: "coordinator", gen: 1,
+                  payload: {
+                    memberId: coordId, memberName: "coordinator", role: "coordinator", model: coordinatorModel,
+                    workspaceId: "ws_root", workspaceMode: "inherit", cwd: resolvedRoot.local,
+                    visibleActions: visibleActionsForRole("coordinator"), startKey: coordStartKey,
+                    briefText: [finalGoal.title, finalGoal.line, finalGoal.details]
+                      .filter((part, index, parts) => part && parts.indexOf(part) === index).join("\n"),
+                  },
+                  now: at,
+                });
+              }
               emitMissionRollupInTx({
                 tx,
                 db,
@@ -915,54 +998,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               });
             });
 
-            // Start or bind supervisor run
-            let runId = `run_${missionId}_e1`;
-            if (options.autoStartSupervisor !== false && api.actionMeta(workflowStart.name) !== undefined) {
-              try {
-                const started = await ctx.step(workflowStart, {
-                  file: fileURLToPath(new URL("./workflows/swarm-supervisor.ts", import.meta.url)),
-                  args: {
-                    mission: missionId,
-                    epoch: 1,
-                    rootPin: input.rootPin,
-                    profileId: preset.id,
-                    policyHash,
-                  },
-                  label: `swarm ${missionId}`,
-                  directory: resolvedRoot.local,
-                });
-                runId = String(started.run);
-              } catch (err) {
-                console.error(`[swarm] failed to start supervisor for ${missionId}:`, err instanceof Error ? err.message : String(err));
-              }
-            }
-
-            db.transaction((tx) => {
-              tx.update(swarmMissionsTable)
-                .set({ run: runId })
-                .where(eq(swarmMissionsTable.id, missionId))
-                .run();
-              tx.insert(swarmRunsTable)
-                .values({ m: missionId, epoch: 1, run: runId, prior: null, checkpoint: null, state: "active" })
-                .onConflictDoNothing()
-                .run();
-              tx.update(swarmLaunchKeysTable)
-                .set({ state: "bound" })
-                .where(
-                  and(
-                    eq(swarmLaunchKeysTable.principal, actor.principalId),
-                    eq(swarmLaunchKeysTable.key, input.key),
-                  ),
-                )
-                .run();
-            });
-
-            return {
-              mission: missionId,
-              run: runId,
-              rev: 1,
-              open_board: openBoardPath(missionId),
-            };
+            return launches.result(getReservation()!, true);
           },
         }),
 
@@ -1191,6 +1227,12 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           recovery: "repeat-with-key",
           async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "cancel", { mission: input.mission });
+            if (input.cleanup === "always" && actor.kind !== "owner") {
+              throw new SwarmDeniedError("owner-cleanup-only", "Force-removing worktrees requires owner authority");
+            }
+            if (input.cleanup && devStartActor(api, options.devStart, ctx.caller)) {
+              throw new SwarmDeniedError("dev-start-cleanup", "Access denied");
+            }
             const ack = db.transaction((tx) =>
               enqueueCommandInTx({
                 tx,
@@ -1366,6 +1408,10 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             return {
               ...row,
               run: mission.run,
+              ...(mission.summaryRef ? { summaryRef: mission.summaryRef } : {}),
+              ...(mission.state === "completed" && mission.summary ? { summary: mission.summary } : {}),
+              ...((mission.state === "failed" || mission.state === "cancelled") && mission.closingReason
+                ? { summary: mission.closingReason.slice(0, 4000) } : {}),
               boardSeq: mission.boardSeq,
               roster: {
                 items: slice.map((m) => buildMemberView(db, missionId, m)),
@@ -2029,6 +2075,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               mission: input.mission,
             });
             const mission = ensureMissionExists(db, missionId);
+            if (input.cleanup === "always" && actor.kind !== "owner") {
+              throw new SwarmDeniedError("owner-cleanup-only", "Force-removing worktrees requires owner authority");
+            }
             if (mission.planRev !== input.planRev) {
               throw new SwarmDomainError({
                 status: "conflict",
@@ -2048,11 +2097,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             }
 
             const ack = db.transaction((tx) => {
-              tx.update(swarmMissionsTable)
-                .set({ summaryRef: input.summaryRef })
-                .where(eq(swarmMissionsTable.id, missionId))
-                .run();
-              return enqueueCommandInTx({
+              const command = enqueueCommandInTx({
                 tx,
                 artifacts,
                 missionId,
@@ -2062,6 +2107,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 kind: "finish",
                 payload: {
                   summaryRef: input.summaryRef,
+                  ...(input.summary ? { summary: input.summary } : {}),
                   evidence: input.evidence,
                   planRev: input.planRev,
                   ...(input.cleanup === undefined ? {} : { cleanup: input.cleanup }),
@@ -2070,6 +2116,15 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 sections: ["overview"],
                 entityIds: [missionId],
               });
+              if (!command.duplicate) {
+                if (mission.state !== "running" && mission.state !== "draining") {
+                  throw new SwarmDomainError({ status: "conflict", code: "mission-inactive", message: "Mission cannot be finished" });
+                }
+                tx.update(swarmMissionsTable)
+                  .set({ summaryRef: input.summaryRef, summary: input.summary ?? null })
+                  .where(eq(swarmMissionsTable.id, missionId)).run();
+              }
+              return command;
             });
 
             let removedWorktrees: string[] | undefined;
@@ -2408,9 +2463,13 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           effect: "record",
           recovery: "repeat",
           run(input, ctx) {
+            const caller = callerRun(ctx.caller);
+            if (caller && (input.run !== undefined || !supervisorCanBind(api, caller, input.mission, input.epoch))) {
+              throw new SwarmDeniedError("supervisor-run-denied", "Access denied");
+            }
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "bind", {
               mission: input.mission,
-              allowSupervisorUnboundRun: true,
+              allowSupervisorUnboundRun: caller !== undefined,
             });
             return db.transaction((tx) => {
               const m = tx
@@ -2434,8 +2493,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   currentRev: m.rev,
                 });
               }
-              const runId =
-                input.run ?? (actor.kind === "supervisor" ? actor.runId : (m.run ?? `run_${missionId}_e${input.epoch}`));
+              const runId = actor.kind === "supervisor" ? actor.runId : input.run ?? m.run;
+              if (!runId) throw new SwarmDeniedError("supervisor-required", "A supervisor run is required");
               const prior = m.run !== null && m.run !== runId ? m.run : undefined;
               const nextRev = m.rev + 1;
               const at = now();
@@ -2476,6 +2535,18 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 state: m.state as MissionState,
               };
             });
+          },
+        }),
+
+        action(swarmBindSession, {
+          effect: "record",
+          recovery: "repeat",
+          run(input, ctx) {
+            const { db, actor } = resolveAndAuthorize(ctx, "bind-session", { mission: input.mission });
+            db.transaction((tx) => bindProvisionInTx(
+              tx, api.journal?.(), actor.principalId, callerRun(ctx.caller), input, now(),
+            ));
+            return { bound: true as const };
           },
         }),
 
@@ -2522,6 +2593,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                       missionId,
                       epoch: input.epoch,
                       limit: input.limit ?? 8,
+                      batch: input.batch,
                       now: at,
                     });
 
@@ -2565,15 +2637,31 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmAck, {
           effect: "record",
           recovery: "repeat",
-          run(input, ctx) {
+          async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "ack", { mission: input.mission });
-            return db.transaction((tx) => {
+            let failure: string | undefined;
+            const response = db.transaction((tx) => {
               const cmd = tx
                 .select()
                 .from(swarmCommandsTable)
                 .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, input.id)))
                 .get();
 
+              const mission = ensureMissionExists(db, missionId);
+              if (cmd?.state === "cancelled" && cmd.fence === input.fence && cmd.epoch === input.epoch &&
+                  TERMINAL_MISSION_STATES.has(mission.state as MissionState)) {
+                return { mission: missionId, rev: mission.rev, state: "cancelled" as const };
+              }
+              if (cmd && cmd.fence === input.fence && cmd.epoch === input.epoch &&
+                  cmd.state === (input.status ?? "acknowledged")) {
+                if (cmd.kind === "provision" && cmd.member === "coordinator" && cmd.state === "failed") {
+                  failure = cmd.reason ?? "Coordinator launch failed";
+                }
+                return { mission: missionId, rev: mission.rev, state: input.status ?? "acknowledged" as const };
+              }
+              if (cmd && (cmd.state !== "claimed" || cmd.epoch !== input.epoch)) {
+                throw new SwarmDomainError({ status: "conflict", code: "stale-claim", message: "Swarm command is not claimed" });
+              }
               const ackRes = ackCommandInTx({
                 tx,
                 missionId,
@@ -2588,6 +2676,17 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 now: now(),
               });
 
+              if (mission.state === "closing" || TERMINAL_MISSION_STATES.has(mission.state as MissionState)) {
+                return { mission: missionId, rev: ackRes.rev, state: ackRes.state };
+              }
+              if (cmd?.kind === "provision" && ackRes.state !== "acknowledged" && cmd.member && cmd.gen) {
+                const reason = (input.error ?? "Session provisioning failed").slice(0, 460);
+                tx.update(swarmMembersTable).set({ state: "blocked", reason, lastActive: now() })
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, cmd.member),
+                    eq(swarmMembersTable.gen, cmd.gen), inArray(swarmMembersTable.state, ["provisioning", "queued", "working"]))).run();
+                if (cmd.member === "coordinator") failure = `Coordinator launch failed: ${reason}`;
+              }
+
               // Apply command-specific post-ack state bindings
               if (cmd !== undefined && (input.status ?? "acknowledged") === "acknowledged") {
                 const payload = JSON.parse(cmd.payloadJson) as Record<string, unknown>;
@@ -2596,44 +2695,32 @@ export function swarm(options: SwarmOptions = {}): Plugin {
 
                 if (cmd.kind === "provision" && typeof payload.memberId === "string") {
                   const session = typeof res.session === "string" ? res.session : null;
-                  const ref = typeof res.ref === "string" ? res.ref : null;
-                  let mark = typeof res.mark === "string" ? res.mark : null;
-                  if (mark === null && ref !== null) {
-                    mark = sessionIndex.getMarkByRef(ref) ?? null;
+                  const whereGeneration = and(
+                    eq(swarmGenerationsTable.m, missionId), eq(swarmGenerationsTable.member, payload.memberId),
+                    eq(swarmGenerationsTable.gen, cmd.gen ?? 1), eq(swarmGenerationsTable.isCurrent, 1),
+                  );
+                  const gen = tx.select().from(swarmGenerationsTable).where(whereGeneration).get();
+                  if (!gen || gen.ended !== null || !session) {
+                    throw new SwarmDeniedError("stale-provision", "Inactive Swarm generation");
                   }
-                  if (session !== null && ref !== null) {
-                    sessionIndex.recordStart(session, ref);
-                  }
-                  if (mark !== null && ref !== null) {
-                    sessionIndex.recordMark(ref, mark);
-                  }
-                  if (session !== null) {
-                    tx.update(swarmGenerationsTable)
-                      .set({ session, mark, status: "bound", launched: at })
-                      .where(
-                        and(
-                          eq(swarmGenerationsTable.m, missionId),
-                          eq(swarmGenerationsTable.member, payload.memberId),
-                          eq(swarmGenerationsTable.gen, cmd.gen ?? 1),
-                        ),
-                      )
-                      .run();
-                  }
-                  if (typeof res.treeId === "string" && typeof payload.workspaceId === "string") {
-                    tx.update(swarmWorkspacesTable)
-                      .set({
-                        treeId: res.treeId,
-                        ...(typeof res.cwd === "string" ? { pathRef: res.cwd } : {}),
-                      })
-                      .where(
-                        and(
-                          eq(swarmWorkspacesTable.m, missionId),
-                          eq(swarmWorkspacesTable.id, payload.workspaceId),
-                        ),
-                      )
-                      .run();
+                  // Host-only compatibility for manual provisioners. A run can only acknowledge
+                  // the exact session that the binding step already verified in the journal.
+                  if (actor.kind === "owner" && gen.session === null) {
+                    const mark = typeof res.mark === "string" ? res.mark : null;
+                    tx.update(swarmGenerationsTable).set({ session, mark, status: "bound", launched: at })
+                      .where(whereGeneration).run();
+                    if (typeof res.treeId === "string" && typeof payload.workspaceId === "string" && payload.workspaceId !== "ws_root") {
+                      tx.update(swarmWorkspacesTable).set({
+                        treeId: res.treeId, ...(typeof res.cwd === "string" ? { pathRef: res.cwd } : {}),
+                      }).where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, payload.workspaceId))).run();
+                    }
+                  } else if (gen.session !== session || gen.status !== "bound") {
+                    throw new SwarmDeniedError("unbound-provision", "Session binding required before acknowledgement");
                   }
                   const handle = res.handle as { operation?: string } | undefined;
+                  const settled = handle?.operation && api.journal?.()?.find({
+                    type: SessionTurnSettled.name, field: "operation", equals: handle.operation,
+                  }).length;
                   if (handle?.operation && typeof payload.memberName === "string") {
                     tx.insert(swarmAssignmentsTable)
                       .values({
@@ -2643,17 +2730,18 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                         member: payload.memberName,
                         gen: cmd.gen ?? 1,
                         op: handle.operation,
-                        state: "running",
+                        state: settled ? "settled" : "running",
                         started: at,
-                        ended: null,
+                        ended: settled ? at : null,
                         resultRef: null,
                       })
                       .onConflictDoNothing()
                       .run();
                   }
                   tx.update(swarmMembersTable)
-                    .set({ state: handle?.operation ? "working" : "waiting", lastActive: at })
-                    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, payload.memberId)))
+                    .set({ state: handle?.operation && !settled ? "working" : "waiting", lastActive: at })
+                    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, payload.memberId),
+                      eq(swarmMembersTable.gen, cmd.gen ?? 1), inArray(swarmMembersTable.state, ["provisioning", "queued"])))
                     .run();
                 } else if (cmd.kind === "switch-model" && typeof payload.memberId === "string") {
                   const session = typeof res.session === "string" ? res.session : `sess_${makeSwarmId("gen")}`;
@@ -2737,6 +2825,11 @@ export function swarm(options: SwarmOptions = {}): Plugin {
 
               return { mission: missionId, rev: ackRes.rev, state: ackRes.state };
             });
+            if (failure) {
+              await runMissionCleanup({ api, artifacts, missionId, targetOutcome: "failed",
+                reason: failure, actorId: actor.principalId, now });
+            }
+            return response;
           },
         }),
 

@@ -1,5 +1,8 @@
 import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
+import { providerWrote } from "@niwa-labs/niwa/core";
 import type { StoredRecord } from "@niwa-labs/niwa/core";
+import { SessionMarked, SessionStarted } from "@niwa-labs/niwa/sessions/records";
+import { RunFinished, RunPaused, RunPauseRequested, RunSuperseded } from "@niwa-labs/niwa/workflow/records";
 import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
 import { makeSwarmId } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
@@ -12,10 +15,12 @@ import {
 import type { GenericWait, Goal, MemberState, MissionState } from "./contracts.ts";
 import {
   swarmAssignmentsTable,
+  swarmCommandsTable,
   swarmDecisionsTable,
   swarmFactsTable,
   swarmGenerationsTable,
   swarmInboxTable,
+  swarmLaunchKeysTable,
   swarmMembersTable,
   swarmMissionsTable,
   swarmNodesTable,
@@ -97,19 +102,22 @@ export function emitMissionRollupInTx(params: {
  * - Tool-only deltas emit `SwarmTelemetry` WITHOUT waking the supervisor (`actionable: false`).
  * - Settlements atomically rescan inbox and queue one coalesced wake (or mark waiting / pending switch).
  */
+type LineageEnd = { missionId: string; reason: string; outcome: "failed" | "cancelled"; pausedRun?: string };
+type LineageHandler = (missionId: string, reason: string, outcome: LineageEnd["outcome"], pausedRun?: string) => void;
+
 export class SwarmProjector {
   private readonly api: PluginApi;
   private readonly artifacts: SwarmArtifactRegistry;
   private readonly now: () => number;
   private readonly sessionIndex?: SwarmSessionIndex;
-  private readonly onTerminalLineage?: (missionId: string, reason: string) => void;
+  private readonly onTerminalLineage?: LineageHandler;
 
   constructor(params: {
     api: PluginApi;
     artifacts: SwarmArtifactRegistry;
     now: () => number;
     sessionIndex?: SwarmSessionIndex;
-    onTerminalLineage?: (missionId: string, reason: string) => void;
+    onTerminalLineage?: LineageHandler;
   }) {
     this.api = params.api;
     this.artifacts = params.artifacts;
@@ -123,7 +131,7 @@ export class SwarmProjector {
     if (!this.api.db.open || records.length === 0) return;
 
     const sorted = [...records].sort((a, b) => Number(a.seq) - Number(b.seq));
-    const terminalMissions: Array<{ missionId: string; reason: string }> = [];
+    const terminalMissions: LineageEnd[] = [];
 
     this.api.db.transaction((tx) => {
       const cursorRow = tx
@@ -144,6 +152,10 @@ export class SwarmProjector {
         }
 
         const at = Number(rec.at) || this.now();
+        if ((rec.type === RunFinished.name || rec.type === RunSuperseded.name || rec.type === RunPauseRequested.name)
+            && providerWrote(rec, "workflow")) {
+          terminalMissions.push(...this.stoppedDevStart(tx, rec));
+        }
         switch (rec.type) {
           case "session.admission.changed":
           case "session.operation.queued":
@@ -153,23 +165,62 @@ export class SwarmProjector {
             this.handleToolDelta(tx, rec.data as Record<string, unknown>, at);
             break;
           case "session.turn.settled":
-          case "session.turn-ended":
-            this.handleTurnSettled(tx, rec.type, rec.data as Record<string, unknown>, at);
+          case "session.turn-ended": {
+            const term = this.handleTurnSettled(tx, rec.type, rec.data as Record<string, unknown>, at);
+            if (term) terminalMissions.push(term);
             break;
+          }
           case "session.operation.uncertain":
             this.handleOperationUncertain(tx, rec.data as Record<string, unknown>, at);
             break;
           case "session.operation.cancelled":
             this.handleOperationCancelled(tx, rec.data as Record<string, unknown>, at);
             break;
-          case "session.ended":
-            this.handleSessionEnded(tx, rec.data as Record<string, unknown>, at);
+          case "session.marked": {
+            // A cold resume issues a fresh MCP mark for the same logical session. Never carry the
+            // binding over to a different lifetime that happened to reuse a harness-native ref.
+            const marked = SessionMarked.schema.parse(rec.data);
+            const started = this.api.journal?.()?.find({
+              type: SessionStarted.name, field: "session", equals: marked.session,
+            }).at(-1);
+            if (started && started.seq < rec.seq) {
+              const { id } = SessionStarted.schema.parse(started.data);
+              tx.update(swarmGenerationsTable).set({ mark: marked.mark })
+                .where(and(eq(swarmGenerationsTable.session, id), eq(swarmGenerationsTable.isCurrent, 1),
+                  eq(swarmGenerationsTable.status, "bound"), isNull(swarmGenerationsTable.ended))).run();
+            }
             break;
+          }
+          case "session.ended": {
+            const term = this.handleSessionEnded(tx, rec.data as Record<string, unknown>, at);
+            if (term) terminalMissions.push(term);
+            break;
+          }
           case "request.answered":
           case "request.cancelled":
           case "request.expired":
             this.handleRequestOutcome(tx, rec.type, rec.data as Record<string, unknown>, at);
             break;
+          case RunPaused.name: {
+            // Interrupted session.start is explicitly non-repeatable. The workflow engine parks
+            // this run for a choice instead of issuing a second start. Only an autonomous startup
+            // still awaiting its first ACK should fail here. Owner pauses use a different event.
+            if (!providerWrote(rec, "workflow")) break;
+            const paused = RunPaused.schema.parse(rec.data);
+            const mission = tx.select({ id: swarmMissionsTable.id }).from(swarmMissionsTable)
+              .innerJoin(swarmCommandsTable, eq(swarmCommandsTable.m, swarmMissionsTable.id))
+              .where(and(
+                eq(swarmMissionsTable.run, paused.run), eq(swarmMissionsTable.state, "running"),
+                eq(swarmCommandsTable.actor, "handler:swarm/startup"),
+                eq(swarmCommandsTable.key, "coordinator:g1"),
+                inArray(swarmCommandsTable.state, ["pending", "claimed"]),
+              )).get();
+            if (mission) terminalMissions.push({
+              missionId: mission.id, outcome: "failed", pausedRun: paused.run,
+              reason: `Coordinator startup stopped before confirmation: ${paused.reason}`.slice(0, 490),
+            });
+            break;
+          }
           case "workflow.run.superseded":
             this.handleRunSuperseded(tx, rec.data as Record<string, unknown>);
             break;
@@ -182,6 +233,12 @@ export class SwarmProjector {
         cursor = seq;
       }
 
+      // Persist the cleanup intent with the cursor, before attempting any external effects.
+      for (const { missionId, ...shutdown } of terminalMissions) {
+        tx.update(swarmLaunchKeysTable).set({ shutdown }).where(and(
+          eq(swarmLaunchKeysTable.m, missionId), isNull(swarmLaunchKeysTable.shutdown),
+        )).run();
+      }
       if (cursorRow === undefined) {
         tx.insert(swarmProjectionTable)
           .values({ source: "journal", journalSeq: cursor })
@@ -195,7 +252,7 @@ export class SwarmProjector {
     });
 
     for (const t of terminalMissions) {
-      this.onTerminalLineage?.(t.missionId, t.reason);
+      this.onTerminalLineage?.(t.missionId, t.reason, t.outcome, t.pausedRun);
     }
   }
 
@@ -600,13 +657,22 @@ export class SwarmProjector {
     _type: string,
     data: Record<string, unknown>,
     at: number,
-  ): void {
+  ): LineageEnd | undefined {
     const op = typeof data.operation === "string" ? data.operation : undefined;
     const session = typeof data.session === "string" ? data.session : undefined;
     const bound = this.lookupBindingByOpOrSession(tx, op, session);
     if (bound === null) return;
     const { mission, member, generation, assignment } = bound;
-    if (member.gen !== generation.gen || member.state === "killed") return;
+    if (member.gen !== generation.gen || member.state === "killed" || !generation.isCurrent ||
+        generation.ended !== null || mission.state === "closing" || TERMINAL_MISSION_STATES.has(mission.state as MissionState)) return;
+    const result = data.result as { status?: string; how?: string; diagnostic?: string } | undefined;
+    if (member.role === "coordinator" && generation.ownsSession && result?.status === "ended" &&
+        (result.how === "failed" || result.how === "unknown")) {
+      return {
+        missionId: mission.id, outcome: "failed",
+        reason: `Coordinator turn ${result.how}: ${result.diagnostic ?? "no result"}`.slice(0, 490),
+      };
+    }
 
     // Close active assignment & realized segment
     if (assignment !== undefined && (assignment.state === "queued" || assignment.state === "running")) {
@@ -845,7 +911,7 @@ export class SwarmProjector {
     }
   }
 
-  private handleSessionEnded(tx: SwarmTx, data: Record<string, unknown>, at: number): void {
+  private handleSessionEnded(tx: SwarmTx, data: Record<string, unknown>, at: number): LineageEnd | undefined {
     const session = typeof data.session === "string" ? data.session : undefined;
     if (session === undefined) return;
     const bound = this.lookupBindingByOpOrSession(tx, undefined, session);
@@ -866,7 +932,7 @@ export class SwarmProjector {
     const prevState = member.state as MemberState;
     const reason =
       typeof data.reason === "string" && data.reason.trim().length > 0
-        ? data.reason.trim()
+        ? data.reason.trim().slice(0, 450)
         : "Session ended unexpectedly";
 
     tx.update(swarmAssignmentsTable)
@@ -882,7 +948,7 @@ export class SwarmProjector {
       .run();
 
     tx.update(swarmGenerationsTable)
-      .set({ status: "ended", ended: at })
+      .set({ isCurrent: 0, status: "ended", ended: at })
       .where(
         and(
           eq(swarmGenerationsTable.m, mission.id),
@@ -924,6 +990,9 @@ export class SwarmProjector {
         actionable: true,
       },
     );
+    if (member.role === "coordinator") {
+      return { missionId: mission.id, outcome: "failed", reason: `Coordinator session ended: ${reason}` };
+    }
   }
 
   private handleRequestOutcome(
@@ -1022,6 +1091,26 @@ export class SwarmProjector {
     );
   }
 
+  private stoppedDevStart(tx: SwarmTx, rec: StoredRecord): LineageEnd[] {
+    const data = rec.data as { run: string; outcome?: { status: string }; kind?: string };
+    const status = rec.type === RunPauseRequested.name ? data.kind :
+      rec.type === RunSuperseded.name ? "superseded" : data.outcome?.status;
+    if (status !== "failed" && status !== "cancelled" && status !== "superseded" && status !== "deadline") return [];
+    // The host verified the builtin when it wrote this reservation. A revoked or replaced
+    // workflow needs no new rights to dispose of its own work after it stops.
+    const rows = tx.select({ missionId: swarmLaunchKeysTable.m }).from(swarmLaunchKeysTable)
+      .innerJoin(swarmMissionsTable, eq(swarmMissionsTable.id, swarmLaunchKeysTable.m))
+      .where(and(
+        eq(swarmLaunchKeysTable.principal, `run:${data.run}`),
+        eq(swarmLaunchKeysTable.authority, "dev/start"),
+        isNull(swarmLaunchKeysTable.shutdown),
+        inArray(swarmMissionsTable.state, ["running", "paused", "creating"]),
+      )).all();
+    return rows.map(({ missionId }) => ({
+      missionId, outcome: status === "failed" ? "failed" : "cancelled", reason: `DevStart ${status}`,
+    }));
+  }
+
   private handleRunSuperseded(tx: SwarmTx, data: Record<string, unknown>): void {
     const oldRun = typeof data.run === "string" ? data.run : undefined;
     const byRun = typeof data.by === "string" ? data.by : undefined;
@@ -1041,7 +1130,7 @@ export class SwarmProjector {
   private handleRunFinished(
     tx: SwarmTx,
     data: Record<string, unknown>,
-  ): { missionId: string; reason: string } | null {
+  ): LineageEnd | null {
     const runId = typeof data.run === "string" ? data.run : undefined;
     if (runId === undefined) return null;
     const runRow = tx
@@ -1069,11 +1158,14 @@ export class SwarmProjector {
       .where(eq(swarmMissionsTable.id, runRow.m))
       .get();
     if (mission === undefined) return null;
-    if (mission.run !== runId) return null;
+    if (mission.run !== runId || mission.state === "closing") return null;
     if (mission.state === "completed" || mission.state === "cancelled" || mission.state === "failed") {
       return null;
     }
-    return { missionId: mission.id, reason: `Supervisor run ended (${status})` };
+    return {
+      missionId: mission.id, outcome: status === "cancelled" ? "cancelled" : "failed",
+      reason: `Supervisor run ended (${status})`,
+    };
   }
 }
 

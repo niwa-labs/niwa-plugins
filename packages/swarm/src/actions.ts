@@ -61,6 +61,9 @@ export const swarmPreflight = actionRef("swarm.preflight", {
   input: z.strictObject({
     rootPin: RootPinSchema,
     profile: z.string().min(1).max(128).optional(),
+    autoStartCoordinator: z.boolean().optional(),
+    /** Check whether dev/start may launch this exact project. Does not grant access. */
+    devStartRoot: z.string().min(1).optional(),
     budget: MissionBudgetSchema.optional(),
   }),
   output: z.strictObject({
@@ -92,12 +95,17 @@ export const swarmLaunch = actionRef("swarm.launch", {
     .strictObject({
       rootPin: RootPinSchema,
       profile: z.string().min(1).max(128),
+      autoStartCoordinator: z.boolean().optional(),
+      coordinator: z.literal("current").optional(),
       goal: GoalInputSchema.optional(),
       goalRef: z.string().min(1).max(256).optional(),
       policyRev: z.number().int().positive().optional(),
       budget: MissionBudgetSchema.optional(),
       cleanup: WorktreeCleanupPolicy.optional(),
       key: IdempotencyKeySchema,
+    })
+    .refine((v) => !(v.autoStartCoordinator && v.coordinator), {
+      message: "Choose an autonomous coordinator or the current session, not both",
     })
     .refine((v) => !(v.goal !== undefined && v.goalRef !== undefined), {
       message: "Specify goal or goalRef, not both",
@@ -110,7 +118,7 @@ export const swarmLaunch = actionRef("swarm.launch", {
       open_board: z.string().min(1).max(512),
     }),
     z.strictObject({
-      state: z.literal("creating"),
+      state: z.enum(["creating", "manual"]),
       mission: MissionIdSchema,
       rev: z.number().int().nonnegative(),
       open_board: z.string().min(1).max(512),
@@ -298,6 +306,8 @@ export const swarmStatus = actionRef("swarm.status", {
   }),
   output: MissionRowSchema.extend({
     run: z.string().min(1).max(128).nullable().optional(),
+    summary: z.string().min(1).max(4000).optional(),
+    summaryRef: z.string().min(1).max(256).optional(),
     boardSeq: z.number().int().nonnegative(),
     roster: pageSchema(MemberViewSchema),
     pointers: z.record(z.string(), z.string()).optional(),
@@ -641,6 +651,7 @@ export const swarmFinish = actionRef("swarm.finish", {
     key: IdempotencyKeySchema,
     expectedRev: z.number().int().nonnegative().optional(),
     summaryRef: z.string().min(1).max(256),
+    summary: z.string().trim().min(1).max(4000).optional(),
     evidence: z.array(z.string().min(1).max(256)).min(1).max(128),
     planRev: z.number().int().nonnegative(),
     cleanup: WorktreeCleanupPolicy.optional(),
@@ -820,12 +831,28 @@ export const swarmBind = actionRef("swarm.bind", {
   }),
 });
 
+export const swarmBindSession = actionRef("swarm.bind-session", {
+  internal: true,
+  description: "Bind an idle supervisor-created session to the claimed current generation before its first turn.",
+  input: z.strictObject({
+    mission: MissionIdSchema,
+    epoch: z.number().int().positive(),
+    id: z.string().min(1).max(128),
+    fence: z.number().int().positive(),
+    session: z.string().min(1).max(128),
+    treeId: z.string().min(1).optional(),
+    cwd: z.string().min(1).optional(),
+  }),
+  output: z.strictObject({ bound: z.literal(true) }),
+});
+
 export const swarmDrain = actionRef("swarm.drain", {
   description: "Internal supervisor command drain folding due ticks and claiming bounded commands.",
   input: z.strictObject({
     mission: MissionIdSchema,
     epoch: z.number().int().positive(),
     limit: z.number().int().min(1).max(64).optional(),
+    batch: z.string().min(1).max(128).optional(),
   }),
   output: z.strictObject({
     mission: MissionIdSchema,
@@ -935,6 +962,7 @@ export const SWARM_ACTION_REFS = [
   swarmArtifactImport,
   swarmArtifactRead,
   swarmBind,
+  swarmBindSession,
   swarmDrain,
   swarmAck,
   swarmCheckpoint,
