@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0 — 2026-12-17
+
+- Add `@niwa-labs/niwa-dev` to route typed development briefs across eligible
+  local executors (`workflow`, `session`, `pstack`, and `swarm`), narrow
+  `dev/start` workflow grants to `niwa.records.read` via verified durable
+  step emits, and fall back cleanly when `pstack.preflight` reports
+  unavailability.
+- Upgrade `@niwa-labs/niwa-apps` with version- and generation-pinned workflow
+  launches (`app.workflow.start` and `app.workflow.provenance`), immutable
+  private viewer audiences, compare-and-swap approval guards, and updated
+  development views.
+- Add `@niwa-labs/niwa-initiative` source-authorized application generation,
+  review, preview, and rollback pipelines with bounded snapshot datasets and
+  deadline reconciliation, and generalize the remote MCP duty contract.
+- Fix `@niwa-labs/niwa-swarm` autonomous coordinator launch and lifecycle
+  binding, add opt-in development-start and current-session coordinator
+  policies, and harden `@niwa-labs/niwa-gate` heredoc, `/dev/tcp`, and runtime
+  secret inspection.
+- Require `@niwa-labs/niwa` `^0.10.6` across all sixteen workspace plugins.
+
 ## 0.6.1 — 2026-12-16
 
 - Update workspace lockfile to `@niwa-labs/niwa` `0.10.2` and verify all fifteen

@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-gate",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Three-tier shell command safety gate plugin for Niwa",
   "license": "MIT",
   "type": "module",
@@ -32,9 +32,9 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@niwa-labs/niwa": "^0.10.0"
+    "@niwa-labs/niwa": "^0.10.6"
   },
   "devDependencies": {
-    "@niwa-labs/niwa": "^0.10.0"
+    "@niwa-labs/niwa": "^0.10.6"
   }
 }
