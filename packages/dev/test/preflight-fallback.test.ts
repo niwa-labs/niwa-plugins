@@ -162,3 +162,139 @@ test("dev.start falls back to session when pstack.preflight reports unavailable 
     await home.cleanup();
   }
 }, 120_000);
+
+const fixtureSwarmPreflight = actionRef("swarm.preflight", {
+  description: "Fixture Swarm preflight",
+  input: z.object({
+    rootPin: z.object({ id: z.string().min(1), rev: z.number().int().positive() }),
+    profile: z.string().min(1).optional(),
+    autoStartCoordinator: z.boolean().optional(),
+    devStartRoot: z.string().min(1).optional(),
+  }),
+  output: z.object({ blocking: z.array(z.string()) }),
+});
+
+const fixtureProcRun = actionRef("proc.run", {
+  description: "Fixture proc.run",
+  input: z.object({}).passthrough(),
+  output: z.object({ exit: z.number(), stdout: z.string(), stderr: z.string() }),
+});
+
+const fixtureSwarmStub = (name: "swarm.launch" | "swarm.status") =>
+  actionRef(name, {
+    description: `Fixture ${name}`,
+    input: z.object({}).passthrough(),
+    output: z.object({}).passthrough(),
+  });
+
+test("dev.start catches swarm.preflight errors cleanly, falls back when eligible, and surfaces diagnostics when no fallback exists", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  const { instance, control } = fakeHarness({
+    answer: { status: "done", summary: "Session fallback after swarm preflight error", evidence: ["src/index.ts:1"] },
+  });
+  let swarmMode: "throw-root" | "throw-denied" | "blocking" = "throw-root";
+  const onlySwarmRoot = join(home.path, "swarm-only");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(onlySwarmRoot, { recursive: true });
+
+  host.use(
+    ...baseStack({ harnesses: [{ instance, control }], sandbox: openBoxes() }).plugins,
+    plugin("swarm-stub", (api) => {
+      api.action(action(fixtureProcRun, { effect: "write", recovery: "repeat", run: () => ({ exit: 0, stdout: "", stderr: "" }) }));
+      api.action(action(fixtureSwarmStub("swarm.launch"), { effect: "write", recovery: "repeat-with-key", run: () => ({}) }));
+      api.action(action(fixtureSwarmStub("swarm.status"), { effect: "read", recovery: "repeat", run: () => ({}) }));
+      api.action(action(fixtureSwarmPreflight, {
+        effect: "read",
+        recovery: "repeat",
+        run() {
+          if (swarmMode === "throw-root") throw new Error("root not found");
+          if (swarmMode === "throw-denied") throw new DeniedError("Swarm root denied");
+          return { blocking: ["Coordinator harness unavailable"] };
+        },
+      }));
+    }),
+    dev({
+      projects: [
+        {
+          root: home.path,
+          deliveries: ["local"],
+          checks: [{ name: "ok", cmd: ["true"] }],
+          session: { harness: FAKE_HARNESS },
+          swarm: { rootPin: { id: "root-stale", rev: 1 }, profile: "isolated-branches" },
+        },
+        {
+          root: onlySwarmRoot,
+          deliveries: ["local"],
+          swarm: { rootPin: { id: "root-missing", rev: 1 }, profile: "isolated-branches" },
+        },
+      ],
+    }),
+    workflow({ scheduledPrompts: false }),
+  );
+
+  try {
+    await host.serve();
+    await eventually(async () => {
+      const { items } = await host.call(workflowList, {});
+      return items.some((i) => i.builtin?.plugin === "dev" && i.builtin.name === "start");
+    }, 30_000);
+
+    const owner = await connectAsOwner(home.path);
+    try {
+      // 1. Multi-stream task prefers swarm; when swarm.preflight throws (stale/missing root), fall back to session.
+      swarmMode = "throw-root";
+      const fbRoot = await owner.call(devStart, {
+        cwd: home.path,
+        key: "swarm-fallback-root",
+        kind: "feature",
+        delivery: "local",
+        complexity: "hard",
+        parallelism: "coordinated",
+        request: "Implement three independent modules",
+      });
+      expect(fbRoot.executor).toBe("session");
+
+      // 2. DeniedError from swarm.preflight falls back cleanly to session.
+      swarmMode = "throw-denied";
+      const fbDenied = await owner.call(devStart, {
+        cwd: home.path,
+        key: "swarm-fallback-denied",
+        kind: "feature",
+        delivery: "local",
+        complexity: "hard",
+        parallelism: "coordinated",
+        request: "Implement three independent modules after denied preflight",
+      });
+      expect(fbDenied.executor).toBe("session");
+
+      // 3. When swarm is the only configured executor, surface the diagnostic preflight reason cleanly.
+      swarmMode = "throw-root";
+      await expect(owner.call(devStart, {
+        cwd: onlySwarmRoot,
+        key: "swarm-only-blocked",
+        kind: "feature",
+        delivery: "local",
+        complexity: "hard",
+        parallelism: "coordinated",
+        request: "Run swarm-only project with broken root pin",
+      })).rejects.toThrow("root not found");
+
+      swarmMode = "blocking";
+      await expect(owner.call(devStart, {
+        cwd: onlySwarmRoot,
+        key: "swarm-only-blocking",
+        kind: "feature",
+        delivery: "local",
+        complexity: "hard",
+        parallelism: "coordinated",
+        request: "Run swarm-only project with blocking preflight",
+      })).rejects.toThrow("Coordinator harness unavailable");
+    } finally {
+      await owner.close();
+    }
+  } finally {
+    await host.close();
+    await home.cleanup();
+  }
+}, 120_000);

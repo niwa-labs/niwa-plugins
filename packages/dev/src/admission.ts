@@ -120,10 +120,18 @@ export async function admit(
     if (executor === "swarm") {
       const spec = { ...project.swarm, autoStartCoordinator: true, devStartRoot: task.cwd };
       if (!permitted(["swarm.preflight"], spec)) return "Swarm preflight not permitted";
-      const result = z.object({ blocking: z.array(text) }).parse(await api.call(
-        actionName("swarm.preflight"), spec, { as: asCaller(caller), signal },
-      ));
-      if (result.blocking.length) return result.blocking.join(", ");
+      let raw: unknown;
+      try {
+        raw = await api.call(
+          actionName("swarm.preflight"), spec, { as: asCaller(caller), signal },
+        );
+      } catch (error) {
+        if (signal?.aborted || error instanceof ValidationError) throw error;
+        return error instanceof Error && error.message.trim() ? error.message : "Swarm preflight unavailable";
+      }
+      const parsed = z.object({ blocking: z.array(text) }).safeParse(raw);
+      if (!parsed.success) return "Swarm preflight returned an invalid response";
+      if (parsed.data.blocking.length) return parsed.data.blocking.join(", ");
     }
     if (executor === "pstack") {
       if (!installed("pstack.preflight")) return "Install P-Stack with role preflight support";
