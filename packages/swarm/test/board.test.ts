@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { grant, principalOf } from "@niwa-labs/niwa/core";
 import {
@@ -7,11 +7,16 @@ import {
   swarm,
   swarmAdd,
   swarmChannel,
+  swarmCommandsTable,
+  swarmDrain,
   swarmGenerationsTable,
   swarmLaunch,
   swarmMembersTable,
+  swarmPause,
   swarmPost,
   swarmRead,
+  swarmResume,
+  swarmStatus,
   swarmWait,
 } from "../src/index.ts";
 
@@ -325,6 +330,284 @@ describe("Swarm board parser, channels, cursors, and member end-turn wait", () =
         ).rejects.toThrow(/end-turn wait/);
       } finally {
         await aliceClient.close();
+      }
+    } finally {
+      await ctx.host.close();
+      await ctx.home.cleanup();
+    }
+  });
+
+  test("board mentions auto-wake waiting bound coordinator and verifier, coalesce bursts, respect waitMode, and defer while paused until resume", async () => {
+    const ctx = await setupMission();
+    try {
+      await ctx.host.call(swarmAdd, {
+        mission: ctx.mission,
+        key: "add-worker",
+        name: "alice",
+        brief: "Implement feature",
+      });
+      await ctx.host.call(swarmAdd, {
+        mission: ctx.mission,
+        key: "add-review",
+        name: "review",
+        role: "verifier",
+        brief: "Review feature",
+      });
+      await ctx.host.call(swarmAdd, {
+        mission: ctx.mission,
+        key: "add-watcher",
+        name: "watcher",
+        brief: "Watch main channel",
+      });
+
+      const bindAndWait = (name: string) => {
+        const member = ctx.host.db.client
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, ctx.mission), eq(swarmMembersTable.name, name)))
+          .get()!;
+        ctx.host.db.client
+          .update(swarmGenerationsTable)
+          .set({ mark: `mark-${name}-1`, session: `s-${name}-1`, status: "bound" })
+          .where(eq(swarmGenerationsTable.member, member.id))
+          .run();
+        ctx.host.db.client
+          .update(swarmCommandsTable)
+          .set({ state: "acknowledged" })
+          .where(
+            and(
+              eq(swarmCommandsTable.m, ctx.mission),
+              eq(swarmCommandsTable.member, name),
+              eq(swarmCommandsTable.kind, "provision"),
+            ),
+          )
+          .run();
+        ctx.host.db.client
+          .update(swarmMembersTable)
+          .set({ state: "waiting" })
+          .where(eq(swarmMembersTable.id, member.id))
+          .run();
+        return member;
+      };
+
+      bindAndWait("coordinator");
+      bindAndWait("alice");
+      bindAndWait("review");
+      bindAndWait("watcher");
+
+      // Watcher opts into mentions_only: false (waitMode: "all"), review stays mentions_only: true
+      const watcherClient = await openMemberClient(ctx.host, ctx.home.path, "mark-watcher-1");
+      const aliceClient = await openMemberClient(ctx.host, ctx.home.path, "mark-alice-1");
+      try {
+        const status0 = await ctx.host.call(swarmStatus, { mission: ctx.mission });
+        const parkedWatcher = await watcherClient.call(swarmWait, {
+          since: status0.boardSeq,
+          mentions_only: false,
+        });
+        expect(parkedWatcher).toMatchObject({ parked: true, endTurn: true });
+
+        // 1. Alice posts mentioning @coordinator and @review -> both auto-wake, watcher wakes via waitMode: "all"
+        await aliceClient.call(swarmPost, {
+          key: "submit-1",
+          body: "@coordinator @review Ready for verification",
+        });
+
+        const wakes1 = ctx.host.db.client
+          .select()
+          .from(swarmCommandsTable)
+          .where(and(eq(swarmCommandsTable.m, ctx.mission), eq(swarmCommandsTable.kind, "wake")))
+          .all();
+        expect(wakes1.map((c) => c.member).sort()).toEqual(["coordinator", "review", "watcher"]);
+        expect(wakes1.every((c) => c.state === "pending")).toBe(true);
+
+        const stAfter1 = await ctx.host.call(swarmStatus, { mission: ctx.mission });
+        expect(stAfter1.roster.items.find((m) => m.name === "coordinator")?.state).toBe("queued");
+        expect(stAfter1.roster.items.find((m) => m.name === "review")?.state).toBe("queued");
+        expect(stAfter1.roster.items.find((m) => m.name === "watcher")?.state).toBe("queued");
+        expect(stAfter1.roster.items.find((m) => m.name === "alice")?.state).toBe("waiting");
+
+        // 2. Burst of additional mentions to @coordinator and @review MUST coalesce (zero duplicate wakes!)
+        await aliceClient.call(swarmPost, {
+          key: "submit-2",
+          body: "@coordinator @review Follow-up commit digest",
+        });
+        await aliceClient.call(swarmPost, {
+          key: "submit-3",
+          body: "@coordinator @review Tests passed",
+        });
+
+        const wakes2 = ctx.host.db.client
+          .select()
+          .from(swarmCommandsTable)
+          .where(and(eq(swarmCommandsTable.m, ctx.mission), eq(swarmCommandsTable.kind, "wake")))
+          .all();
+        expect(wakes2).toHaveLength(3);
+
+        // Drain claims the pending wake commands
+        const drained = await ctx.host.call(swarmDrain, { mission: ctx.mission, epoch: 1, limit: 16 });
+        const drainedWakes = drained.commands.filter((c) => c.kind === "wake");
+        expect(drainedWakes.map((c) => c.member).sort()).toEqual(["coordinator", "review", "watcher"]);
+
+        // Even if member state were back in waiting while a wake is still claimed, dedup blocks duplicate wake
+        ctx.host.db.client
+          .update(swarmMembersTable)
+          .set({ state: "waiting" })
+          .where(and(eq(swarmMembersTable.m, ctx.mission), eq(swarmMembersTable.name, "review")))
+          .run();
+        await aliceClient.call(swarmPost, {
+          key: "submit-4",
+          body: "@review Another ping while wake is in-flight",
+        });
+        const wakes3 = ctx.host.db.client
+          .select()
+          .from(swarmCommandsTable)
+          .where(and(eq(swarmCommandsTable.m, ctx.mission), eq(swarmCommandsTable.kind, "wake")))
+          .all();
+        expect(wakes3).toHaveLength(3);
+
+        // 3. Ordinary unmentioned post does NOT wake mentions_only member (alice)
+        await ctx.host.call(swarmPost, {
+          mission: ctx.mission,
+          key: "ordinary-msg",
+          body: "General status update without mentions",
+        });
+        expect(
+          ctx.host.db.client
+            .select()
+            .from(swarmCommandsTable)
+            .where(
+              and(
+                eq(swarmCommandsTable.m, ctx.mission),
+                eq(swarmCommandsTable.kind, "wake"),
+                eq(swarmCommandsTable.member, "alice"),
+              ),
+            )
+            .all(),
+        ).toHaveLength(0);
+
+        // 4. Paused mission defers auto-wake until swarm.resume
+        const curStatus = await ctx.host.call(swarmStatus, { mission: ctx.mission });
+        const paused = await ctx.host.call(swarmPause, {
+          mission: ctx.mission,
+          key: "pause-wake-test",
+          expectedRev: curStatus.rev,
+          reason: "Hold dispatch",
+        });
+        await ctx.host.call(swarmPost, {
+          mission: ctx.mission,
+          key: "mention-while-paused",
+          body: "@alice Work queued during pause",
+        });
+        expect(
+          ctx.host.db.client
+            .select()
+            .from(swarmCommandsTable)
+            .where(
+              and(
+                eq(swarmCommandsTable.m, ctx.mission),
+                eq(swarmCommandsTable.kind, "wake"),
+                eq(swarmCommandsTable.member, "alice"),
+              ),
+            )
+            .all(),
+        ).toHaveLength(0);
+
+        const stBeforeResume = await ctx.host.call(swarmStatus, { mission: ctx.mission });
+        await ctx.host.call(swarmResume, {
+          mission: ctx.mission,
+          key: "resume-wake-test",
+          expectedRev: stBeforeResume.rev,
+          reason: "Resume dispatch",
+        });
+        void paused;
+        const aliceWakes = ctx.host.db.client
+          .select()
+          .from(swarmCommandsTable)
+          .where(
+            and(
+              eq(swarmCommandsTable.m, ctx.mission),
+              eq(swarmCommandsTable.kind, "wake"),
+              eq(swarmCommandsTable.member, "alice"),
+            ),
+          )
+          .all();
+        expect(aliceWakes).toHaveLength(1);
+        expect(aliceWakes[0]?.state).toBe("pending");
+
+        // 5. Direct reply wakes a waiting parent author without an explicit @mention, while unbound members never wake
+        await ctx.host.call(swarmAdd, {
+          mission: ctx.mission,
+          key: "add-unbound",
+          name: "unbound",
+          brief: "Not bound yet",
+        });
+        ctx.host.db.client
+          .update(swarmMembersTable)
+          .set({ state: "waiting" })
+          .where(and(eq(swarmMembersTable.m, ctx.mission), eq(swarmMembersTable.name, "unbound")))
+          .run();
+        await ctx.host.call(swarmPost, {
+          mission: ctx.mission,
+          key: "mention-unbound",
+          body: "@unbound Should not enqueue wake without a bound session",
+        });
+        expect(
+          ctx.host.db.client
+            .select()
+            .from(swarmCommandsTable)
+            .where(
+              and(
+                eq(swarmCommandsTable.m, ctx.mission),
+                eq(swarmCommandsTable.kind, "wake"),
+                eq(swarmCommandsTable.member, "unbound"),
+              ),
+            )
+            .all(),
+        ).toHaveLength(0);
+
+        const question = await watcherClient.call(swarmPost, {
+          key: "watcher-q",
+          body: "Is the migration safe?",
+        });
+        // Mark watcher's prior wake acknowledged and put watcher back to waiting
+        ctx.host.db.client
+          .update(swarmCommandsTable)
+          .set({ state: "acknowledged" })
+          .where(
+            and(
+              eq(swarmCommandsTable.m, ctx.mission),
+              eq(swarmCommandsTable.member, "watcher"),
+              eq(swarmCommandsTable.kind, "wake"),
+            ),
+          )
+          .run();
+        ctx.host.db.client
+          .update(swarmMembersTable)
+          .set({ state: "waiting" })
+          .where(and(eq(swarmMembersTable.m, ctx.mission), eq(swarmMembersTable.name, "watcher")))
+          .run();
+        await watcherClient.call(swarmWait, { since: question.seq, mentions_only: true });
+        await aliceClient.call(swarmPost, {
+          key: "reply-watcher",
+          body: "Yes, verified.",
+          replyTo: question.seq,
+        });
+        const watcherWakes = ctx.host.db.client
+          .select()
+          .from(swarmCommandsTable)
+          .where(
+            and(
+              eq(swarmCommandsTable.m, ctx.mission),
+              eq(swarmCommandsTable.kind, "wake"),
+              eq(swarmCommandsTable.member, "watcher"),
+              eq(swarmCommandsTable.state, "pending"),
+            ),
+          )
+          .all();
+        expect(watcherWakes).toHaveLength(1);
+      } finally {
+        await aliceClient.close();
+        await watcherClient.close();
       }
     } finally {
       await ctx.host.close();

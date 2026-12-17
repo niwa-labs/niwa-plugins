@@ -76,6 +76,7 @@ import {
   ackCommandInTx,
   claimCommandsInTx,
   enqueueCommandInTx,
+  enqueueWakeForMemberInTx,
   getCommandView,
 } from "./commands.ts";
 import {
@@ -1162,6 +1163,25 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   reason: input.reason,
                 });
                 emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: now() });
+                // Wake any sleeping bound members who accumulated pending mentions while paused.
+                const waitingMembers = tx
+                  .select()
+                  .from(swarmMembersTable)
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.state, "waiting")))
+                  .all();
+                let finalRev = cmd.rev;
+                for (const wm of waitingMembers) {
+                  const woke = enqueueWakeForMemberInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    member: wm,
+                    actorId: "handler:swarm/resume",
+                    now: now(),
+                  });
+                  if (woke !== null) finalRev = woke.rev;
+                }
+                return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: finalRev };
               }
               return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
             });
@@ -1220,6 +1240,25 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   reason: input.reason,
                 });
                 emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: now() });
+                // Wake any sleeping bound members who accumulated pending mentions while paused.
+                const waitingMembers = tx
+                  .select()
+                  .from(swarmMembersTable)
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.state, "waiting")))
+                  .all();
+                let finalRev = cmd.rev;
+                for (const wm of waitingMembers) {
+                  const woke = enqueueWakeForMemberInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    member: wm,
+                    actorId: "handler:swarm/resume",
+                    now: now(),
+                  });
+                  if (woke !== null) finalRev = woke.rev;
+                }
+                return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: finalRev };
               }
               return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
             });
@@ -2692,6 +2731,33 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                     eq(swarmMembersTable.gen, cmd.gen), inArray(swarmMembersTable.state, ["provisioning", "queued", "working"]))).run();
                 if (cmd.member === "coordinator") failure = `Coordinator launch failed: ${reason}`;
               }
+              if (cmd?.kind === "wake" && ackRes.state !== "acknowledged" && cmd.member && cmd.gen) {
+                const payload = JSON.parse(cmd.payloadJson) as { wakeOp?: string };
+                if (typeof payload.wakeOp === "string") {
+                  tx.update(swarmInboxTable)
+                    .set({ state: "pending", op: null })
+                    .where(
+                      and(
+                        eq(swarmInboxTable.m, missionId),
+                        eq(swarmInboxTable.member, cmd.member),
+                        eq(swarmInboxTable.state, "claimed"),
+                        eq(swarmInboxTable.op, payload.wakeOp),
+                      ),
+                    )
+                    .run();
+                }
+                tx.update(swarmMembersTable)
+                  .set({ state: "waiting", wait: null, lastActive: now() })
+                  .where(
+                    and(
+                      eq(swarmMembersTable.m, missionId),
+                      eq(swarmMembersTable.name, cmd.member),
+                      eq(swarmMembersTable.gen, cmd.gen),
+                      eq(swarmMembersTable.state, "queued"),
+                    ),
+                  )
+                  .run();
+              }
 
               // Apply command-specific post-ack state bindings
               if (cmd !== undefined && (input.status ?? "acknowledged") === "acknowledged") {
@@ -2790,25 +2856,30 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 } else if (cmd.kind === "wake" && typeof payload.memberName === "string") {
                   const seqs = Array.isArray(payload.seqs) ? (payload.seqs as number[]) : [];
                   if (seqs.length > 0) {
-                    for (const s of seqs) {
-                      tx.update(swarmInboxTable)
-                        .set({ state: "delivered" })
-                        .where(
-                          and(
-                            eq(swarmInboxTable.m, missionId),
-                            eq(swarmInboxTable.member, payload.memberName),
-                            eq(swarmInboxTable.seq, s),
-                          ),
-                        )
-                        .run();
-                    }
+                    tx.update(swarmInboxTable)
+                      .set({ state: "delivered" })
+                      .where(
+                        and(
+                          eq(swarmInboxTable.m, missionId),
+                          eq(swarmInboxTable.member, payload.memberName),
+                          eq(swarmInboxTable.state, "claimed"),
+                          inArray(swarmInboxTable.seq, seqs),
+                        ),
+                      )
+                      .run();
                   }
+                  const handle = res.handle as { operation?: string } | undefined;
+                  const settled = handle?.operation && api.journal?.()?.find({
+                    type: SessionTurnSettled.name, field: "operation", equals: handle.operation,
+                  }).length;
                   tx.update(swarmMembersTable)
-                    .set({ state: "working", lastActive: at })
+                    .set({ state: handle?.operation && !settled ? "working" : "waiting", lastActive: at })
                     .where(
                       and(
                         eq(swarmMembersTable.m, missionId),
                         eq(swarmMembersTable.name, payload.memberName),
+                        eq(swarmMembersTable.gen, cmd.gen ?? 1),
+                        inArray(swarmMembersTable.state, ["queued", "waiting"]),
                       ),
                     )
                     .run();

@@ -3,13 +3,24 @@ import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import type { SwarmActor } from "./acl.ts";
 import { makeSwarmId } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
-import { SwarmDeniedError, SwarmDomainError } from "./contracts.ts";
+import {
+  SwarmDeniedError,
+  SwarmDomainError,
+  WAKE_BUNDLE_MAX_BYTES,
+  WAKE_BUNDLE_MAX_POSTS,
+} from "./contracts.ts";
 import type { CommandState } from "./contracts.ts";
 import type { SupervisorCommand } from "./actions.ts";
-import { swarmCommandsTable, swarmMissionsTable } from "./db.ts";
+import {
+  swarmCommandsTable,
+  swarmGenerationsTable,
+  swarmInboxTable,
+  swarmMembersTable,
+  swarmMissionsTable,
+} from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
 import { canonicalDigest } from "./external.ts";
-import { SwarmCommandChanged } from "./records.ts";
+import { SwarmCommandChanged, SwarmWakeQueued } from "./records.ts";
 
 export interface EnqueueCommandResult {
   readonly mission: string;
@@ -438,4 +449,170 @@ export function cancelPendingCommandsInTx(
     .where(and(...conds))
     .run();
   return rows.length;
+}
+
+export interface EnqueueWakeResult {
+  readonly command: string;
+  readonly rev: number;
+  readonly wakeOp: string;
+  readonly seqs: number[];
+  readonly alreadyQueued: boolean;
+}
+
+/**
+ * Atomically enqueue a single coalesced `wake` command for a bound Swarm member with unread
+ * qualifying inbox rows. Deduplicates against any active (`pending`/`claimed`) wake for the same
+ * `(mission, member, generation)` so bursts never spam duplicate wakes.
+ */
+export function enqueueWakeForMemberInTx(params: {
+  tx: SwarmTx;
+  artifacts: SwarmArtifactRegistry;
+  missionId: string;
+  member: typeof swarmMembersTable.$inferSelect;
+  actorId: string;
+  now: number;
+  allowSettling?: boolean;
+}): EnqueueWakeResult | null {
+  const { tx, artifacts, missionId, member, actorId, now, allowSettling } = params;
+
+  const mission = tx
+    .select()
+    .from(swarmMissionsTable)
+    .where(eq(swarmMissionsTable.id, missionId))
+    .get();
+  if (mission === undefined || mission.state !== "running") return null;
+
+  if (!allowSettling && member.state !== "waiting") return null;
+  if (member.state === "killed" || member.state === "retiring" || member.state === "switching") {
+    return null;
+  }
+
+  const generation = tx
+    .select()
+    .from(swarmGenerationsTable)
+    .where(
+      and(
+        eq(swarmGenerationsTable.m, missionId),
+        eq(swarmGenerationsTable.member, member.id),
+        eq(swarmGenerationsTable.gen, member.gen),
+        eq(swarmGenerationsTable.isCurrent, 1),
+      ),
+    )
+    .get();
+  if (
+    generation === undefined ||
+    generation.status !== "bound" ||
+    generation.ended !== null ||
+    generation.session === null
+  ) {
+    return null;
+  }
+
+  // Coalesce bursts: never enqueue a second wake while one is already pending or in-flight.
+  const activeWake = tx
+    .select({ id: swarmCommandsTable.id, payloadJson: swarmCommandsTable.payloadJson })
+    .from(swarmCommandsTable)
+    .where(
+      and(
+        eq(swarmCommandsTable.m, missionId),
+        eq(swarmCommandsTable.member, member.name),
+        eq(swarmCommandsTable.gen, member.gen),
+        eq(swarmCommandsTable.kind, "wake"),
+        inArray(swarmCommandsTable.state, ["pending", "claimed"]),
+      ),
+    )
+    .get();
+  if (activeWake !== undefined) {
+    const existingPayload = JSON.parse(activeWake.payloadJson) as { wakeOp?: string; seqs?: number[] };
+    return {
+      command: activeWake.id,
+      rev: mission.rev,
+      wakeOp: existingPayload.wakeOp ?? "",
+      seqs: Array.isArray(existingPayload.seqs) ? existingPayload.seqs : [],
+      alreadyQueued: true,
+    };
+  }
+
+  const pending = tx
+    .select()
+    .from(swarmInboxTable)
+    .where(
+      and(
+        eq(swarmInboxTable.m, missionId),
+        eq(swarmInboxTable.member, member.name),
+        eq(swarmInboxTable.state, "pending"),
+      ),
+    )
+    .orderBy(asc(swarmInboxTable.seq))
+    .all();
+
+  const mPolicy = JSON.parse(member.policy) as { waitMode?: "mentions" | "all" };
+  const qualifying =
+    mPolicy.waitMode === "all"
+      ? pending
+      : pending.filter((row) => !row.reason.startsWith("channel:"));
+  if (qualifying.length === 0) return null;
+
+  const seqs = qualifying.slice(0, WAKE_BUNDLE_MAX_POSTS).map((p) => p.seq);
+  const wakeOp = makeSwarmId("op_wake");
+  const cmd = enqueueCommandInTx({
+    tx,
+    artifacts,
+    missionId,
+    actor: { kind: "internal", principalId: "handler:swarm/wake", badge: "system" },
+    key: `wake:${member.name}:g${member.gen}:${seqs[0]}-${seqs[seqs.length - 1]}`,
+    kind: "wake",
+    member: member.name,
+    gen: member.gen,
+    payload: {
+      memberId: member.id,
+      memberName: member.name,
+      session: generation.session,
+      seqs,
+      wakeOp,
+      maxBytes: WAKE_BUNDLE_MAX_BYTES,
+    },
+    now,
+    sections: ["roster", "board"],
+    entityIds: [`member:${member.name}`],
+  });
+
+  tx.update(swarmInboxTable)
+    .set({ state: "claimed", op: wakeOp })
+    .where(
+      and(
+        eq(swarmInboxTable.m, missionId),
+        eq(swarmInboxTable.member, member.name),
+        eq(swarmInboxTable.state, "pending"),
+        inArray(swarmInboxTable.seq, seqs),
+      ),
+    )
+    .run();
+
+  tx.update(swarmMembersTable)
+    .set({ state: "queued", wait: null, lastActive: now, rev: member.rev + 1 })
+    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, member.id)))
+    .run();
+
+  tx.emit(SwarmWakeQueued, {
+    v: 1,
+    mission: missionId,
+    rev: cmd.rev,
+    at: now,
+    actorId,
+    commandId: cmd.command,
+    epoch: mission.epoch,
+    member: member.name,
+    gen: member.gen,
+    op: wakeOp,
+    seqs,
+  });
+
+  return {
+    command: cmd.command,
+    rev: cmd.rev,
+    wakeOp,
+    seqs,
+    alreadyQueued: false,
+  };
 }

@@ -3,6 +3,7 @@ import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import { allowedExternalChannels } from "./acl.ts";
 import type { SwarmActor } from "./acl.ts";
 import { canonicalDigest } from "./external.ts";
+import { enqueueWakeForMemberInTx } from "./commands.ts";
 import { sha256Hex } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
 import {
@@ -612,8 +613,25 @@ export function makePostInTx(params: {
     },
   );
 
+  let finalRev = nextRev;
+  if (mission.state === "running" && recipients.size > 0) {
+    for (const memberName of recipients.keys()) {
+      const recipient = eligibleByName.get(memberName);
+      if (recipient === undefined || recipient.state !== "waiting") continue;
+      const woke = enqueueWakeForMemberInTx({
+        tx,
+        artifacts,
+        missionId,
+        member: recipient,
+        actorId: "handler:swarm/board",
+        now,
+      });
+      if (woke !== null) finalRev = woke.rev;
+    }
+  }
+
   return {
-    rev: nextRev,
+    rev: finalRev,
     seq,
     recipientCount: recipients.size,
     ...(params.replyTo !== undefined ? { rootSeq: resolvedRootSeq } : {}),

@@ -4,14 +4,9 @@ import type { StoredRecord } from "@niwa-labs/niwa/core";
 import { SessionMarked, SessionStarted } from "@niwa-labs/niwa/sessions/records";
 import { RunFinished, RunPaused, RunPauseRequested, RunSuperseded } from "@niwa-labs/niwa/workflow/records";
 import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
-import { makeSwarmId } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
-import { enqueueCommandInTx } from "./commands.ts";
-import {
-  TERMINAL_MISSION_STATES,
-  WAKE_BUNDLE_MAX_BYTES,
-  WAKE_BUNDLE_MAX_POSTS,
-} from "./contracts.ts";
+import { enqueueWakeForMemberInTx } from "./commands.ts";
+import { TERMINAL_MISSION_STATES } from "./contracts.ts";
 import type { GenericWait, Goal, MemberState, MissionState } from "./contracts.ts";
 import {
   swarmAssignmentsTable,
@@ -19,7 +14,6 @@ import {
   swarmDecisionsTable,
   swarmFactsTable,
   swarmGenerationsTable,
-  swarmInboxTable,
   swarmLaunchKeysTable,
   swarmMembersTable,
   swarmMissionsTable,
@@ -38,7 +32,6 @@ import {
   SwarmMemberChanged,
   SwarmRollup,
   SwarmTelemetry,
-  SwarmWakeQueued,
 } from "./records.ts";
 
 /** Emit a compact `SwarmRollup` for Continuity anchor upsert and Studio overview (Section 3.5 & 3.8). */
@@ -738,73 +731,22 @@ export class SwarmProjector {
     }
 
     // Atomically rescan pending inbox to close settlement-vs-post race (Section 3.3)
-    const pending = tx
-      .select()
-      .from(swarmInboxTable)
-      .where(
-        and(
-          eq(swarmInboxTable.m, mission.id),
-          eq(swarmInboxTable.member, member.name),
-          eq(swarmInboxTable.state, "pending"),
-        ),
-      )
-      .orderBy(asc(swarmInboxTable.seq))
-      .all();
-
-    if (mission.state === "running" && pending.length > 0) {
-      const seqs = pending.slice(0, WAKE_BUNDLE_MAX_POSTS).map((p) => p.seq);
-      const wakeOp = makeSwarmId("op_wake");
-      const cmd = enqueueCommandInTx({
-        tx,
-        artifacts: this.artifacts,
-        missionId: mission.id,
-        actor: { kind: "internal", principalId: "handler:swarm/projector", badge: "system" },
-        key: `wake:${member.name}:g${member.gen}:${seqs[0]}-${seqs[seqs.length - 1]}`,
-        kind: "wake",
-        member: member.name,
-        gen: member.gen,
-        payload: {
-          memberId: member.id,
-          memberName: member.name,
-          session: generation.session,
-          seqs,
-          wakeOp,
-          maxBytes: WAKE_BUNDLE_MAX_BYTES,
-        },
-        now: at,
-        sections: ["roster", "board"],
-        entityIds: [`member:${member.name}`],
-      });
-
-      tx.update(swarmInboxTable)
-        .set({ state: "claimed", op: wakeOp })
-        .where(
-          and(
-            eq(swarmInboxTable.m, mission.id),
-            eq(swarmInboxTable.member, member.name),
-            inArray(swarmInboxTable.seq, seqs),
-          ),
-        )
-        .run();
-
-      tx.update(swarmMembersTable)
-        .set({ state: "queued", wait: null, lastActive: at, rev: member.rev + 1 })
-        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
-        .run();
-
-      tx.emit(SwarmWakeQueued, {
-        v: 1,
-        mission: mission.id,
-        rev: cmd.rev,
-        at,
-        actorId: "handler:swarm/projector",
-        commandId: cmd.command,
-        epoch: mission.epoch,
-        member: member.name,
-        gen: member.gen,
-        op: wakeOp,
-        seqs,
-      });
+    const woke = enqueueWakeForMemberInTx({
+      tx,
+      artifacts: this.artifacts,
+      missionId: mission.id,
+      member,
+      actorId: "handler:swarm/projector",
+      now: at,
+      allowSettling: true,
+    });
+    if (woke !== null) {
+      if (woke.alreadyQueued && member.state !== "queued") {
+        tx.update(swarmMembersTable)
+          .set({ state: "queued", wait: null, lastActive: at, rev: member.rev + 1 })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
+      }
       return;
     }
 

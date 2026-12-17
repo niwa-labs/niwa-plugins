@@ -252,15 +252,20 @@ export default workflow(
                   message?: string;
                   wakeOp?: string;
                   body?: string;
+                  seqs?: number[];
                 };
                 if (p.session !== undefined) {
+                  const seqHint =
+                    Array.isArray(p.seqs) && p.seqs.length > 0
+                      ? ` (${p.seqs.map((s) => `#${s}`).join(", ")})`
+                      : "";
                   const submitted = (await niwa.call(
                     "session.turn-submit",
                     {
                       session: p.session,
                       operation: p.wakeOp ?? cmd.operationKey,
                       message: p.message ?? p.body ??
-                        `[Niwa Swarm] mission=${mission}: new board messages for you. Read swarm.read now and continue the mission.`,
+                        `[Niwa Swarm] mission=${mission}: new board messages${seqHint} for you. Read swarm.read now and continue the mission.`,
                     },
                     { key: `${baseKey}-submit` },
                   )) as { handle: { session: string; operation: string; turn?: number } };
