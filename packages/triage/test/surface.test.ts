@@ -23,8 +23,13 @@ import {
 import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { WatchStuck, sessionSubject } from "@niwa-labs/niwa-watch/records";
 
-import { triage, triageAnalyze, type TriageId } from "../src/index.ts";
+import { triage, triageAnalyze, triageGet, triageList, type TriageId } from "../src/index.ts";
 import type { TriageDiagnosisRow } from "../src/surface.ts";
+import {
+  isTriageReportId,
+  resolveEntitySubject,
+  resolveSelectedReportId,
+} from "../src/ui/diagnoses-screen.tsx";
 import triageUiModule from "../src/ui/index.tsx";
 
 const START = 1_700_000_000_000;
@@ -205,6 +210,44 @@ test("triage offers keyed diagnoses source, latest-per-subject slice, publicLine
     expect(publicItem.title).toBe("Diagnosis: box-denied");
     expect(publicItem.title).not.toContain("/private/secret-vault");
     expect(publicItem.subtitle).not.toContain("sess-t1");
+
+    // Diagnoses screen target resolution: session/run entity tabs query triage.list({ subject })
+    // and never pass non-triage-* IDs to triage.get({ id }).
+    const sessionTarget = {
+      type: "entity" as const,
+      ref: { kind: "session", id: SESSION_REF },
+      section: "triage",
+    };
+    const sessionParams = { kind: "session", id: SESSION_REF, section: "triage" };
+    expect(resolveSelectedReportId(sessionParams, sessionTarget)).toBeNull();
+    const resolvedSessionSubject = resolveEntitySubject(sessionParams, sessionTarget);
+    expect(resolvedSessionSubject).toBe(SESSION_REF);
+    const listedForSession = await niwa.call(triageList, { subject: resolvedSessionSubject });
+    expect(listedForSession.reports.map((r) => r.id)).toContain(secondReport.id);
+
+    const runTarget = {
+      type: "entity" as const,
+      ref: { kind: "run", id: "run-7" },
+      section: "triage",
+    };
+    const runParams = { kind: "run", id: "run-7", section: "triage" };
+    expect(resolveSelectedReportId(runParams, runTarget)).toBeNull();
+    expect(resolveEntitySubject(runParams, runTarget)).toBe("run:run-7");
+    const listedForRun = await niwa.call(triageList, { subject: resolveEntitySubject(runParams, runTarget) });
+    expect(listedForRun.reports.map((r) => r.id)).toEqual([runReport.id]);
+
+    // Bare non-triage id param also falls back to subject query instead of calling triage.get
+    expect(isTriageReportId("claude 3c64a772-abcd")).toBe(false);
+    expect(resolveSelectedReportId({ id: "claude 3c64a772-abcd" })).toBeNull();
+    expect(resolveEntitySubject({ id: "claude 3c64a772-abcd" })).toBe("claude 3c64a772-abcd");
+    expect(resolveEntitySubject({ kind: "run", id: "run-7" })).toBe("run:run-7");
+
+    // Actual triage-<hex> report IDs select the report for triage.get without scoping the list
+    expect(isTriageReportId(secondReport.id)).toBe(true);
+    expect(resolveSelectedReportId({ id: secondReport.id })).toBe(secondReport.id);
+    expect(resolveEntitySubject({ id: secondReport.id })).toBeUndefined();
+    const fetchedReport = await niwa.call(triageGet, { id: secondReport.id });
+    expect(fetchedReport.id).toBe(secondReport.id);
   } finally {
     await niwa.close();
     await home.cleanup();

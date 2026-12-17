@@ -25,9 +25,26 @@ import type {
 
 export interface TriageDiagnosesParams extends Record<string, unknown> {
   readonly id?: string;
+  readonly kind?: string;
   readonly subject?: string;
   readonly category?: TriageCategory;
   readonly tier?: TriageTier;
+}
+
+const TRIAGE_REPORT_ID_RE = /^triage-[0-9a-f]{8,}$/;
+
+export function isTriageReportId(value: unknown): value is string {
+  return typeof value === "string" && TRIAGE_REPORT_ID_RE.test(value.trim());
+}
+
+export function resolveSelectedReportId(
+  params: TriageDiagnosesParams,
+  navTarget?: ScreenComponentProps<TriageDiagnosesParams>["target"],
+): string | null {
+  if (navTarget?.type === "entity" && (navTarget.ref.kind === "session" || navTarget.ref.kind === "run")) {
+    return null;
+  }
+  return isTriageReportId(params.id) ? params.id.trim() : null;
 }
 
 interface TriageListResult {
@@ -43,16 +60,25 @@ function ringForCategory(category: TriageCategory): WorkState {
   return "failed";
 }
 
-function resolveEntitySubject(
+export function resolveEntitySubject(
   params: TriageDiagnosesParams,
   navTarget?: ScreenComponentProps<TriageDiagnosesParams>["target"],
 ): string | undefined {
   if (typeof params.subject === "string" && params.subject.trim() !== "") return params.subject.trim();
   if (navTarget?.type === "entity") {
-    if (navTarget.ref.kind === "run") return `run:${navTarget.ref.id}`;
-    if (navTarget.ref.kind === "session") {
-      return navTarget.ref.id.startsWith("session:") ? navTarget.ref.id : navTarget.ref.id;
+    if (navTarget.ref.kind === "run") {
+      return navTarget.ref.id.startsWith("run:") ? navTarget.ref.id : `run:${navTarget.ref.id}`;
     }
+    if (navTarget.ref.kind === "session") {
+      return navTarget.ref.id;
+    }
+  }
+  if (typeof params.id === "string" && params.id.trim() !== "" && !isTriageReportId(params.id)) {
+    const trimmed = params.id.trim();
+    if (params.kind === "run") {
+      return trimmed.startsWith("run:") ? trimmed : `run:${trimmed}`;
+    }
+    return trimmed;
   }
   return undefined;
 }
@@ -76,7 +102,9 @@ export function TriageDiagnosesView({
 
   const [reports, setReports] = useState<TriageListItem[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
-  const [selectedId, setSelectedId] = useState<string | null>(typeof params.id === "string" ? params.id : null);
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    resolveSelectedReportId(params, screenTarget),
+  );
   const [selectedReport, setSelectedReport] = useState<TriageReport | null>(null);
   const [tierFilter, setTierFilter] = useState<TriageTier | "all">(params.tier ?? "all");
   const [loading, setLoading] = useState(true);
@@ -94,8 +122,8 @@ export function TriageDiagnosesView({
   >("triage.analyze");
 
   useEffect(() => {
-    if (typeof params.id === "string") setSelectedId(params.id);
-  }, [params.id]);
+    setSelectedId(resolveSelectedReportId(params, screenTarget));
+  }, [params.id, screenTarget]);
 
   useEffect(() => {
     if (scopedSubject !== undefined) {
@@ -124,6 +152,10 @@ export function TriageDiagnosesView({
 
   const loadDetail = useCallback(
     async (id: string) => {
+      if (!isTriageReportId(id)) {
+        setSelectedReport(null);
+        return;
+      }
       setLoadingDetail(true);
       try {
         const full = await client.call<TriageReport>("triage.get", { id });
