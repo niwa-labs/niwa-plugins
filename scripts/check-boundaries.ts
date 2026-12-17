@@ -310,6 +310,12 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     "@niwa-labs/timer": RECORDS,
     ...SCRIPT_TYPES,
   }),
+  "@niwa-labs/niwa-dev": extraPlugin({
+    "@niwa-labs/workflow": RECORDS,
+    "@niwa-labs/sessions": RECORDS,
+    "@niwa-labs/proc": RECORDS,
+    ...SCRIPT_TYPES,
+  }),
   "@niwa-labs/niwa-delegate": extraPlugin({
     "@niwa-labs/requests": RECORDS,
     "@niwa-labs/workflow": RECORDS,

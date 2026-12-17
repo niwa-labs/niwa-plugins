@@ -23,6 +23,7 @@ version from the first.
 | [`@niwa-labs/niwa-plan`](packages/plan/README.md) | Keeps complete revisions of a plan, including its items and open decisions. |
 | [`@niwa-labs/niwa-memory`](packages/memory/README.md) | Keeps notes with provenance, full-text search, memory pages and consolidation for agents. |
 | [`@niwa-labs/niwa-commitments`](packages/commitments/README.md) | Tracks promises, deadlines and outcomes and uses the host's timers for reminders. |
+| [`@niwa-labs/niwa-dev`](packages/dev/README.md) | Starts one development workflow with a host-approved executor and a checkable result. |
 | [`@niwa-labs/niwa-initiative`](packages/initiative/README.md) | Tracks scoped delivery evidence, observations, consent for recurring duties, and optional built-in Apps. |
 | [`@niwa-labs/niwa-delegate`](packages/delegate/README.md) | Delegates specified owner decisions, with escalation to the owner and recall or revocation of active policies. |
 | [`@niwa-labs/niwa-swarm`](packages/swarm/README.md) | Multi-agent message-board swarm orchestration with sharded worker briefs, controlled build profiles, artifact storage, bounded cursor waits and a Cockpit board UI. |
