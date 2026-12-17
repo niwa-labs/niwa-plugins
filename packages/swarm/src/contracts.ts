@@ -394,7 +394,7 @@ export const EvidenceEntrySchema = z.strictObject({
   ref: z.string().min(1).max(256),
   digest: z.string().min(1).max(128).optional(),
   by: z.string().min(1).max(128).optional(),
-  note: z.string().max(500).optional(),
+  note: z.string().max(1000).optional(),
   at: z.number().int().nonnegative(),
 });
 export type EvidenceEntry = z.infer<typeof EvidenceEntrySchema>;

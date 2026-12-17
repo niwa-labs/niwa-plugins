@@ -11,7 +11,9 @@ import {
   computeRealizedCpm,
   swarm,
   swarmAck,
+  swarmActivity,
   swarmAdd,
+  swarmEvidence,
   swarmGenerationsTable,
   swarmDrain,
   swarmFinish,
@@ -22,6 +24,7 @@ import {
   swarmPlanPatch,
   swarmSegmentsTable,
   swarmStatus,
+  swarmThread,
   swarmWorkReport,
 } from "../src/index.ts";
 import type { RealizedSegmentInput } from "../src/metrics.ts";
@@ -528,6 +531,120 @@ describe("Work graph DAG, independent cross-review gates, and exact Kimi-style C
       const stDone = await host.call(swarmStatus, { mission, member: "scout" });
       expect(stDone.roster.items[0]?.state).toBe("waiting");
       expect(stDone.roster.items[0]?.activeTool).toBeNull();
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("swarm.work.report notes up to 1000 chars validate cleanly across work.report, plan.get, thread, evidence, and activity", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "notes-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const { mission } = await host.call(swarmLaunch, {
+        rootPin: { id: "root_notes", rev: 1 },
+        profile: "standard",
+        goal: "Verify long review notes do not break output schemas",
+        key: "launch-notes",
+      });
+      await host.call(swarmAdd, { mission, key: "add-dev", name: "dev", brief: "Implement change" });
+      await host.call(swarmAdd, { mission, key: "add-rev", name: "rev", role: "verifier", brief: "Verify change" });
+
+      const longTitle = "T".repeat(200);
+      await host.call(swarmPlanPatch, {
+        mission,
+        key: "p1",
+        baseRev: 0,
+        reason: "Define threads and nodes",
+        ops: [
+          { op: "phase", id: "delivery", title: "Delivery", ordinal: 1 },
+          { op: "thread", id: "changes", phase: "delivery", ordinal: 1, title: "Changes", goal: "Deliver verified changes" },
+          { op: "addNode", id: "resume", thread: "changes", title: "resume", estimate: 5, owner: "dev" },
+          { op: "addNode", id: "longnode", thread: "changes", title: longTitle, estimate: 2, owner: "dev" },
+        ],
+      });
+
+      const digest = "9".repeat(64);
+      const longNote = "ACCEPTED for digest: " + "verified check details; ".repeat(35);
+      expect(longNote.length).toBeGreaterThan(500);
+      expect(longNote.length).toBeLessThanOrEqual(1000);
+
+      await host.call(swarmWorkReport, {
+        mission,
+        key: "sub-1",
+        node: "resume",
+        state: "submitted",
+        digest,
+      });
+
+      const revMember = host.db.client
+        .select()
+        .from(swarmMembersTable)
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "rev")))
+        .get()!;
+      host.db.client
+        .update(swarmGenerationsTable)
+        .set({ mark: "mark-rev-notes", session: "s-rev-notes", status: "bound" })
+        .where(eq(swarmGenerationsTable.member, revMember.id))
+        .run();
+
+      const revToken = host.issueToken(principalOf("session", "mark-rev-notes"), { grant: grant(["swarm.*"]) });
+      const revClient = await connect({ home: home.path, id: "session:mark-rev-notes", token: revToken });
+      try {
+        // Accepting with >500 char note (up to 1000) must validate cleanly on output and all read endpoints
+        const accepted = await revClient.call(swarmWorkReport, {
+          key: "acc-1",
+          node: "resume",
+          state: "accepted",
+          digest,
+          refs: ["commit:d6e22b80df154c9b2a336cf698ed5fae54c52e2d", "branch:wt-ce5303"],
+          note: longNote,
+        });
+        expect(accepted.node.state).toBe("accepted");
+        expect(accepted.node.evidence).toHaveLength(2);
+        expect(accepted.node.evidence[0]?.note).toBe(longNote);
+
+        // Rejecting a 200-char titled node must also truncate Fix:/Re-review: titles to <=200 chars
+        const rejected = await revClient.call(swarmWorkReport, {
+          key: "rej-long",
+          node: "longnode",
+          state: "rejected",
+          refs: ["review:longnode"],
+          note: "R".repeat(1000),
+        });
+        expect(rejected.node.state).toBe("rejected");
+
+        const plan = await revClient.call(swarmPlanGet, {});
+        expect(plan.nodes.find((n) => n.id === "resume")?.evidence[0]?.note).toBe(longNote);
+        expect(plan.nodes.every((n) => n.title.length <= 200)).toBe(true);
+
+        const thread = await revClient.call(swarmThread, { thread: "changes" });
+        expect(thread.nodes?.find((n) => n.id === "resume")?.evidence[0]?.note).toBe(longNote);
+
+        const ev = await host.call(swarmEvidence, { mission, node: "resume" });
+        expect(ev.items).toHaveLength(2);
+        expect(ev.items[0]?.note).toBe(longNote);
+
+        const act = await host.call(swarmActivity, { mission, node: "resume" });
+        expect(act.items.every((item) => item.summary.length <= 300)).toBe(true);
+      } finally {
+        await revClient.close();
+      }
     } finally {
       await host.close();
       await home.cleanup();

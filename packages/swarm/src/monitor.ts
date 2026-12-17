@@ -610,7 +610,7 @@ export function deriveAttentionItems(db: Pick<PluginDb, "client">, missionId: st
       items.push({
         id: `failure:${n.id}`,
         priority: "failure",
-        title: `Rejected: ${n.title}`,
+        title: `Rejected: ${n.title}`.slice(0, 200),
         detail: `Candidate failed review; fix node queued for ${n.owner ?? "unassigned"}`,
         entityId: n.id,
         nodeId: n.id,
@@ -621,7 +621,7 @@ export function deriveAttentionItems(db: Pick<PluginDb, "client">, missionId: st
       items.push({
         id: `review:${n.id}`,
         priority: "review",
-        title: `Review needed: ${n.title}`,
+        title: `Review needed: ${n.title}`.slice(0, 200),
         detail: `Submitted by ${n.owner ?? "worker"} awaiting independent review`,
         entityId: n.id,
         nodeId: n.id,
@@ -642,7 +642,7 @@ export function deriveAttentionItems(db: Pick<PluginDb, "client">, missionId: st
       id: `incident:${inc.key}`,
       priority: "stuck",
       title: `Stall detected (${inc.kind})`,
-      detail: `Refs: ${(JSON.parse(inc.evidence) as string[]).join(", ")}`,
+      detail: `Refs: ${(JSON.parse(inc.evidence) as string[]).join(", ")}`.slice(0, 500),
       entityId: inc.key,
       at: inc.lastAlert ?? inc.opened,
     });
@@ -659,7 +659,7 @@ export function deriveAttentionItems(db: Pick<PluginDb, "client">, missionId: st
       id: `member:${m.name}`,
       priority: m.state === "blocked" ? "error" : "fyi",
       title: `${m.name} is ${m.state}`,
-      detail: m.reason ?? `Member ${m.name} requires attention`,
+      detail: (m.reason ?? `Member ${m.name} requires attention`).slice(0, 500),
       entityId: m.id,
       member: m.name,
       at: m.lastActive,

@@ -339,7 +339,7 @@ export function listActivityView(params: {
       kind: `post:${p.kind}`,
       member: p.authorKind === "member" ? p.author : null,
       node: null,
-      summary: `#${p.seq} [${p.channel}] ${p.author}: ${p.preview}`,
+      summary: `#${p.seq} [${p.channel}] ${p.author}: ${p.preview}`.slice(0, 300),
       ref: p.bodyRef,
       at: p.created,
     });
@@ -381,7 +381,7 @@ export function listActivityView(params: {
           kind: `evidence:${ev.kind}`,
           member: ev.by ?? null,
           node,
-          summary: `${ev.kind}: ${ev.note ?? ev.ref}`,
+          summary: `${ev.kind}: ${ev.note ?? ev.ref}`.slice(0, 300),
           ref: ev.ref,
           at: ev.at,
         });
