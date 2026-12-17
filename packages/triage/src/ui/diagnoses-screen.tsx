@@ -33,7 +33,7 @@ export interface TriageDiagnosesParams extends Record<string, unknown> {
 
 const TRIAGE_REPORT_ID_RE = /^triage-[0-9a-f]{8,}$/;
 
-export function isTriageReportId(value: unknown): value is string {
+export function isTriageReportId(value: unknown): boolean {
   return typeof value === "string" && TRIAGE_REPORT_ID_RE.test(value.trim());
 }
 
@@ -44,7 +44,7 @@ export function resolveSelectedReportId(
   if (navTarget?.type === "entity" && (navTarget.ref.kind === "session" || navTarget.ref.kind === "run")) {
     return null;
   }
-  return isTriageReportId(params.id) ? params.id.trim() : null;
+  return typeof params.id === "string" && isTriageReportId(params.id) ? params.id.trim() : null;
 }
 
 interface TriageListResult {

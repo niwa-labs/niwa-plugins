@@ -283,7 +283,7 @@ describe("swarm.launch / add / model / models with the approved catalog and budg
     const zcodeStartModes: Array<string | undefined> = [];
     const origZcodeStart = zcode.control.start.bind(zcode.control);
     zcode.control.start = async (opts) => {
-      zcodeStartModes.push(opts.mode);
+      zcodeStartModes.push((opts as { mode?: string }).mode);
       return origZcodeStart(opts);
     };
 
@@ -292,7 +292,7 @@ describe("swarm.launch / add / model / models with the approved catalog and budg
     const deepseekStartModes: Array<string | undefined> = [];
     const origDeepseekStart = deepseek.control.start.bind(deepseek.control);
     deepseek.control.start = async (opts) => {
-      deepseekStartModes.push(opts.mode);
+      deepseekStartModes.push((opts as { mode?: string }).mode);
       return origDeepseekStart(opts);
     };
 
@@ -300,7 +300,7 @@ describe("swarm.launch / add / model / models with the approved catalog and budg
     const plainStartModes: Array<string | undefined> = [];
     const origPlainStart = plain.control.start.bind(plain.control);
     plain.control.start = async (opts) => {
-      plainStartModes.push(opts.mode);
+      plainStartModes.push((opts as { mode?: string }).mode);
       return origPlainStart(opts);
     };
 

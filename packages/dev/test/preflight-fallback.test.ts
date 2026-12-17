@@ -219,7 +219,7 @@ test("dev.start catches swarm.preflight errors cleanly, falls back when eligible
         {
           root: home.path,
           deliveries: ["local"],
-          checks: [{ name: "ok", cmd: ["true"] }],
+          checks: [{ cmd: ["true"] }],
           session: { harness: FAKE_HARNESS },
           swarm: { rootPin: { id: "root-stale", rev: 1 }, profile: "isolated-branches" },
         },
