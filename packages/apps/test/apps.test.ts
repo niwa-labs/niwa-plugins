@@ -936,7 +936,7 @@ test("plugin exposes summary, skill, launch provenance, and live status counts",
 });
 
 // -----------------------------------------------------------------------------
-// Astra §2.7 / §2.12 + Owner Override #1 Acceptance Tests
+// Generation-Atomic Release & Access Policy Acceptance Tests
 
 test("zero-ceremony single-file HTML works on minimal host WITHOUT workflow or surface installed", async () => {
   const home = await tempHome();
@@ -1026,7 +1026,7 @@ test("publish-time security rejects internal symlinks, inline on*= handlers, net
   await expect(host.call(appPublish, { id: "bad-cfg", dir: cfgDir })).rejects.toMatchObject({ code: "invalid-source" });
 });
 
-test("Owner Override #1: fullAccessPlugins auto-approves selected plugins while unlisted plugins require pendingApproval + app.approve", async () => {
+test("fullAccessPlugins auto-approves selected plugins while unlisted plugins require pendingApproval + app.approve", async () => {
   const home = await tempHome();
   const host = createNiwa({ home: home.path, clock: testClock(1_700_000_000_000) });
   host.use(kv(), apps({ fullAccessPlugins: ["forge", "memory"] }));

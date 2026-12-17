@@ -30,11 +30,11 @@ const bundles = initiativeApps({personal:false}) // app.publish inputs, no insta
 
 Namespace and user are nonempty strings up to 128 characters each. Use opaque stable IDs. Distinct scopes never share keys. Reusing a key with changed terms fails. Only trusted verifiers should have check permission. Done requires a nonblank verified receipt. Scope resolution is synchronous and mandatory for all calls, including nested ones. Keep journal access restricted to trusted host components. Never put tokens in inputs or records.
 
-Expose astra_duty_submit(Duty) and astra_duty_get({key}) over authenticated corporate MCP. Derive the person from transport, authorize before calling, return Delivery via structuredContent or JSON text. Key matches ^[A-Za-z0-9._:-]{1,128}$, nonblank subject <=500 and expected <=2000, dueAt safe nonnegative epoch ms. Rin retains a private reference and polls get after uncertainty. Only Astra executes.
+Expose the configured remote duty submit and get tools (e.g. `remote_duty_submit(Duty)` and `remote_duty_get({key})`) over authenticated remote MCP. Derive the person from transport, authorize before calling, return Delivery via structuredContent or JSON text. Key matches ^[A-Za-z0-9._:-]{1,128}$, nonblank subject <=500 and expected <=2000, dueAt safe nonnegative epoch ms. Rin retains a private reference and polls get after uncertainty. Execution remains strictly on the remote host.
 
 Apps IDs initiative-attention, initiative-assigned, initiative-results, initiative-apps. Optional initiative-rin for personal hosts only. Publish explicitly as owner on a fixture, inspect policy before activation, keep default approval and viewer checks. Never overwrite an existing user release. Grant initiative.view for duty data. The Attention and Apps pages additionally read initiative.preview for a selected private draft. Corporate adapters can feed normalized duties via submit/check or trusted sources.
 
-Rin adapter exports callAstra(call, "astra_duty_submit" | "astra_duty_get", duty, signal?) from rin/packages/rin/src/astra-mcp.ts. The trusted call(tool:string,args:Record<string,unknown>,signal?:AbortSignal) returns Promise<unknown>. Both calls require the original duty locally to verify returned terms. Only key is sent to get. No implicit retries. Check and decide are blocked in Apps even with wildcard plugin permissions. Use resolve to deny non-verifiers, plus optional verify(scope,duty,receipt):boolean for local receipt validation.
+Rin adapter exports callRemoteDuty(call, tools, "submit" | "get", duty, signal?) from rin/packages/rin/src/remote-mcp.ts, where `tools` (`RemoteDutyTools`) supplies the host-configured remote `submit` and `get` tool names. The trusted call(tool:string,args:Record<string,unknown>,signal?:AbortSignal) returns Promise<unknown>. Both calls require the original duty locally to verify returned terms. Only key is sent to get. No implicit retries. Check and decide are blocked in Apps even with wildcard plugin permissions. Use resolve to deny non-verifiers, plus optional verify(scope,duty,receipt):boolean for local receipt validation.
 
 ## Gateway and operator notes
 
@@ -114,7 +114,7 @@ window.niwa.ui.theme().resolved on mount and subscribe for changes, or
 inherit the CSS tokens without scripting. The embedded host root's data-theme
 and the Cockpit preference override defaults. No extra grant is needed.
 Local view items may include updatedAt, the journal timestamp for the current
-state. It is not a remote delivery timestamp or part of astra_duty_get.
+state. It is not a remote delivery timestamp or part of the remote duty get payload.
 The personal Rin summary additionally reads initiative.view. Development is
 separate and excluded from initiativeApps in both modes.
 

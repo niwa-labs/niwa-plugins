@@ -582,7 +582,7 @@ export function buildAppsActions(deps: AppsActionDeps): readonly Action<any, any
           now: timestamp,
         });
 
-        // 5. Evaluate Owner Override #1 policy (`fullAccessPlugins` / `autoApprovedActions` vs explicit approval).
+        // 5. Evaluate access policy (`fullAccessPlugins` / `autoApprovedActions` vs explicit approval).
         const prevApprovedActions = parseJsonStringArray(existingApp?.approvedActionsJson ?? null) ?? [];
         const prevApprovedExternal = parseJsonStringArray(existingApp?.approvedExternalJson ?? null) ?? [];
         const policyEval = evaluateReleasePolicy({

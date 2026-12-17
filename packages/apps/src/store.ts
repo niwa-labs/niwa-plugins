@@ -229,7 +229,7 @@ export interface CollectBundleOptions {
 /**
  * Collect all regular files of a bundle from inline HTML, a single file, or a directory tree.
  *
- * Security controls (Astra §2.7 item 1):
+ * Security controls:
  * - Rejects ALL symlinks (even internal symlinks) in bundles.
  * - Rejects path escapes, NUL bytes, reserved `_built/` collisions, and author build plugin configs.
  * - Rejects duplicate paths after Unicode NFC + case-insensitive normalization.

@@ -1,7 +1,7 @@
 /**
- * policy.ts — Niwa Apps access policy evaluation (Owner Override #1) and data schema compatibility checks.
+ * policy.ts — Niwa Apps access policy evaluation and data schema compatibility checks.
  *
- * Owner Override #1 (MANDATORY):
+ * Access policy rules:
  * - `apps({ fullAccessPlugins?: readonly string[] })` in `host.ts` grants Niwa Apps full automatic
  *   access to all actions of the listed plugins WITHOUT per-release manual approval prompts.
  * - `apps({ autoApprovedActions?: readonly string[] })` grants automatic access to specific actions
@@ -279,7 +279,7 @@ export function evaluateReleasePolicy(input: PolicyEvaluationInput): PolicyEvalu
 
 /**
  * Check whether activating a release with `target` data schema is compatible with the
- * currently active `current` data schema (Astra §2.7 item 5).
+ * currently active `current` data schema.
  */
 export function checkDataSchemaCompatibility(
   current: AppDataSchema | undefined,

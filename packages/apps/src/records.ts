@@ -53,7 +53,7 @@ export function appVersion(value: string): AppVersion {
 export const AppReportKind = z.enum(["error", "unhandledrejection", "custom"]);
 export type AppReportKind = z.infer<typeof AppReportKind>;
 
-/** Release approval state under Owner Override #1 (`fullAccessPlugins` vs explicit approval). */
+/** Release approval state (`fullAccessPlugins` vs explicit approval). */
 export const AppApprovalStatus = z.enum(["approved", "pendingApproval", "rejected"]);
 export type AppApprovalStatus = z.infer<typeof AppApprovalStatus>;
 

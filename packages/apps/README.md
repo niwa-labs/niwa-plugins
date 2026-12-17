@@ -72,7 +72,7 @@ workflow.inspect permissions and approve with expectedHead set to null.
 For a managed upgrade pass the last installed digest to developmentApp and
 app.approve. Skip removed or user-modified releases. Roll back using
 app.activate with the previous version and the expected current head.
-The view requires neither Rin nor Astra and is never published on import.
+The view is standalone and is never published on import.
 
 Open /a/development/ as owner. Search considers the latest 80 accessible
 runs. The continuous meter shows the exact share of known phases completed.

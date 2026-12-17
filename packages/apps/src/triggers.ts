@@ -1,6 +1,6 @@
 /**
  * triggers.ts — generation-atomic trigger dispatcher, schedule reconciler, and
- * transactional `(appId, generation, triggerId, occurrence)` deduplication engine (Astra §2.7 item 4).
+ * transactional `(appId, generation, triggerId, occurrence)` deduplication engine.
  *
  * Guarantees:
  * - Every firing is checked inside ONE synchronous SQLite transaction against the current

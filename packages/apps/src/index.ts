@@ -1,10 +1,10 @@
 /**
  * `@niwa-labs/niwa-apps` — published sandboxed interactive web apps hosted on Niwa.
  *
- * Key properties (Astra §2.7 + Owner Override #1):
+ * Key properties:
  * - Zero-ceremony single plain HTML file (`app.publish({ id, html, expectedHead })`, own KV by default)
  *   AND directory/TSX/React bundles compiled ONCE at publish time (never on view).
- * - Owner Override #1: `apps({ fullAccessPlugins?: readonly string[] })` in `host.ts` grants Niwa Apps
+ * - Host-configured access policy: `apps({ fullAccessPlugins?: readonly string[] })` in `host.ts` grants Niwa Apps
  *   automatic full access to selected plugins without per-release approval prompts; unlisted plugins
  *   require explicit owner approval (`pendingApproval` -> `app.approve`).
  * - Generation-atomic `app.publish` + `app.activate`: each release pins
@@ -94,7 +94,7 @@ export interface AppsOptions {
   /** Optional custom author resolver (defaults to mapping session callers to their `s-...` id). */
   readonly resolveAuthor?: (caller: Caller, journal: JournalReader | undefined) => string | undefined;
   /**
-   * Owner Override #1: Plugins that Niwa Apps receive full automatic access to without
+   * Plugins that Niwa Apps receive full automatic access to without
    * per-release approval prompts (e.g. `["forge", "memory", "commitments", "sessions"]`).
    * Unlisted plugins remain closed / require explicit approval (`pendingApproval` -> `app.approve`).
    */

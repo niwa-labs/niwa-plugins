@@ -1,7 +1,7 @@
 /**
  * Workflow discovery, atomic pre-publish validation (`workflow.check`),
  * and immutable prepared registrations (`workflow.register` without mutating live bindings)
- * for generation-atomic Niwa App releases (Astra §2.7).
+ * for generation-atomic Niwa App releases.
  */
 
 import { createHash } from "node:crypto";
@@ -201,7 +201,7 @@ export async function checkBundleWorkflows(
 /**
  * Prepare IMMUTABLE workflow registrations for a release BEFORE the atomic generation commit.
  *
- * Key safety guarantee (Astra §2.7 item 3):
+ * Key safety guarantee:
  * - NEVER mutates an existing live `wf-...` id before commit!
  * - Each distinct `(appId, scriptHash)` is registered once as its own immutable `(workflowId, workflowVersion)`.
  * - Prepared registrations do NOT install triggers or run by themselves; only the committed
