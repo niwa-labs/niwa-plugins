@@ -80,6 +80,7 @@ export interface ModelSpec {
   readonly model: string;
   readonly effort?: string;
   readonly sessionProfile?: string;
+  readonly mode?: "ask" | "auto" | "full";
   readonly vendor?: string;
   readonly options?: Readonly<Record<string, unknown>>;
 }
@@ -421,6 +422,7 @@ export interface CatalogModel {
   readonly supportsLiveSteer: boolean;
   readonly recommendedRoles: readonly MemberRole[];
   readonly sessionProfile?: string;
+  readonly mode?: "ask" | "auto" | "full";
   readonly vendor?: string;
   readonly options?: Readonly<Record<string, unknown>>;
   readonly budgets?: readonly MissionBudget[];

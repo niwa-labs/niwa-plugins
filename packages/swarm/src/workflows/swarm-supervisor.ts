@@ -28,6 +28,7 @@ interface ModelSpecPayload {
   model: string;
   effort?: string;
   sessionProfile?: string;
+  mode?: "ask" | "auto" | "full";
   vendor?: string;
   options?: Record<string, unknown>;
 }
@@ -68,6 +69,7 @@ export default workflow(
     uses: [
       "niwa.records.read",
       "box.harness",
+      "session.overview",
       "session.start",
       "session.turn-submit",
       "session.operation.get",
@@ -125,6 +127,26 @@ export default workflow(
       { key: `bind-${epoch}` },
     );
 
+    const resolveStartMode = async (
+      spec: ModelSpecPayload,
+      key: string,
+    ): Promise<"ask" | "auto" | "full" | undefined> => {
+      if (spec.mode !== undefined) return spec.mode;
+      try {
+        const overview = (await niwa.call("session.overview", {}, { key })) as {
+          harnesses?: Array<{ name: string; control?: { modes?: string[] } }>;
+          profiles?: Array<{ name: string; harness: string }>;
+        };
+        const targetHarness =
+          (spec.sessionProfile && overview.profiles?.find((pr) => pr.name === spec.sessionProfile)?.harness) ||
+          spec.harness;
+        const harness = overview.harnesses?.find((h) => h.name === targetHarness);
+        return harness?.control?.modes?.includes("full") ? "full" : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
     for (let iter = 0; ; iter += 1) {
       const batch = (await niwa.call(
         "swarm.drain",
@@ -180,7 +202,10 @@ export default workflow(
                 // Idle-open persistent isolated session (prompt: "", context: "isolated", persistent: true)
                 // `session.start` forbids combining `profile` with `model` or `effort`; use `profile`
                 // whenever the catalog specifies one and no explicit effort override is requested.
+                // Boxed Swarm sessions default to `mode: "full"` when supported by the harness while
+                // keeping the host OS sandbox strictly active (never disabling `box`).
                 const useProfile = p.model.sessionProfile !== undefined && p.model.effort === undefined;
+                const mode = await resolveStartMode(p.model, `${baseKey}-mode`);
                 const started = (await niwa.call(
                   "session.start",
                   {
@@ -193,6 +218,7 @@ export default workflow(
                           ...(p.model.model === "default" ? {} : { model: p.model.model }),
                           ...(p.model.effort ? { effort: p.model.effort } : {}),
                         }),
+                    ...(mode ? { mode } : {}),
                     prompt: "",
                     context: "isolated",
                     persistent: true,
@@ -319,6 +345,7 @@ export default workflow(
                   visibleActions?: string[];
                 };
                 const useProfile = p.to.sessionProfile !== undefined && p.to.effort === undefined;
+                const mode = await resolveStartMode(p.to, `${baseKey}-mode`);
                 const started = (await niwa.call(
                   "session.start",
                   {
@@ -331,6 +358,7 @@ export default workflow(
                           ...(p.to.model === "default" ? {} : { model: p.to.model }),
                           ...(p.to.effort ? { effort: p.to.effort } : {}),
                         }),
+                    ...(mode ? { mode } : {}),
                     prompt: "",
                     context: "isolated",
                     persistent: true,

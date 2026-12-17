@@ -7,7 +7,7 @@ import { gitRootResolve } from "@niwa-labs/niwa/git/records";
 import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
-import { harnessList, SessionTurnSettled } from "@niwa-labs/niwa/sessions/records";
+import { harnessList, sessionOverview, SessionTurnSettled } from "@niwa-labs/niwa/sessions/records";
 import { workflowStart } from "@niwa-labs/niwa/workflow/records";
 
 import { authorizeVerb, ensureMissionExists, resolveSwarmActor } from "./acl.ts";
@@ -417,8 +417,28 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         };
       };
 
+      const enrichCatalogModes = async (entries: CatalogModel[]): Promise<CatalogModel[]> => {
+        if (!api.actionMeta(sessionOverview.name)) return entries;
+        const overview = await api.call(sessionOverview, {});
+        const modesByHarness = new Map(
+          overview.harnesses.map((h) => [String(h.name), h.control?.modes ?? []] as const),
+        );
+        const harnessByProfile = new Map(
+          overview.profiles.map((p) => [p.name, String(p.harness)] as const),
+        );
+        return entries.map((entry) => {
+          if (entry.mode !== undefined) return entry;
+          const targetHarness = entry.sessionProfile
+            ? (harnessByProfile.get(entry.sessionProfile) ?? entry.harness)
+            : entry.harness;
+          return modesByHarness.get(targetHarness)?.includes("full")
+            ? { ...entry, mode: "full" as const }
+            : entry;
+        });
+      };
+
       const loadCatalog = async (ctx: ActionContext): Promise<CatalogModel[]> => {
-        if (options.catalog !== undefined) return [...options.catalog];
+        if (options.catalog !== undefined) return enrichCatalogModes([...options.catalog]);
         if (api.actionMeta(harnessList.name)) {
           const listed = await ctx.step(harnessList, { limit: 100 });
           if (listed.items.length > 0) {
@@ -435,10 +455,10 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             // The host-default sentinel (built-in coordinator model) stays approved so inherited
             // models keep passing the same catalog gate.
             const hasDefault = fromHost.some((c) => c.harness === "default" && c.model === "default");
-            return hasDefault ? fromHost : [...fromHost, ...DEFAULT_CATALOG];
+            return enrichCatalogModes(hasDefault ? fromHost : [...fromHost, ...DEFAULT_CATALOG]);
           }
         }
-        return [...DEFAULT_CATALOG];
+        return enrichCatalogModes([...DEFAULT_CATALOG]);
       };
 
       const launchActor = (

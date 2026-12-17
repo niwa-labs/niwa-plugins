@@ -100,7 +100,7 @@ export function resolveApprovedModel(
       message: `Model "${requested.model}" on "${requested.harness}" is not in approved catalog`,
     });
   }
-  for (const field of ["vendor", "sessionProfile"] as const) {
+  for (const field of ["vendor", "sessionProfile", "mode"] as const) {
     const asked = requested[field];
     if (asked !== undefined && asked !== entry[field]) {
       throw new SwarmDomainError({
@@ -133,6 +133,7 @@ export function resolveApprovedModel(
     model: requested.model,
     ...(requested.effort === undefined ? {} : { effort: requested.effort }),
     ...(entry.sessionProfile === undefined ? {} : { sessionProfile: entry.sessionProfile }),
+    ...(entry.mode === undefined ? {} : { mode: entry.mode }),
     ...(entry.vendor === undefined ? {} : { vendor: entry.vendor }),
     ...(options === undefined ? {} : { options }),
   };

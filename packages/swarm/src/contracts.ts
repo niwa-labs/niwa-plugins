@@ -207,12 +207,17 @@ export class SwarmDeniedError extends Error {
   }
 }
 
+export const SessionModeSchema = z.enum(["ask", "auto", "full"]);
+export type SessionMode = z.infer<typeof SessionModeSchema>;
+
 export const ModelSpecSchema = z.strictObject({
   harness: z.string().min(1).max(128),
   model: z.string().min(1).max(128),
   effort: z.string().min(1).max(64).optional(),
   /** Host session profile forwarded as `profile` on `session.start`. */
   sessionProfile: z.string().min(1).max(128).optional(),
+  /** Permission mode forwarded as `mode` on `session.start` when supported by the harness. */
+  mode: SessionModeSchema.optional(),
   /** Explicit model vendor/generation (used for strict reviewer independence). */
   vendor: z.string().min(1).max(64).optional(),
   /** Harness-kind options block, e.g. `{ ncode: { mode, prompt } }` or `{ pi: {...} }`. */
@@ -602,6 +607,7 @@ export const CatalogModelSchema = z.strictObject({
   supportsLiveSteer: z.boolean(),
   recommendedRoles: z.array(MemberRoleSchema),
   sessionProfile: z.string().min(1).max(128).optional(),
+  mode: SessionModeSchema.optional(),
   vendor: z.string().min(1).max(64).optional(),
   options: z.record(z.string().min(1).max(64), z.unknown()).optional(),
   /** Budgets this model is recommended for (hint only; absent means all budgets). */

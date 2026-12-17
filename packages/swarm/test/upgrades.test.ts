@@ -1,5 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import { eq } from "drizzle-orm";
+import { workflowList } from "@niwa-labs/niwa/workflow/records";
+import {
+  baseStack,
+  createNiwa,
+  eventually,
+  fakeHarness,
+  git,
+  openBoxes,
+  sessions,
+  tempHome,
+  testClock,
+  workflow,
+} from "@niwa-labs/niwa/testing";
 import { authenticatedReviewer } from "../src/acl.ts";
 import type { SwarmActor } from "../src/acl.ts";
 import type { CatalogModel } from "../src/contracts.ts";
@@ -13,6 +26,7 @@ import {
 import {
   swarm,
   swarmAdd,
+  swarmCommandsTable,
   swarmLaunch,
   swarmModel,
   swarmModels,
@@ -255,4 +269,157 @@ describe("swarm.launch / add / model / models with the approved catalog and budg
       await home.cleanup();
     }
   });
+
+  test("autonomous mode passes mode: 'full' when harness supports it (including zcode profile) and omits it for harnesses without 'full'", async () => {
+    const home = await tempHome();
+    const host = createNiwa({ home: home.path });
+    const stack = baseStack();
+
+    const zcode = fakeHarness({ id: "zcode" });
+    (zcode.instance.sides.control!.launch as { model: boolean; effort: string[]; modes: string[] }).model = true;
+    (zcode.instance.sides.control!.launch as { modes: string[] }).modes = ["ask", "auto", "full"];
+    const zcodeStartModes: Array<string | undefined> = [];
+    const origZcodeStart = zcode.control.start.bind(zcode.control);
+    zcode.control.start = async (opts) => {
+      zcodeStartModes.push(opts.mode);
+      return origZcodeStart(opts);
+    };
+
+    const deepseek = fakeHarness({ id: "deepseek" });
+    (deepseek.instance.sides.control!.launch as { modes: string[] }).modes = ["ask"];
+    const deepseekStartModes: Array<string | undefined> = [];
+    const origDeepseekStart = deepseek.control.start.bind(deepseek.control);
+    deepseek.control.start = async (opts) => {
+      deepseekStartModes.push(opts.mode);
+      return origDeepseekStart(opts);
+    };
+
+    const plain = fakeHarness({ id: "plain" });
+    const plainStartModes: Array<string | undefined> = [];
+    const origPlainStart = plain.control.start.bind(plain.control);
+    plain.control.start = async (opts) => {
+      plainStartModes.push(opts.mode);
+      return origPlainStart(opts);
+    };
+
+    const catalog: CatalogModel[] = [
+      entry({ harness: "zcode", model: "default", sessionProfile: "zcode-verify" }),
+      entry({ harness: "zcode", model: "guarded", mode: "auto" }),
+      entry({ harness: "deepseek", model: "default" }),
+      entry({ harness: "plain", model: "default" }),
+    ];
+
+    host.use(
+      ...stack.plugins.filter((p) => p.name !== "sessions"),
+      sessions({
+        harnesses: [zcode.binding, deepseek.binding, plain.binding],
+        profiles: {
+          "zcode-verify": { harness: "zcode", description: "Boxed ZCode verifier" },
+        },
+        sandbox: openBoxes(),
+        niwaMcp: { command: "echo", args: [] },
+      }),
+      git({ cleanup: false }),
+      swarm({
+        catalog,
+        presets: [
+          {
+            id: "standard",
+            title: "Standard",
+            description: "Standard",
+            workspaceMode: "inherit",
+            requireIndependentReview: true,
+            maxLiveMembers: 8,
+            maxDepth: 2,
+            coordinatorModel: { harness: "plain", model: "default" },
+            policy: {
+              defaultWorkspaceMode: "inherit",
+              requireIndependentReview: true,
+              maxLiveMembers: 8,
+              maxDepth: 2,
+            },
+          },
+        ],
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "mode-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+      workflow({ scheduledPrompts: false }),
+    );
+    await host.serve();
+    try {
+      await eventually(async () => {
+        const { items } = await host.call(workflowList, {});
+        return items.some((i) => i.builtin?.plugin === "swarm");
+      }, 45_000);
+
+      // Catalog enrichment marks zcode as mode: "full", keeps explicit mode: "auto", and leaves deepseek/plain unset
+      const pre = await host.call(swarmPreflight, { rootPin: { id: "root_m", rev: 1 }, profile: "standard" });
+      expect(pre.models.find((m) => m.harness === "zcode" && m.model === "default")?.mode).toBe("full");
+      expect(pre.models.find((m) => m.harness === "zcode" && m.model === "guarded")?.mode).toBe("auto");
+      expect(pre.models.find((m) => m.harness === "deepseek")?.mode).toBeUndefined();
+      expect(pre.models.find((m) => m.harness === "plain")?.mode).toBeUndefined();
+
+      // Anti-spoofing: callers cannot request an unapproved mode
+      expect(() =>
+        resolveApprovedModel(pre.models, { harness: "zcode", model: "guarded", mode: "full" }),
+      ).toThrow(/mode/);
+
+      const launched = await host.call(swarmLaunch, {
+        rootPin: { id: "root_m", rev: 1 },
+        profile: "standard",
+        goal: "Verify autonomous sandboxed modes across harnesses",
+        autoStartCoordinator: true,
+        key: "launch-modes",
+      });
+      await host.call(swarmAdd, {
+        mission: launched.mission,
+        key: "add-review",
+        name: "review",
+        role: "verifier",
+        model: { harness: "zcode", model: "default" },
+        brief: "Verify candidate changes",
+      });
+      await host.call(swarmAdd, {
+        mission: launched.mission,
+        key: "add-ds",
+        name: "ds",
+        model: { harness: "deepseek", model: "default" },
+        brief: "Run read-only audit",
+      });
+
+      await eventually(() => {
+        const cmds = host.db.client
+          .select()
+          .from(swarmCommandsTable)
+          .where(eq(swarmCommandsTable.m, launched.mission))
+          .all();
+        return cmds.length === 3 && cmds.every((c) => c.state === "acknowledged");
+      }, 55_000);
+
+      expect(zcodeStartModes).toEqual(["full"]);
+      expect(deepseekStartModes).toEqual([undefined]);
+      expect(plainStartModes).toEqual([undefined]);
+
+      // Verify `box` was NEVER disabled on any session.start call and only zcode got mode: "full"
+      const startedRecords = (await host.records.read()).filter((r) => r.type === "session.started");
+      expect(startedRecords).toHaveLength(3);
+      for (const rec of startedRecords) {
+        const data = rec.data as { session?: string; mode?: unknown; box?: unknown };
+        expect(data.box).not.toBe(false);
+        if (data.session?.startsWith("zcode ")) {
+          expect(data.mode).toBe("full");
+        } else {
+          expect(data.mode).not.toBe("full");
+        }
+      }
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  }, 120_000);
 });
