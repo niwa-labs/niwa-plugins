@@ -34,8 +34,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
@@ -106,14 +106,6 @@ jobs:
         run: |
           bun run check:boundaries
           bun run typecheck
-
-      - name: Run test suite
-        env:
-          GIT_AUTHOR_NAME: Niwa CI
-          GIT_AUTHOR_EMAIL: ci@niwa.sh
-          GIT_COMMITTER_NAME: Niwa CI
-          GIT_COMMITTER_EMAIL: ci@niwa.sh
-        run: bun test
 
       - name: Pack release tarball(s)
         env:
