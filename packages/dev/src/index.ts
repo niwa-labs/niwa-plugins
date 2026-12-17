@@ -25,7 +25,7 @@ export function dev(options: DevOptions) {
       file: fileURLToPath(new URL("./workflows/start.ts", import.meta.url)),
     });
     registerSteps(api, options, projects);
-    if (options.projects.some(p => p.pstack || p.procedures?.length)) linkCancellation(api);
+    if (options.projects.some(p => p.pstack || p.procedures?.length || p.session)) linkCancellation(api);
     const pending = new Map<string, { hash: string; promise: Promise<DevStarted> }>();
     async function launch(ref: string, task: DevTask, ctx: ActionContext) {
       let saved = reservation(api, ref);

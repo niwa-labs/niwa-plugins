@@ -64,6 +64,8 @@ export const swarmPreflight = actionRef("swarm.preflight", {
     autoStartCoordinator: z.boolean().optional(),
     /** Check whether dev/start may launch this exact project. Does not grant access. */
     devStartRoot: z.string().min(1).optional(),
+    /** Trusted host-only binding to an admitted dev/start workflow run. */
+    devStartRun: z.string().min(1).max(128).optional(),
     budget: MissionBudgetSchema.optional(),
   }),
   output: z.strictObject({
@@ -102,6 +104,8 @@ export const swarmLaunch = actionRef("swarm.launch", {
       policyRev: z.number().int().positive().optional(),
       budget: MissionBudgetSchema.optional(),
       cleanup: WorktreeCleanupPolicy.optional(),
+      /** Trusted host-only binding to an admitted dev/start workflow run. */
+      devStartRun: z.string().min(1).max(128).optional(),
       key: IdempotencyKeySchema,
     })
     .refine((v) => !(v.autoStartCoordinator && v.coordinator), {
@@ -301,6 +305,8 @@ export const swarmStatus = actionRef("swarm.status", {
   input: z.strictObject({
     mission: MissionIdSchema.optional(),
     member: z.string().min(1).max(64).optional(),
+    /** Trusted host-only binding to an admitted dev/start workflow run. */
+    devStartRun: z.string().min(1).max(128).optional(),
     cursor: CursorSchema.optional(),
     limit: LimitSchema.optional(),
   }),

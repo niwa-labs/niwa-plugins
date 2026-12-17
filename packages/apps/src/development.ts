@@ -132,6 +132,8 @@ const engines={session:"Один исполнитель",workflow:"Сценар�
 const ends={research:"Исследование",local:"Локальные изменения",pr:"Pull request",merge:"Слияние",release:"Выпуск",deploy:"Выкладка"};
 const phaseNames={Route:"Допуск",Execute:"Выполнение",Verify:"Проверка",Deliver:"Результат"};
 const stepNames={"dev.internal.plan":"Проверка прав и проекта","dev.internal.capture":"Снимок интерфейса","dev.internal.check":"Проверка проекта","dev.internal.team":"Старт координатора","dev.internal.status":"Результат миссии","dev.internal.child":"Запуск сценария","dev.internal.result":"Проверка результата","dev.internal.supply":"Передача на поставку","dev.internal.verify":"Подтверждение версии","session.start":"Запуск исполнителя","session.ask":"Работа исполнителя","session.end":"Закрытие сессии","niwa.wait":"Ожидание результата"};
+const devStepValue=r=>r&&typeof r==="object"&&r.data&&typeof r.data==="object"&&"value" in r.data?r.data.value:r;
+const devStepKey=t=>typeof t?.id==="string"?t.id.replace(/^label:/,""):"";
 const reasons={"matched a pinned project procedure":"Для этой задачи есть сценарий проекта","bounded read-only investigation":"Исследование без изменения файлов","one executor and project checks":"Локальная правка с проверками проекта","investigation with sources":"Исследование с проверкой источников","verified pull request with separate roles":"Раздельные роли и обязательная проверка PR","coordinator manages changing work streams":"Координатор распределяет работу по мере уточнения задачи","host policy selected an eligible executor":"Исполнитель определён политикой проекта","available team for local work":"Доступна команда для локальной работы"};
 function routing(goal,meta){
  const route=add(goal,"div","","route");
@@ -274,7 +276,7 @@ function render(entry,d){
   tracks.set(t.branch,index);
  }
  function checkStatus(row,t){
-   if(t.action==="dev.internal.check"&&t.status==="completed"){
+   if((t.action==="dev.internal.check"||(t.action==="niwa.wait"&&/^test-\d+:wait$/.test(devStepKey(t))))&&t.status==="completed"){
      const cell=row.querySelector(".status");
      if(t.id!==d.localCheckId||typeof d.localCheck?.passed!=="boolean"){cell.textContent="Выполнено";return}
      cell.textContent=d.localCheck.passed?"Пройдено":"Ошибка";
@@ -328,7 +330,7 @@ function render(entry,d){
 let entries=[], selected="", seq=0, busy=false, nextCursor, oldPage=false;
 const historyButton=$("history");
 async function developmentData(d,run){
- const plan=d.steps?.find(t=>t.action==="dev.internal.plan");
+ const plan=d.steps?.find(t=>t.action==="dev.internal.plan"||(t.action==="niwa.wait"&&devStepKey(t)==="authorize:wait"));
  if(!plan||(devPin&&d.origin?.workflow!==devPin))return;
  const read=async q=>{
    const data=await api.call("workflow.inspect",{run,...q});
@@ -344,12 +346,12 @@ async function developmentData(d,run){
  d.development=args&&Object.hasOwn(engines,args.executor)?args:{executor:d.status.outcome?.result?.executor||"DevStart"};
  const visual=d.status.outcome?.result?.visual;
  if(visual&&args?.task?.visual===visual.scenario){
-   const parts=d.steps.filter(t=>t.action==="dev.internal.capture"&&t.status==="completed");
+   const parts=d.steps.filter(t=>(t.action==="dev.internal.capture"||(t.action==="niwa.wait"&&(devStepKey(t)==="before:wait"||devStepKey(t)==="after:wait")))&&t.status==="completed");
    if(parts.length===2)try{
      const previews=await Promise.all(parts.map(async t=>{
        const {step}=await read({step:t.id,includeResult:true,includeArgs:false,maxBytes:65536});
        if(step?.id!==t.id)throw Error("wrong preview");
-       return step.result;
+       return devStepValue(step.result);
      }));
      const images=["before","after"].map(phase=>previews.find(p=>p?.phase===phase&&p.id===visual.scenario&&p.hash===visual[phase]
        &&p.width===visual.width&&p.height===visual.height&&p.theme===visual.theme
@@ -357,15 +359,15 @@ async function developmentData(d,run){
      if(images.every(Boolean))d.images=images;
    }catch{d.images=undefined}
  }
- const gate=d.steps.findLast(t=>t.action==="dev.internal.check"&&t.status==="completed");
+ const gate=d.steps.findLast(t=>(t.action==="dev.internal.check"||(t.action==="niwa.wait"&&/^test-\d+:wait$/.test(devStepKey(t))))&&t.status==="completed");
  if(gate){
    const {step}=await read({step:gate.id,includeResult:true,includeArgs:false});
-   if(step?.id===gate.id){d.localCheck=step.result;d.localCheckId=step.id}
+   if(step?.id===gate.id){d.localCheck=devStepValue(step.result);d.localCheckId=step.id}
  }
- const start=d.steps.find(t=>["dev.internal.child","dev.internal.team","session.start"].includes(t.action)&&t.status==="completed");
+ const start=d.steps.find(t=>(["dev.internal.child","dev.internal.team","session.start"].includes(t.action)||(t.action==="niwa.wait"&&["start-child:wait","team:wait","engineer:wait"].includes(devStepKey(t))))&&t.status==="completed");
  if(start&&!d.status.outcome?.result){
    const {step}=await read({step:start.id,includeResult:true});
-   if(step?.id===start.id)d.related=step.result;
+   if(step?.id===start.id)d.related=devStepValue(step.result);
  }
 }
 function options(){

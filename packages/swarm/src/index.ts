@@ -443,9 +443,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
       const launchActor = (
         ctx: ActionContext,
         verb: "preflight" | "launch",
-        input: { rootPin: RootPin; profile?: string; autoStartCoordinator?: boolean; cleanup?: string },
+        input: { rootPin: RootPin; profile?: string; autoStartCoordinator?: boolean; cleanup?: string; devStartRun?: string },
       ): { actor: SwarmActor; delegated?: DevStartPolicy } => {
-        const delegated = devStartActor(api, options.devStart, ctx.caller);
+        const delegated = devStartActor(api, options.devStart, ctx.caller, input.devStartRun);
         if (delegated && options.devStart) {
           if (!input.autoStartCoordinator || input.cleanup !== undefined) {
             throw new SwarmDeniedError("dev-start-policy", "Access denied");
@@ -460,11 +460,14 @@ export function swarm(options: SwarmOptions = {}): Plugin {
       const resolveAndAuthorize = (
         ctx: ActionContext,
         verb: Parameters<typeof authorizeVerb>[2],
-        opts?: { mission?: string; channel?: string; allowSupervisorUnboundRun?: boolean },
+        opts?: { mission?: string; channel?: string; allowSupervisorUnboundRun?: boolean; devStartRun?: string },
       ): { db: PluginDb; actor: SwarmActor; missionId: string } => {
         const db = requireDb(api);
+        if (opts?.devStartRun !== undefined && (!options.devStart || !opts.mission || (verb !== "status" && verb !== "cancel"))) {
+          throw new SwarmDeniedError("dev-start-policy", "Access denied");
+        }
         if (options.devStart && opts?.mission && (verb === "status" || verb === "cancel")) {
-          const delegated = devStartActor(api, options.devStart, ctx.caller);
+          const delegated = devStartActor(api, options.devStart, ctx.caller, opts.devStartRun);
           if (delegated) {
             checkDevStartMission(api, options.devStart, delegated.principalId, opts.mission);
             return { db, actor: delegated, missionId: opts.mission };
@@ -625,6 +628,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             const db = requireDb(api);
             const attached = input.coordinator === "current" ? currentSession(api.journal?.(), ctx.caller) : undefined;
             const member = attached && resolveSwarmActor(db, ctx.caller);
+            if (attached && input.devStartRun !== undefined) {
+              throw new SwarmDeniedError("dev-start-policy", "Access denied");
+            }
             // Once attached, the same principal may replay only the exact launch that attached it.
             const { actor, delegated } = member?.kind === "member"
               ? { actor: member, delegated: undefined }
@@ -736,7 +742,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               throw new SwarmDeniedError("expired-session", "Access denied");
             }
             if (delegated && !attached &&
-                devStartActor(api, options.devStart, ctx.caller)?.principalId !== actor.principalId) {
+                devStartActor(api, options.devStart, ctx.caller, input.devStartRun)?.principalId !== actor.principalId) {
               throw new SwarmDeniedError("expired-dev-start", "Access denied");
             }
             const concurrent = getReservation();
@@ -1386,7 +1392,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           effect: "read",
           recovery: "repeat",
           run(input, ctx) {
-            const { db, missionId } = resolveAndAuthorize(ctx, "status", { mission: input.mission });
+            const { db, missionId } = resolveAndAuthorize(ctx, "status", { mission: input.mission, devStartRun: input.devStartRun });
             const mission = ensureMissionExists(db, missionId);
             const at = now();
             const row = buildMissionRow(db, mission, at);

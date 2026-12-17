@@ -52,9 +52,16 @@ export function devStartActor(
   api: PluginApi,
   policy: DevStartPolicy | undefined,
   caller: Caller,
+  devStartRun?: string,
 ): Extract<SwarmActor, { kind: "external" }> | undefined {
-  const run = callerRun(caller);
-  if (!policy || !run || !trustedBuiltinRun(api, run, "dev", "start")) return;
+  if (devStartRun !== undefined && caller.kind !== "host") {
+    throw new SwarmDeniedError("dev-start-policy", "Access denied");
+  }
+  const run = devStartRun ?? callerRun(caller);
+  if (!policy || !run || !trustedBuiltinRun(api, run, "dev", "start")) {
+    if (devStartRun !== undefined) throw new SwarmDeniedError("dev-start-policy", "Access denied");
+    return;
+  }
   const journal = api.journal!()!;
   for (const type of [RunFinished.name, RunSuperseded.name]) {
     if (journal.find({ type, field: "run", equals: run }).length > 0) {
