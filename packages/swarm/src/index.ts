@@ -1008,7 +1008,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   key: "coordinator:g1", kind: "provision", member: "coordinator", gen: 1,
                   payload: {
                     memberId: coordId, memberName: "coordinator", role: "coordinator", model: coordinatorModel,
-                    workspaceId: "ws_root", workspaceMode: "inherit", cwd: resolvedRoot.local,
+                    workspaceId: "ws_root", workspaceMode: "inherit", missionWorkspaceMode: policy.defaultWorkspaceMode,
+                    cwd: resolvedRoot.local,
                     visibleActions: visibleActionsForRole("coordinator"), startKey: coordStartKey,
                     briefText: [finalGoal.title, finalGoal.line, finalGoal.details]
                       .filter((part, index, parts) => part && parts.indexOf(part) === index).join("\n"),

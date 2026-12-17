@@ -760,6 +760,7 @@ export function addMembersInTx(params: {
         model: approvedModel,
         workspaceId: memberWorkspaceId,
         workspaceMode,
+        missionWorkspaceMode: policy.defaultWorkspaceMode,
         repo: rootWorkspace.pathRef,
         base: rootWorkspace.base,
         cwd: memberWorkspaceRow?.pathRef ?? rootWorkspace.pathRef,

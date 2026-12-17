@@ -800,4 +800,216 @@ describe("Work graph DAG, independent cross-review gates, and exact Kimi-style C
       await home.cleanup();
     }
   });
+
+  test("projector auto-recovers 0-turn evicted sessions reusing workspace with bounded retries, and marks started sessions blocked on failure", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    const sessionFixture = plugin("sessions", (api) => {
+      api.declare(
+        SessionStarted,
+        SessionOperationQueued,
+        SessionAdmissionChanged,
+        SessionTurnStarted,
+        SessionTurnSettled,
+      );
+    });
+    host.use(
+      sessionFixture,
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "evict-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const { mission } = await host.call(swarmLaunch, {
+        rootPin: { id: "root_evict", rev: 1 },
+        profile: "isolated-branches",
+        goal: "Recover 0-turn evicted worker sessions cleanly",
+        key: "launch-evict",
+      });
+      await host.call(swarmAdd, {
+        mission,
+        key: "add-world",
+        name: "world",
+        brief: "Implement timeline runner",
+      });
+      await host.call(swarmAdd, {
+        mission,
+        key: "add-started",
+        name: "started-worker",
+        brief: "Implement scoreboard",
+      });
+
+      const drained1 = await host.call(swarmDrain, { mission, epoch: 1, limit: 8 });
+      const worldCmd1 = drained1.commands.find((c) => c.member === "world")!;
+      const startedCmd1 = drained1.commands.find((c) => c.member === "started-worker")!;
+
+      const worldRow0 = host.db.client
+        .select()
+        .from(swarmMembersTable)
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "world")))
+        .get()!;
+
+      await host.emit(SessionStarted, { id: "s-ed3a82" as never, session: "ncode mvs_evicted1" as never });
+      await host.call(swarmAck, {
+        mission,
+        epoch: 1,
+        id: worldCmd1.id,
+        fence: worldCmd1.fence,
+        status: "acknowledged",
+        result: {
+          session: "s-ed3a82",
+          mark: "mark-world-1",
+          treeId: "wt-048026",
+          cwd: "/tmp/wt-048026",
+          handle: { session: "ncode mvs_evicted1", operation: `${worldCmd1.operationKey}:brief` },
+        },
+      });
+
+      // 1. 0-turn session queued in pool then fails cold resume -> auto-rotates to gen 2 reusing worktree!
+      await host.emit(SessionOperationQueued, {
+        v: 1,
+        id: "ev-q1",
+        at: START + 100,
+        rev: 1,
+        op: "tsub:73830445147d115585908f5a",
+        session: "ncode mvs_evicted1" as never,
+        action: "session.turn-submit",
+        routeLabel: "default",
+        ticket: 1,
+      });
+      await host.emit(SessionAdmissionChanged, {
+        v: 1,
+        id: "ev-f1",
+        at: START + 200,
+        rev: 2,
+        op: "tsub:73830445147d115585908f5a",
+        attempt: 1,
+        state: "failed",
+        scopeIds: ["pool:default"],
+        reason: 'harness "ncode" cannot serve control.resume right now: Resource not found: mvs_evicted1',
+        fence: 2,
+      });
+
+      const stAfter1 = await host.call(swarmStatus, { mission, member: "world" });
+      expect(stAfter1.roster.items[0]?.generation).toBe(2);
+      expect(stAfter1.roster.items[0]?.state).toBe("provisioning");
+
+      const gensAfter1 = host.db.client
+        .select()
+        .from(swarmGenerationsTable)
+        .where(and(eq(swarmGenerationsTable.m, mission), eq(swarmGenerationsTable.member, worldRow0.id)))
+        .all();
+      expect(gensAfter1.find((g) => g.gen === 1)).toMatchObject({ isCurrent: 0, status: "ended" });
+      expect(gensAfter1.find((g) => g.gen === 2)).toMatchObject({
+        isCurrent: 1,
+        status: "reserved",
+        session: null,
+        previous: 1,
+      });
+
+      const drained2 = await host.call(swarmDrain, { mission, epoch: 1, limit: 8 });
+      const worldCmd2 = drained2.commands.find((c) => c.member === "world" && c.gen === 2)!;
+      expect(worldCmd2.kind).toBe("provision");
+      expect(worldCmd2.payload).toMatchObject({
+        reuseWorkspace: true,
+        treeId: "wt-048026",
+        cwd: "/tmp/wt-048026",
+        oldSession: "s-ed3a82",
+        briefText: "Implement timeline runner",
+      });
+
+      // 2. Second failure triggers 2nd recovery (gen 3); third failure hits retry cap and marks blocked!
+      await host.emit(SessionStarted, { id: "s-ed3a83" as never, session: "ncode mvs_evicted2" as never });
+      await host.call(swarmAck, {
+        mission,
+        epoch: 1,
+        id: worldCmd2.id,
+        fence: worldCmd2.fence,
+        status: "acknowledged",
+        result: {
+          session: "s-ed3a83",
+          mark: "mark-world-2",
+          handle: { session: "ncode mvs_evicted2", operation: `${worldCmd2.operationKey}:brief` },
+        },
+      });
+      await host.emit(SessionOperationQueued, {
+        v: 1, id: "ev-q2", at: START + 300, rev: 1, op: "tsub:222222222222222222222222",
+        session: "ncode mvs_evicted2" as never, action: "session.turn-submit", routeLabel: "default", ticket: 2,
+      });
+      await host.emit(SessionAdmissionChanged, {
+        v: 1, id: "ev-f2", at: START + 400, rev: 2, op: "tsub:222222222222222222222222",
+        attempt: 1, state: "failed", scopeIds: ["pool:default"], reason: "Resource not found", fence: 2,
+      });
+      expect((await host.call(swarmStatus, { mission, member: "world" })).roster.items[0]?.generation).toBe(3);
+
+      const drained3 = await host.call(swarmDrain, { mission, epoch: 1, limit: 8 });
+      const worldCmd3 = drained3.commands.find((c) => c.member === "world" && c.gen === 3)!;
+      await host.emit(SessionStarted, { id: "s-ed3a84" as never, session: "ncode mvs_evicted3" as never });
+      await host.call(swarmAck, {
+        mission,
+        epoch: 1,
+        id: worldCmd3.id,
+        fence: worldCmd3.fence,
+        status: "acknowledged",
+        result: {
+          session: "s-ed3a84",
+          mark: "mark-world-3",
+          handle: { session: "ncode mvs_evicted3", operation: `${worldCmd3.operationKey}:brief` },
+        },
+      });
+      await host.emit(SessionOperationQueued, {
+        v: 1, id: "ev-q3", at: START + 500, rev: 1, op: "tsub:333333333333333333333333",
+        session: "ncode mvs_evicted3" as never, action: "session.turn-submit", routeLabel: "default", ticket: 3,
+      });
+      await host.emit(SessionAdmissionChanged, {
+        v: 1, id: "ev-f3", at: START + 600, rev: 2, op: "tsub:333333333333333333333333",
+        attempt: 1, state: "failed", scopeIds: ["pool:default"], reason: "Persistent provider failure", fence: 2,
+      });
+      const stExhausted = await host.call(swarmStatus, { mission, member: "world" });
+      expect(stExhausted.roster.items[0]?.generation).toBe(3);
+      expect(stExhausted.roster.items[0]?.state).toBe("blocked");
+      expect(stExhausted.roster.items[0]?.reason).toContain("Persistent provider failure");
+
+      // 3. A worker that already started turn 1 is NEVER auto-reprovisioned on admission failure -> marked blocked
+      await host.emit(SessionStarted, { id: "s-aa1122" as never, session: "ncode mvs_started1" as never });
+      await host.call(swarmAck, {
+        mission,
+        epoch: 1,
+        id: startedCmd1.id,
+        fence: startedCmd1.fence,
+        status: "acknowledged",
+        result: {
+          session: "s-aa1122",
+          mark: "mark-started-1",
+          handle: { session: "ncode mvs_started1", operation: `${startedCmd1.operationKey}:brief` },
+        },
+      });
+      await host.emit(SessionTurnStarted, { session: "ncode mvs_started1" as never, turn: 1 });
+      await host.emit(SessionOperationQueued, {
+        v: 1, id: "ev-qs", at: START + 700, rev: 1, op: "tsub:444444444444444444444444",
+        session: "ncode mvs_started1" as never, action: "session.turn-submit", routeLabel: "default", ticket: 4,
+      });
+      await host.emit(SessionAdmissionChanged, {
+        v: 1, id: "ev-fs", at: START + 800, rev: 2, op: "tsub:444444444444444444444444",
+        attempt: 1, state: "failed", scopeIds: ["pool:default"], reason: "Quota exhausted", fence: 2,
+      });
+      const stStarted = await host.call(swarmStatus, { mission, member: "started-worker" });
+      expect(stStarted.roster.items[0]?.generation).toBe(1);
+      expect(stStarted.roster.items[0]?.state).toBe("blocked");
+      expect(stStarted.roster.items[0]?.reason).toContain("Quota exhausted");
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
 });

@@ -171,6 +171,10 @@ export default workflow(
                   briefText: string;
                   startKey: string;
                   workspaceMode: string;
+                  missionWorkspaceMode?: string;
+                  reuseWorkspace?: boolean;
+                  treeId?: string;
+                  oldSession?: string;
                   cwd?: string;
                   visibleActions?: string[];
                   holder?: string;
@@ -179,8 +183,9 @@ export default workflow(
                 };
 
                 let cwd = p.cwd;
-                let treeId: string | undefined;
+                let treeId: string | undefined = p.treeId;
                 if (
+                  !p.reuseWorkspace &&
                   (p.workspaceMode === "branch" || p.workspaceMode === "share") &&
                   p.repo !== undefined
                 ) {
@@ -197,6 +202,18 @@ export default workflow(
                   )) as { id: string; path: string };
                   cwd = wt.path;
                   treeId = wt.id;
+                }
+
+                if (p.oldSession !== undefined) {
+                  try {
+                    await niwa.call(
+                      "session.end",
+                      { session: p.oldSession, reason: "zero-turn-session-evicted" },
+                      { key: `${baseKey}-end-old` },
+                    );
+                  } catch {
+                    // Dead or already-evicted session cleanup is best-effort.
+                  }
                 }
 
                 // Idle-open persistent isolated session (prompt: "", context: "isolated", persistent: true)
@@ -237,6 +254,24 @@ export default workflow(
                 }, { key: `${baseKey}-bind-session` });
                 unboundSession = undefined;
 
+                const isBranchMission = p.workspaceMode === "branch" || p.missionWorkspaceMode === "branch";
+                const branchRules =
+                  !isBranchMission
+                    ? []
+                    : p.role === "coordinator"
+                      ? [
+                          "Isolated-branch workflow: each worker edits in a dedicated local Git worktree branch and must make a local git commit (never git push) before review; verifiers inspect submitted branches from this root checkout via git diff, git show, or git archive without reading outside the repository.",
+                        ]
+                      : p.role === "verifier"
+                        ? [
+                            "Isolated-branch review rule: inspect worker commits strictly inside this repository using `git diff <base>..<commit>`, `git show <commit>`, or `git archive <commit>` (into a temporary directory inside the repo if needed, and remove it afterward). Do not probe paths outside the repository such as `~/.niwa/worktrees/*`; workers commit locally on their branches before submitting for review.",
+                          ]
+                        : p.workspaceMode === "branch"
+                          ? [
+                              "Isolated-branch commit rule: you work in a dedicated local Git worktree branch. Before submitting for review or posting final results, create a local `git commit` on your branch (NEVER `git push` or publish) so verifiers can inspect your commit from the root checkout, and report your branch name, commit SHA, base commit, and diff digest.",
+                            ]
+                          : [];
+
                 const memberPrompt = [
                   `[Niwa Swarm] mission=${mission} member=@${p.memberName} role=${p.role}${cwd ? ` cwd=${cwd}` : ""}`,
                   ...(p.role === "coordinator" ? [
@@ -250,6 +285,7 @@ export default workflow(
                     `Use Niwa MCP \`swarm.post\` (mission="${mission}", unique key, body starting with "@coordinator") to report progress, blockers, and final results (branch name, commit SHA, checks run).`,
                     "Read board updates via swarm.read and park via swarm.wait if waiting on others.",
                   ]),
+                  ...branchRules,
                   "",
                   p.briefText,
                 ].join("\n");

@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { and, eq } from "drizzle-orm";
 import { workflowList } from "@niwa-labs/niwa/workflow/records";
 import {
   baseStack,
@@ -417,6 +419,112 @@ describe("swarm.launch / add / model / models with the approved catalog and budg
           expect(data.mode).not.toBe("full");
         }
       }
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  }, 120_000);
+
+  test("isolated-branches supervisor prompts include local-commit rule for workers and root-checkout git review rule for verifiers", async () => {
+    const home = await tempHome();
+    const repo = join(home.path, "repo");
+    mkdirSync(repo, { recursive: true });
+    const runGit = (args: string[]) => {
+      const proc = Bun.spawnSync(["git", ...args], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test Author",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test Author",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+    };
+    runGit(["init", "-b", "main"]);
+    writeFileSync(join(repo, "README.md"), "hello\n");
+    runGit(["add", "README.md"]);
+    runGit(["commit", "-m", "Initial commit"]);
+
+    const host = createNiwa({ home: home.path });
+    const stack = baseStack();
+    const fake = fakeHarness({ id: "fake" });
+
+    host.use(
+      ...stack.plugins.filter((p) => p.name !== "sessions"),
+      sessions({
+        harnesses: [fake.binding],
+        sandbox: openBoxes(),
+        niwaMcp: { command: "echo", args: [] },
+      }),
+      git({ cleanup: false }),
+      swarm({
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "branch-repo",
+          local: repo,
+          base: "main",
+        }),
+      }),
+      workflow({ scheduledPrompts: false }),
+    );
+    await host.serve();
+    try {
+      await eventually(async () => {
+        const { items } = await host.call(workflowList, {});
+        return items.some((i) => i.builtin?.plugin === "swarm");
+      }, 45_000);
+
+      const launched = await host.call(swarmLaunch, {
+        rootPin: { id: "root_branch", rev: 1 },
+        profile: "isolated-branches",
+        goal: "Ship isolated branch changes with local verification",
+        autoStartCoordinator: true,
+        key: "launch-isolated",
+      });
+      await host.call(swarmAdd, {
+        mission: launched.mission,
+        key: "add-impl",
+        name: "impl",
+        brief: "Implement parser change",
+      });
+      await host.call(swarmAdd, {
+        mission: launched.mission,
+        key: "add-review",
+        name: "review",
+        role: "verifier",
+        workspace: "inherit",
+        brief: "Review parser change",
+      });
+
+      await eventually(() => {
+        const cmds = host.db.client
+          .select()
+          .from(swarmCommandsTable)
+          .where(and(eq(swarmCommandsTable.m, launched.mission), eq(swarmCommandsTable.kind, "provision")))
+          .all();
+        return cmds.length === 3 && cmds.every((c) => c.state === "acknowledged");
+      }, 55_000);
+
+      const coordPrompt = fake.control.sent.find((s) => s.includes("member=@coordinator")) ?? "";
+      const workerPrompt = fake.control.sent.find((s) => s.includes("member=@impl")) ?? "";
+      const verifierPrompt = fake.control.sent.find((s) => s.includes("member=@review")) ?? "";
+
+      expect(coordPrompt).toContain("Isolated-branch workflow");
+      expect(coordPrompt).toContain("never git push");
+
+      expect(workerPrompt).toContain("Isolated-branch commit rule");
+      expect(workerPrompt).toContain("local `git commit`");
+      expect(workerPrompt).toContain("NEVER `git push`");
+
+      expect(verifierPrompt).toContain("Isolated-branch review rule");
+      expect(verifierPrompt).toContain("git diff <base>..<commit>");
+      expect(verifierPrompt).toContain("git archive <commit>");
+      expect(verifierPrompt).toContain("Do not probe paths outside the repository");
     } finally {
       await host.close();
       await home.cleanup();
