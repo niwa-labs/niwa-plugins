@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-commitments",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Durable commitments and deadline tracking plugin for Niwa",
   "license": "MIT",
   "type": "module",

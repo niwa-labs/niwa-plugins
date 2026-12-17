@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-triage",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Automated stalled-run and failure triage plugin for Niwa",
   "license": "MIT",
   "type": "module",

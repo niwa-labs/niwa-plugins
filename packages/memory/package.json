@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-memory",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Persistent agent memory notes and wiki pages plugin for Niwa",
   "license": "MIT",
   "type": "module",

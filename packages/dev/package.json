@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-dev",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Route a development brief to eligible local executors with durable evidence",
   "license": "MIT",
   "type": "module",

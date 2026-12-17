@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-apps",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Interactive web apps plugin for Niwa Cockpit",
   "license": "MIT",
   "type": "module",

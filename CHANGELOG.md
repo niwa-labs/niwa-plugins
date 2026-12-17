@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 — 2026-12-17
+
+- Update `niwa-swarm` and `niwa-dev` companion skills (and `dev.start`
+  guidance) to use MCP for short calls and CLI `niwa wait` (or CLI
+  `swarm.wait` / `workflow.wait`) for waiting, while keeping bound Swarm
+  worker end-turn parking on scoped MCP.
+- Run the GitHub Actions release build on Ubuntu without the full test matrix.
+
 ## 0.7.0 — 2026-12-17
 
 - Add `@niwa-labs/niwa-dev` to route typed development briefs across eligible

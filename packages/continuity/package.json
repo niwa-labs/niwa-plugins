@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-continuity",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Cross-session continuity and dreaming plugin for Niwa",
   "license": "MIT",
   "type": "module",

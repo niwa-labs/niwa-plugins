@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-forge",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "GitLab and GitHub pull request, pipeline, and review plugin for Niwa",
   "license": "MIT",
   "type": "module",

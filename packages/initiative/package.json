@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-initiative",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Autonomous duties, free observation, and reflection plugin for Niwa",
   "license": "MIT",
   "type": "module",
