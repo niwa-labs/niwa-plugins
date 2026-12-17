@@ -10,6 +10,7 @@ import {
 import {
   SessionEnded,
   SessionMarked,
+  SessionOperationQueued,
   SessionReverseAsked,
   SessionStarted,
   SessionTurnEnded,
@@ -99,6 +100,7 @@ export class SwarmSessionIndex {
   private readonly idToRef = new Map<string, string>();
   private readonly refToMark = new Map<string, string>();
   private readonly markToRef = new Map<string, string>();
+  private readonly opToSession = new Map<string, string>();
 
   recordStart(id: string, ref: string): void {
     setBounded(this.refToId, ref, id);
@@ -108,6 +110,25 @@ export class SwarmSessionIndex {
   recordMark(ref: string, mark: string): void {
     setBounded(this.refToMark, ref, mark);
     setBounded(this.markToRef, mark, ref);
+  }
+
+  recordOperation(op: string, session: string): void {
+    setBounded(this.opToSession, op, session);
+  }
+
+  getSessionByOp(op: string, journal?: JournalReader): string | undefined {
+    const cached = this.opToSession.get(op);
+    if (cached !== undefined) return cached;
+    if (journal === undefined) return undefined;
+    const queued = journal.find({ type: SessionOperationQueued.name, field: "op", equals: op }).at(-1);
+    if (queued !== undefined) {
+      const parsed = queued.data as { session?: unknown };
+      if (typeof parsed.session === "string" && parsed.session.length > 0) {
+        this.recordOperation(op, parsed.session);
+        return parsed.session;
+      }
+    }
+    return undefined;
   }
 
   getMarkByRef(ref: string): string | undefined {
@@ -133,6 +154,11 @@ export class SwarmSessionIndex {
         const data = rec.data as { session?: unknown; mark?: unknown } | undefined;
         if (typeof data?.session === "string" && typeof data?.mark === "string") {
           this.recordMark(data.session, data.mark);
+        }
+      } else if (rec.type === SessionOperationQueued.name) {
+        const data = rec.data as { op?: unknown; session?: unknown } | undefined;
+        if (typeof data?.op === "string" && typeof data?.session === "string") {
+          this.recordOperation(data.op, data.session);
         }
       }
     }

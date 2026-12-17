@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { providerWrote } from "@niwa-labs/niwa/core";
 import type { StoredRecord } from "@niwa-labs/niwa/core";
 import { SessionMarked, SessionStarted } from "@niwa-labs/niwa/sessions/records";
@@ -153,6 +153,9 @@ export class SwarmProjector {
           case "session.admission.changed":
           case "session.operation.queued":
             this.handleAdmissionRecord(tx, rec.type, rec.data as Record<string, unknown>, at);
+            break;
+          case "session.turn-started":
+            this.handleTurnStarted(tx, rec.data as Record<string, unknown>, at);
             break;
           case "session.tool.delta":
             this.handleToolDelta(tx, rec.data as Record<string, unknown>, at);
@@ -320,10 +323,13 @@ export class SwarmProjector {
       }
     }
 
-    if (sessionRef !== undefined) {
+    const effectiveSession =
+      sessionRef ?? (op !== undefined ? this.sessionIndex?.getSessionByOp(op, this.api.journal?.()) : undefined);
+
+    if (effectiveSession !== undefined) {
       const candidates = this.sessionIndex
-        ? this.sessionIndex.expandCandidates(sessionRef, this.api.journal?.())
-        : [sessionRef];
+        ? this.sessionIndex.expandCandidates(effectiveSession, this.api.journal?.())
+        : [effectiveSession];
       const generation = tx
         .select()
         .from(swarmGenerationsTable)
@@ -353,6 +359,45 @@ export class SwarmProjector {
         }
       }
     }
+
+    if (op !== undefined) {
+      // Durable fallback when admission records carry only `op: "tsub:..."` without `session`:
+      // match against the member's persisted operation-wait metadata.
+      const waitingMembers = tx
+        .select()
+        .from(swarmMembersTable)
+        .where(isNotNull(swarmMembersTable.wait))
+        .all();
+      for (const member of waitingMembers) {
+        if (member.wait === null) continue;
+        try {
+          const parsedWait = JSON.parse(member.wait) as { operation?: unknown };
+          if (parsedWait.operation !== op) continue;
+        } catch {
+          continue;
+        }
+        const mission = tx
+          .select()
+          .from(swarmMissionsTable)
+          .where(eq(swarmMissionsTable.id, member.m))
+          .get();
+        const generation = tx
+          .select()
+          .from(swarmGenerationsTable)
+          .where(
+            and(
+              eq(swarmGenerationsTable.m, member.m),
+              eq(swarmGenerationsTable.member, member.id),
+              eq(swarmGenerationsTable.gen, member.gen),
+              eq(swarmGenerationsTable.isCurrent, 1),
+            ),
+          )
+          .get();
+        if (mission !== undefined && generation !== undefined) {
+          return { mission, member, generation };
+        }
+      }
+    }
     return null;
   }
 
@@ -368,6 +413,9 @@ export class SwarmProjector {
   ): void {
     const op = typeof data.op === "string" ? data.op : undefined;
     const session = typeof data.session === "string" ? data.session : undefined;
+    if (type === "session.operation.queued" && op !== undefined && session !== undefined) {
+      this.sessionIndex?.recordOperation(op, session);
+    }
     const bound = this.lookupBindingByOpOrSession(tx, op, session);
     if (bound === null) return; // Foreign / unbound fact — ignore cleanly!
     const { mission, member, generation } = bound;
@@ -415,9 +463,19 @@ export class SwarmProjector {
             actionable: false,
           },
         );
+      } else if (op !== undefined) {
+        tx.update(swarmMembersTable)
+          .set({ wait: JSON.stringify(genericWait) })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
       }
     } else if (rawState === "dispatching" || rawState === "running") {
-      if (prevState === "operation-wait" || prevState === "queued") {
+      if (
+        prevState === "operation-wait" ||
+        prevState === "queued" ||
+        prevState === "provisioning" ||
+        prevState === "waiting"
+      ) {
         tx.update(swarmMembersTable)
           .set({ state: "working", wait: null, lastActive: at, rev: member.rev + 1 })
           .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
@@ -449,6 +507,61 @@ export class SwarmProjector {
           },
         );
       }
+    }
+  }
+
+  /** Transition a bound member cleanly into `working` when a turn begins executing on its session. */
+  private handleTurnStarted(tx: SwarmTx, data: Record<string, unknown>, at: number): void {
+    const session = typeof data.session === "string" ? data.session : undefined;
+    if (session === undefined) return;
+    const bound = this.lookupBindingByOpOrSession(tx, undefined, session);
+    if (bound === null) return;
+    const { mission, member, generation } = bound;
+    if (
+      member.gen !== generation.gen ||
+      member.state === "killed" ||
+      member.state === "retiring" ||
+      member.state === "switching"
+    ) {
+      return;
+    }
+    const prevState = member.state as MemberState;
+    if (prevState !== "working") {
+      tx.update(swarmMembersTable)
+        .set({ state: "working", wait: null, lastActive: at, rev: member.rev + 1 })
+        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+        .run();
+      emitSwarmRecord(
+        tx,
+        SwarmMemberChanged,
+        {
+          v: 1,
+          mission: mission.id,
+          rev: mission.rev,
+          at,
+          actorId: "handler:swarm/projector",
+          epoch: mission.epoch,
+          member: member.name,
+          gen: member.gen,
+          from: prevState,
+          to: "working",
+        },
+        {
+          mission: mission.id,
+          rev: mission.rev,
+          at,
+          actorId: "handler:swarm/projector",
+          epoch: mission.epoch,
+          sections: ["roster", "overview"],
+          entityIds: [`member:${member.name}`],
+          actionable: false,
+        },
+      );
+    } else if (member.wait !== null) {
+      tx.update(swarmMembersTable)
+        .set({ wait: null, lastActive: at })
+        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+        .run();
     }
   }
 
@@ -620,10 +733,44 @@ export class SwarmProjector {
         .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.id, segId)))
         .run();
 
-      tx.update(swarmMembersTable)
-        .set({ lastActive: at })
-        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
-        .run();
+      const prevState = member.state as MemberState;
+      if (prevState === "operation-wait" || prevState === "queued") {
+        tx.update(swarmMembersTable)
+          .set({ state: "working", wait: null, lastActive: at, rev: member.rev + 1 })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
+        emitSwarmRecord(
+          tx,
+          SwarmMemberChanged,
+          {
+            v: 1,
+            mission: mission.id,
+            rev: mission.rev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            member: member.name,
+            gen: member.gen,
+            from: prevState,
+            to: "working",
+          },
+          {
+            mission: mission.id,
+            rev: mission.rev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            sections: ["roster", "overview"],
+            entityIds: [`member:${member.name}`],
+            actionable: false,
+          },
+        );
+      } else {
+        tx.update(swarmMembersTable)
+          .set({ lastActive: at })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
+      }
 
       tx.emit(SwarmTelemetry, {
         v: 1,

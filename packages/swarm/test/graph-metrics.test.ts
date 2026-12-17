@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import {
   SessionAdmissionChanged,
+  SessionOperationQueued,
+  SessionStarted,
   SessionToolDelta,
   SessionTurnSettled,
+  SessionTurnStarted,
 } from "@niwa-labs/niwa/sessions/records";
 import { grant, principalOf } from "@niwa-labs/niwa/core";
 import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
@@ -645,6 +648,153 @@ describe("Work graph DAG, independent cross-review gates, and exact Kimi-style C
       } finally {
         await revClient.close();
       }
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("projector resolves session-less tsub admission transitions and session.turn-started so activeWorkers reflects live work", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    const sessionFixture = plugin("sessions", (api) => {
+      api.declare(
+        SessionStarted,
+        SessionOperationQueued,
+        SessionAdmissionChanged,
+        SessionTurnStarted,
+        SessionTurnSettled,
+      );
+    });
+    host.use(
+      sessionFixture,
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "opwait-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const { mission } = await host.call(swarmLaunch, {
+        rootPin: { id: "root_opwait", rev: 1 },
+        profile: "standard",
+        goal: "Track live activeWorkers across tsub admission transitions",
+        key: "launch-opwait",
+      });
+      await host.call(swarmAdd, { mission, key: "add-w1", name: "worker-a", brief: "Implement slice" });
+      const drained = await host.call(swarmDrain, { mission, epoch: 1 });
+      const provCmd = drained.commands[0]!;
+
+      await host.emit(SessionStarted, {
+        id: "s-a10001" as never,
+        session: "ncode nat-w1" as never,
+      });
+      await host.call(swarmAck, {
+        mission,
+        epoch: 1,
+        id: provCmd.id,
+        fence: provCmd.fence,
+        status: "acknowledged",
+        result: {
+          session: "s-a10001",
+          mark: "mark-w1",
+          handle: { session: "ncode nat-w1", operation: `${provCmd.operationKey}:brief` },
+        },
+      });
+
+      // 1. session.operation.queued binds tsub:... to ncode nat-w1 and puts worker-a into operation-wait
+      await host.emit(SessionOperationQueued, {
+        v: 1,
+        id: "so-q1",
+        at: START + 100,
+        rev: 1,
+        op: "tsub:aaaa11112222333344445555",
+        session: "ncode nat-w1" as never,
+        action: "session.turn-submit",
+        routeLabel: "default",
+        ticket: 1,
+      });
+      const stQueued = await host.call(swarmStatus, { mission, member: "worker-a" });
+      expect(stQueued.roster.items[0]?.state).toBe("operation-wait");
+      expect(stQueued.activeWorkers).toBe(0);
+
+      // 2. session.admission.changed (dispatching) carries ONLY op: "tsub:..." without session!
+      await host.emit(SessionAdmissionChanged, {
+        v: 1,
+        id: "so-d1",
+        at: START + 200,
+        rev: 2,
+        op: "tsub:aaaa11112222333344445555",
+        attempt: 1,
+        state: "dispatching",
+        scopeIds: ["pool:default"],
+        fence: 1,
+      });
+      const stDispatching = await host.call(swarmStatus, { mission, member: "worker-a" });
+      expect(stDispatching.roster.items[0]?.state).toBe("working");
+      expect(stDispatching.roster.items[0]?.wait).toBeNull();
+      expect(stDispatching.activeWorkers).toBe(1);
+
+      // 3. Re-entering operation-wait and receiving session.turn-started transitions back to working
+      await host.emit(SessionAdmissionChanged, {
+        v: 1,
+        id: "so-r1",
+        at: START + 300,
+        rev: 3,
+        op: "tsub:aaaa11112222333344445555",
+        attempt: 1,
+        state: "retry_due",
+        scopeIds: ["pool:default"],
+        fence: 2,
+      });
+      expect((await host.call(swarmStatus, { mission, member: "worker-a" })).activeWorkers).toBe(0);
+
+      await host.emit(SessionTurnStarted, {
+        session: "ncode nat-w1" as never,
+        turn: 1,
+      });
+      const stTurnStarted = await host.call(swarmStatus, { mission, member: "worker-a" });
+      expect(stTurnStarted.roster.items[0]?.state).toBe("working");
+      expect(stTurnStarted.roster.items[0]?.wait).toBeNull();
+      expect(stTurnStarted.activeWorkers).toBe(1);
+
+      // 4. Durable fallback via persisted wait.operation when op was never seen in SwarmSessionIndex
+      host.db.client
+        .update(swarmMembersTable)
+        .set({
+          state: "operation-wait",
+          wait: JSON.stringify({
+            waiting: true,
+            kind: "operation-wait",
+            operation: "tsub:ffff99998888777766665555",
+            since: START + 400,
+            label: "Waiting on host operation",
+          }),
+        })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "worker-a")))
+        .run();
+      await host.emit(SessionAdmissionChanged, {
+        v: 1,
+        id: "so-run2",
+        at: START + 500,
+        rev: 4,
+        op: "tsub:ffff99998888777766665555",
+        attempt: 1,
+        state: "running",
+        scopeIds: ["pool:default"],
+        fence: 1,
+      });
+      const stFallback = await host.call(swarmStatus, { mission, member: "worker-a" });
+      expect(stFallback.roster.items[0]?.state).toBe("working");
+      expect(stFallback.activeWorkers).toBe(1);
     } finally {
       await host.close();
       await home.cleanup();
