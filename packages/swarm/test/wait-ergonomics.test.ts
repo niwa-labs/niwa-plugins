@@ -335,7 +335,13 @@ describe("swarm.wait long CLI timeouts and mission attention/event wakeups", () 
       });
 
       const wokeRev = await waitRev;
-      expect(wokeRev).toMatchObject({ mission: mA, state: "attention", through: 2, head: 2 });
+      // The reverse request also posts a coordinator alert at seq 3, so buffered messages win.
+      expect(wokeRev).toMatchObject({ mission: mA, state: "messages", through: 3, head: 3 });
+      const alertPost = "items" in wokeRev ? wokeRev.items[0] : undefined;
+      expect(alertPost).toMatchObject({ seq: 3, kind: "alert", authorKind: "system" });
+      expect(alertPost?.addresses.members).toEqual(["coordinator"]);
+      expect(alertPost?.body).toContain("@coordinator");
+      expect(alertPost?.body).toContain("`@alice`");
       let revReqId: string | undefined;
       if ("openRequests" in wokeRev) {
         const hit = wokeRev.openRequests?.find(
@@ -346,6 +352,15 @@ describe("swarm.wait long CLI timeouts and mission attention/event wakeups", () 
         revReqId = hit?.id;
       }
       expect(revReqId).toBeDefined();
+      if (revReqId === undefined) throw new Error("reverse request id missing");
+      expect(alertPost?.body).toContain(`requestId: ${revReqId}`);
+
+      // While the request remains open, polling past the alert yields attention again.
+      const stillAttention = await host.call(swarmWait, { mission: mA, since: 3, timeoutMs: 0 });
+      expect(stillAttention).toMatchObject({ mission: mA, state: "attention", through: 3, head: 3 });
+      if ("openRequests" in stillAttention) {
+        expect(stillAttention.openRequests?.map((r) => r.id)).toEqual([revReqId]);
+      }
       revAbort.abort();
       await reversePromise;
     } finally {
