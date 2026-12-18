@@ -4,9 +4,12 @@
  * (Specification Sections 3.1, 3.2, 11).
  */
 
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
-import { historyList, historyRead } from "@niwa-labs/niwa/history/records";
+import { actionName } from "@niwa-labs/niwa/core";
+import { historyList, historyRead, historyReadRange } from "@niwa-labs/niwa/history/records";
 import { sessionList, sessionMessageTarget, sessionRead, sessionResume, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
 
 import { classifySource } from "./classifier.ts";
@@ -23,6 +26,7 @@ import {
   continuityEvidenceTable,
   continuityOffsetsTable,
   continuityPointsTable,
+  continuitySelfSessionsTable,
   continuitySourceAliasesTable,
   continuitySourceDetailsTable,
   continuitySourcesTable,
@@ -31,6 +35,7 @@ import {
 export const RECONCILE_OVERLAP_MS = 10 * 60 * 1000;
 export const HANDOFF_PROMPT_MARKER = "[CONTINUITY_HANDOFF]";
 export const HANDOFF_ECHO_GRACE_MS = 5_000;
+const MAX_LONG_ENTRY_RECOVERY_BYTES = 512 * 1024;
 
 const RAW_SESSION_ID_LABEL_RE = /^[a-z0-9_-]+:[0-9a-f-]{16,}$/i;
 const WRAPPER_TAG_NAMES = [
@@ -61,6 +66,10 @@ export interface TranscriptEntry {
   readonly at: number;
   readonly text: string;
   readonly complete: boolean;
+  /** True when only a bounded received prefix of a long entry is present (see `receivedBytes`/`totalBytes`). */
+  readonly truncated?: boolean;
+  readonly totalBytes?: number;
+  readonly receivedBytes?: number;
   readonly toolCallId?: string;
   readonly toolResultFor?: string;
   readonly artifactRef?: string;
@@ -70,6 +79,7 @@ export interface TranscriptEntry {
 export interface ObservedSessionMetadata {
   readonly installation: string;
   readonly nativeId: string;
+  /** Authoritative transcript incarnation (for example from `history.readRange`); omitted when unknown. */
   readonly incarnation?: string;
   /** Optional managed Niwa session id (`s-...`). */
   readonly managedId?: string | null;
@@ -97,10 +107,17 @@ export interface ObservedSessionMetadata {
   readonly lastRequestAt?: number | null;
   readonly cacheAnchorAt?: number | null;
   readonly clockQuality?: ClockQuality;
-  /** Total completed+in-flight normalized entry count (head cursor). */
-  readonly head: number;
+  /** Total completed+in-flight normalized entry count (head cursor); omitted when the port cannot know it. */
+  readonly head?: number;
   /** SHA-256 of the normalized prefix up to covered/initial entries for truncation detection. */
   readonly prefixHash?: string | null;
+  /** Verified parent session ref from trusted session/history listing metadata. */
+  readonly parentRef?: string | null;
+  /** True when trusted listing metadata marks this session as a subagent. */
+  readonly isSubagent?: boolean;
+  /** Optional verified canonical git root identity for privacy-safe workstream scope. */
+  readonly rootId?: string | null;
+  readonly rootLabel?: string | null;
   readonly classification?: SourceClassificationInput;
   readonly capabilities?: {
     readonly isolatedHandoff?: boolean;
@@ -110,12 +127,25 @@ export interface ObservedSessionMetadata {
 
 export interface ReadRangeResult {
   readonly incarnation: string;
+  /** Actual delivered coverage boundary (completed entries only). */
   readonly through: number;
+  /** Authoritative total entry count when the transcript reader reports it. */
+  readonly head?: number;
+  /**
+   * Digest of the transcript prefix at the returned `through` boundary. Callers must persist this only
+   * when coverage advances to exactly `through` (pagination/incomplete entries keep the old digest).
+   */
   readonly prefixHash: string | null;
+  /**
+   * Digest of the transcript prefix at the requested `after` ordinal. Compare this against the stored
+   * covered-boundary digest at the same ordinal to detect real prefix replacement/truncation.
+   */
+  readonly afterDigest?: string | null;
   readonly entries: readonly TranscriptEntry[];
   readonly accessRev: string;
   readonly status: "available" | "missing" | "revoked" | "unreadable";
   readonly reason?: string;
+  readonly incarnationChanged?: boolean;
 }
 
 export interface ReadRecordBytesResult {
@@ -171,6 +201,59 @@ export interface WarmHandoffResponse {
 export interface HostSourcePortOptions {
   /** Shared in-memory set of session IDs and native refs started by Continuity's own observer. */
   readonly selfSessions?: Set<string>;
+  /** Injected host clock so metadata timestamps and deadlines never read wall time directly. */
+  readonly now?: () => number;
+}
+
+/** Placeholder incarnations assigned before a real transcript fingerprint is known. */
+export function isProvisionalIncarnation(incarnation: string | null | undefined): boolean {
+  return incarnation === null || incarnation === undefined || incarnation === "inc-1" || incarnation.startsWith("inc-1#r");
+}
+
+function mapRangeRole(role: string): Actor {
+  if (role === "user") return "owner";
+  if (role === "assistant") return "assistant";
+  if (role === "tool") return "tool";
+  if (role === "system") return "system";
+  return "unknown";
+}
+
+/** Normalize `history.readRange` canonical entry text into the readable transcript line Continuity stores. */
+function normalizeRangeEntryText(kind: string, raw: string): string {
+  if (kind === "user" || kind === "assistant" || kind === "compaction") {
+    return cleanTranscriptText(raw);
+  }
+  if (kind === "tool-call") {
+    const sep = raw.indexOf(": ");
+    if (sep > 0) {
+      const name = raw.slice(0, sep).trim();
+      const rest = raw.slice(sep + 2).trim();
+      try {
+        const input = JSON.parse(rest) as unknown;
+        if (input !== null && typeof input === "object" && !Array.isArray(input)) {
+          return formatToolCallLine({ kind: "tool-call", name, input });
+        }
+      } catch {
+        // Fall through to short detail line.
+      }
+      return formatToolCallLine({ kind: "tool-call", name, detail: rest });
+    }
+    return formatToolCallLine({ kind: "tool-call", name: "tool", detail: raw });
+  }
+  if (kind === "tool-result") {
+    let rec: Record<string, unknown> = { kind: "tool-result", output: raw };
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        rec = { kind: "tool-result", ...(parsed as Record<string, unknown>) };
+      }
+    } catch {
+      // Keep raw string output.
+    }
+    return extractToolResultLine(rec);
+  }
+  // Skip thinking, permission, checklist, nested, unknown and other metadata records.
+  return "";
 }
 
 export interface SourcePort {
@@ -229,6 +312,87 @@ export function registerSelfSession(
   }
 }
 
+/** Exact, privacy-safe identity keys derived from an observer session registration (never prompts). */
+export function selfSessionIdentities(info: {
+  readonly session?: string | null;
+  readonly ref?: string | null;
+}): string[] {
+  const keys = new Set<string>();
+  if (info.session && info.session.trim().length > 0) keys.add(info.session.trim());
+  if (info.ref && info.ref.trim().length > 0) {
+    const trimmed = info.ref.trim();
+    keys.add(trimmed);
+    const spaceIdx = trimmed.indexOf(" ");
+    if (spaceIdx > 0) keys.add(`${trimmed.slice(0, spaceIdx)}:${trimmed.slice(spaceIdx + 1)}`);
+  }
+  return [...keys];
+}
+
+/**
+ * Persist exact Continuity observer session identities in the host database so a hard restart
+ * (which resets the in-memory set while `session.list` still returns ended observer sessions)
+ * never creates active sources for them. Stores identifiers only, no prompts or transcript text.
+ */
+export function persistSelfSession(
+  db: PluginDb | undefined,
+  info: { readonly session?: string | null; readonly ref?: string | null },
+  now = 0,
+): readonly string[] {
+  const keys = selfSessionIdentities(info);
+  if (keys.length === 0 || db === undefined || db.open === false) return [];
+  const insertAll = (executor: Pick<PluginDb["client"], "insert">) => {
+    for (const identity of keys) {
+      executor
+        .insert(continuitySelfSessionsTable)
+        .values({ identity, createdAt: now })
+        .onConflictDoNothing()
+        .run();
+    }
+  };
+  if (typeof db.transaction === "function") {
+    db.transaction((tx) => {
+      insertAll(tx);
+    });
+  } else {
+    insertAll(db.client);
+  }
+  return keys;
+}
+
+/**
+ * Hydrate the in-memory self-session set from durable identities (call before first reconcile).
+ * When `target` is supplied, identities are added into that existing Set and it is returned.
+ */
+export function loadSelfSessions(
+  db: PluginDb | undefined,
+  target: Set<string> = new Set<string>(),
+): Set<string> {
+  if (db === undefined || db.open === false) return target;
+  try {
+    for (const row of db.client
+      .select({ identity: continuitySelfSessionsTable.identity })
+      .from(continuitySelfSessionsTable)
+      .all()) {
+      const identity = row.identity.trim();
+      if (identity.length > 0) target.add(identity);
+    }
+  } catch {
+    // Migrations not applied yet or database closed: fail closed to the provided in-memory set.
+  }
+  return target;
+}
+
+/** Register in memory and persist immediately (use when an observer session starts). */
+export function rememberSelfSession(
+  selfSessions: Set<string> | undefined,
+  db: PluginDb | undefined,
+  info: { readonly session?: string | null; readonly ref?: string | null },
+  now = 0,
+): void {
+  registerSelfSession(selfSessions, info);
+  persistSelfSession(db, info, now);
+}
+
 function isSelfSession(
   selfSessions: ReadonlySet<string> | undefined,
   info: { readonly managedId?: string | null; readonly installation: string; readonly nativeId: string; readonly ref?: string | null },
@@ -279,10 +443,97 @@ export function normalizeScopeFromCwd(cwd: string | null | undefined, defaultSco
     .replace(/[^A-Za-z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 120);
-  if (slug.length === 0 || slug === "." || slug === ".." || slug.toLowerCase() === "tmp") {
+  // Never derive scope from a linked worktree directory name (e.g. `wt-a52391`).
+  if (
+    slug.length === 0 ||
+    slug === "." ||
+    slug === ".." ||
+    slug.toLowerCase() === "tmp" ||
+    /^wt-[a-z0-9_-]+$/i.test(slug)
+  ) {
     return defaultScope;
   }
   return slug;
+}
+
+export interface VerifiedGitRoot {
+  /** Privacy-safe stable root identity derived from the canonical repository path. */
+  readonly rootId: string;
+  /** Human-readable canonical repository directory name (never a linked worktree id). */
+  readonly rootLabel: string;
+}
+
+/**
+ * Resolve the canonical Git repository root for a working directory using only local filesystem
+ * metadata (`.git` directory or worktree `gitdir:` + `commondir`), NEVER the linked worktree basename.
+ * Returns `null` when the path is not inside a verifiable Git checkout.
+ */
+export function resolveCanonicalGitRoot(cwd: string | null | undefined): VerifiedGitRoot | null {
+  if (typeof cwd !== "string") return null;
+  const trimmed = cwd.trim();
+  if (trimmed.length === 0) return null;
+
+  let current: string;
+  try {
+    current = existsSync(trimmed) ? realpathSync(trimmed) : resolvePath(trimmed);
+    if (existsSync(current) && !statSync(current).isDirectory()) {
+      current = dirname(current);
+    }
+  } catch {
+    return null;
+  }
+
+  const seen = new Set<string>();
+  for (let depth = 0; depth < 64; depth++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const gitPath = join(current, ".git");
+    if (existsSync(gitPath)) {
+      let mainGitDir: string | null = null;
+      try {
+        const st = statSync(gitPath);
+        if (st.isDirectory()) {
+          mainGitDir = gitPath;
+        } else if (st.isFile()) {
+          const content = readFileSync(gitPath, "utf8");
+          const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+          if (match !== null && match[1]!.length > 0) {
+            const rawGitDir = match[1]!.trim();
+            const gitDir = isAbsolute(rawGitDir) ? rawGitDir : resolvePath(current, rawGitDir);
+            const commonFile = join(gitDir, "commondir");
+            if (existsSync(commonFile)) {
+              const common = readFileSync(commonFile, "utf8").trim();
+              mainGitDir = common.length > 0 ? (isAbsolute(common) ? common : resolvePath(gitDir, common)) : gitDir;
+            } else {
+              mainGitDir = gitDir;
+            }
+          }
+        }
+      } catch {
+        mainGitDir = null;
+      }
+      if (mainGitDir !== null) {
+        const gitBase = basename(mainGitDir);
+        const rootPath = gitBase === ".git" || mainGitDir.endsWith("/.git") ? dirname(mainGitDir) : mainGitDir;
+        let canonical = rootPath;
+        try {
+          canonical = existsSync(rootPath) ? realpathSync(rootPath) : resolvePath(rootPath);
+        } catch {
+          canonical = resolvePath(rootPath);
+        }
+        const rawLabel = basename(canonical).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+        const rootLabel = rawLabel.length > 0 && !/^wt-[a-z0-9_-]+$/i.test(rawLabel) ? rawLabel.slice(0, 120) : "";
+        return {
+          rootId: `root-${sha256Hex(canonical).slice(0, 32)}`,
+          rootLabel,
+        };
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
 }
 
 /**
@@ -322,7 +573,27 @@ export function defaultScopeResolver(defaultScope = "default"): ScopeResolver {
     if (meta.scopeHint) {
       return { allowed: true, scope: meta.scopeHint, accessRev: meta.accessRev ?? "v1", modelAllowed: true };
     }
+    if (
+      (typeof meta.rootId === "string" && meta.rootId.trim().length > 0) ||
+      (typeof meta.rootLabel === "string" && meta.rootLabel.trim().length > 0)
+    ) {
+      return {
+        allowed: true,
+        scope: resolveScopeFromVerifiedRoot(meta.rootId, meta.rootLabel, defaultScope),
+        accessRev: meta.accessRev ?? "v1",
+        modelAllowed: true,
+      };
+    }
     if (typeof meta.cwd === "string") {
+      const verifiedRoot = resolveCanonicalGitRoot(meta.cwd);
+      if (verifiedRoot !== null) {
+        return {
+          allowed: true,
+          scope: resolveScopeFromVerifiedRoot(verifiedRoot.rootId, verifiedRoot.rootLabel, defaultScope),
+          accessRev: meta.accessRev ?? "v1",
+          modelAllowed: true,
+        };
+      }
       return { allowed: true, scope: normalizeScopeFromCwd(meta.cwd, defaultScope), accessRev: meta.accessRev ?? "v1", modelAllowed: true };
     }
     if (meta.classification?.origin === "external") {
@@ -493,12 +764,407 @@ export function extractRecordText(rec: Record<string, unknown>): string {
 export function createHostSourcePort(api: PluginApi, options: HostSourcePortOptions = {}): SourcePort {
   const cachedRecordBytes = new Map<string, Uint8Array>();
   const lastTailLocatorBySession = new Map<string, string>();
+  const pendingHandoffReplySkip = new Set<string>();
   const selfSessions = options.selfSessions;
+  const now = options.now ?? (() => Date.now());
+  const maybeDb = (api as { readonly db?: PluginDb }).db;
+
+  /** Read the stored active source incarnation/head so reconciliation never fabricates `inc-1`/`head=1`. */
+  const readStoredState = (
+    installation: string,
+    nativeId: string,
+  ): { readonly incarnation: string; readonly head: number; readonly prefixHash: string | null } | undefined => {
+    if (maybeDb === undefined || maybeDb.open !== true) return undefined;
+    try {
+      const row = maybeDb.client
+        .select({
+          incarnation: continuitySourcesTable.incarnation,
+          head: continuitySourcesTable.head,
+          prefixHash: continuitySourcesTable.prefixHash,
+        })
+        .from(continuitySourcesTable)
+        .where(
+          and(
+            eq(continuitySourcesTable.installation, installation),
+            eq(continuitySourcesTable.nativeId, nativeId),
+            eq(continuitySourcesTable.state, "active"),
+          ),
+        )
+        .orderBy(desc(continuitySourcesTable.lastMeaningful), asc(continuitySourcesTable.id))
+        .get();
+      return row;
+    } catch {
+      return undefined;
+    }
+  };
+
+  type RootFields = { readonly rootId: string; readonly rootLabel: string } | Record<string, never>;
+  const rootFields = async (
+    cwd: string | null | undefined,
+    cache: Map<string, RootFields>,
+  ): Promise<RootFields> => {
+    const cacheKey = cwd ?? "";
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let fields: RootFields = {};
+    const trimmed = cwd?.trim() ?? "";
+    if (trimmed.length > 0 && api.actionMeta("git.root.match") !== undefined) {
+      try {
+        const matched = (await (
+          api.call as unknown as (target: unknown, input: unknown) => Promise<unknown>
+        )(actionName("git.root.match"), { cwd: trimmed })) as
+          | { readonly root?: { readonly id?: unknown; readonly name?: unknown } | null }
+          | undefined;
+        const root = matched?.root;
+        if (typeof root?.id === "string" && root.id.length > 0 && typeof root?.name === "string" && root.name.length > 0) {
+          fields = { rootId: root.id, rootLabel: root.name };
+        }
+      } catch {
+        // Git plugin unavailable or cwd not registered: fall back to canonical checkout verification.
+      }
+    }
+    if (fields.rootId === undefined) {
+      const verifiedRoot = resolveCanonicalGitRoot(cwd);
+      if (verifiedRoot !== null) fields = { rootId: verifiedRoot.rootId, rootLabel: verifiedRoot.rootLabel };
+    }
+    cache.set(cacheKey, fields);
+    return fields;
+  };
+
+  /**
+   * Read a bounded ordinal range through public `history.readRange` (0.10.7):
+   * returns the real transcript incarnation fingerprint, authoritative head (`totalEntries`),
+   * completeness metadata, and paginated entries without reading the whole transcript.
+   */
+  const readViaHistoryRange = async (opts: {
+    readonly installation: string;
+    readonly nativeId: string;
+    readonly incarnation?: string;
+    readonly after: number;
+    readonly through?: number;
+  }): Promise<ReadRangeResult | undefined> => {
+    const ref = { harness: opts.installation, native: opts.nativeId };
+    const provisionalIncarnation =
+      opts.incarnation === undefined || isProvisionalIncarnation(opts.incarnation);
+    // A `through` of at most `after + 1` on a provisional/unknown incarnation is the one-entry probe:
+    // read the open complete prefix so the authoritative head and all entries are discovered at once.
+    const isEntryProbe =
+      provisionalIncarnation && opts.through !== undefined && opts.through <= opts.after + 1;
+    const requestedThrough =
+      opts.through !== undefined && !isEntryProbe && opts.through >= opts.after ? opts.through : undefined;
+    const expectedIncarnation =
+      opts.incarnation !== undefined && !isProvisionalIncarnation(opts.incarnation)
+        ? opts.incarnation.replace(/#r.*$/, "")
+        : undefined;
+    const callPage = async (cursor?: string) =>
+      api.call(historyReadRange, {
+        ref,
+        ...(expectedIncarnation === undefined ? {} : { incarnation: expectedIncarnation }),
+        after: opts.after,
+        ...(requestedThrough === undefined ? {} : { through: requestedThrough }),
+        ...(cursor === undefined ? {} : { cursor }),
+        limit: 200,
+        maxBytes: 32_768,
+      });
+
+    const first = await callPage();
+    let incarnation = first.incarnation;
+    let head = first.totalEntries;
+    let snapshotThrough = first.through;
+    let incarnationChanged = first.incarnationChanged === true;
+    let reason = first.reason;
+    let afterDigest: string | null = typeof first.afterDigest === "string" ? first.afterDigest : null;
+    let prefixDigest: string | null = typeof first.prefixDigest === "string" ? first.prefixDigest : null;
+    const rawEntries: Array<(typeof first.entries)[number]> = [...first.entries];
+    let cursor = first.nextCursor;
+    let pages = 1;
+    while (cursor !== undefined && pages < 4 && rawEntries.length < 400) {
+      const next = await callPage(cursor);
+      rawEntries.push(...next.entries);
+      head = Math.max(head, next.totalEntries);
+      snapshotThrough = Math.min(snapshotThrough, next.through);
+      incarnationChanged = incarnationChanged || next.incarnationChanged === true;
+      reason = reason ?? next.reason;
+      if (next.incarnation !== incarnation) incarnationChanged = true;
+      incarnation = next.incarnation;
+      if (typeof next.prefixDigest === "string") prefixDigest = next.prefixDigest;
+      cursor = next.nextCursor;
+      pages += 1;
+    }
+
+    if (
+      incarnation === "unavailable" ||
+      (first.quality === "limited" &&
+        head === 0 &&
+        rawEntries.length === 0 &&
+        reason !== undefined &&
+        !incarnationChanged)
+    ) {
+      // A failed read must never be adopted as an incarnation or head.
+      const fallbackIncarnation =
+        expectedIncarnation ?? (opts.incarnation !== undefined && opts.incarnation !== "unavailable" ? opts.incarnation : "inc-1");
+      return {
+        incarnation: fallbackIncarnation,
+        through: opts.after,
+        prefixHash: null,
+        entries: [],
+        accessRev: "v1",
+        status: "unreadable",
+        reason: reason ?? "source_unavailable",
+      };
+    }
+
+    const normalized: TranscriptEntry[] = [];
+    const skippedOrdinals = new Set<number>();
+    const recoverySessionKey = `${opts.installation}:${opts.nativeId}:${incarnation}`;
+    let skipNextAssistantReply = pendingHandoffReplySkip.has(recoverySessionKey);
+    let recoveryIncarnationChanged = false;
+    let recoveryEntryChanged = false;
+    const recoverLongEntryText = async (
+      entry: (typeof rawEntries)[number],
+    ): Promise<{ readonly text: string; readonly truncated: boolean; readonly totalBytes: number } | undefined> => {
+      if (entry.truncated !== true || entry.complete === false || typeof entry.ord !== "number") return undefined;
+      const partial = typeof entry.text === "string" ? entry.text : "";
+      const totalBytes =
+        typeof entry.totalBytes === "number" && entry.totalBytes > 0
+          ? entry.totalBytes
+          : Buffer.byteLength(partial, "utf8");
+      const originalStableId = typeof entry.stableId === "string" ? entry.stableId : undefined;
+      const originalDigest = typeof entry.digest === "string" ? entry.digest : undefined;
+      const maxAttempts = Math.floor(MAX_LONG_ENTRY_RECOVERY_BYTES / 32_768) + 2;
+      // Validate identity/digest of every slice and retry the whole entry once on mutation instead of
+      // accepting mixed content from a concurrently rewritten transcript.
+      for (let recoveryAttempt = 0; recoveryAttempt < 2; recoveryAttempt++) {
+        const chunks: string[] = [];
+        let startByte = 0;
+        let collectedBytes = 0;
+        let mutated = false;
+        let aborted = false;
+        for (let attempts = 0; attempts < maxAttempts && startByte < totalBytes; attempts++) {
+          const sliceRes = await api
+            .call(historyReadRange, {
+              ref,
+              ...(expectedIncarnation === undefined ? {} : { incarnation: expectedIncarnation }),
+              after: entry.ord,
+              entryOrd: entry.ord,
+              startByte,
+              limit: 1,
+              maxBytes: 32_768,
+            })
+            .catch(() => undefined);
+          if (sliceRes === undefined) {
+            aborted = true;
+            break;
+          }
+          if (sliceRes.incarnation !== incarnation || sliceRes.incarnationChanged === true) {
+            recoveryIncarnationChanged = true;
+            return undefined;
+          }
+          const sliced = sliceRes.entries[0];
+          if (sliced === undefined || typeof sliced.text !== "string") {
+            aborted = true;
+            break;
+          }
+          const identityMismatch =
+            (originalStableId !== undefined && sliced.stableId !== originalStableId) ||
+            (originalDigest !== undefined &&
+              typeof sliced.digest === "string" &&
+              sliced.digest !== originalDigest) ||
+            (typeof sliced.slice?.digest === "string" && sliced.slice.digest !== sha256Hex(sliced.text));
+          if (identityMismatch) {
+            mutated = true;
+            break;
+          }
+          const endByte =
+            typeof sliced.slice?.endByte === "number"
+              ? sliced.slice.endByte
+              : startByte + Buffer.byteLength(sliced.text, "utf8");
+          if (endByte <= startByte) {
+            aborted = true;
+            break;
+          }
+          const chunkBytes = Buffer.byteLength(sliced.text, "utf8");
+          if (chunks.length > 0 && collectedBytes + chunkBytes > MAX_LONG_ENTRY_RECOVERY_BYTES) {
+            return { text: chunks.join(""), truncated: true, totalBytes };
+          }
+          chunks.push(sliced.text);
+          collectedBytes += chunkBytes;
+          startByte = endByte;
+          if (collectedBytes > MAX_LONG_ENTRY_RECOVERY_BYTES) {
+            return { text: chunks.join(""), truncated: true, totalBytes };
+          }
+        }
+        if (mutated) continue;
+        if (!aborted && startByte >= totalBytes) {
+          const full = chunks.join("");
+          if (originalDigest !== undefined && sha256Hex(full) !== originalDigest) continue;
+          return { text: full, truncated: false, totalBytes };
+        }
+        return { text: chunks.length > 0 ? chunks.join("") : partial, truncated: true, totalBytes };
+      }
+      recoveryEntryChanged = true;
+      return undefined;
+    };
+    for (const entry of rawEntries) {
+      const kind = String(entry.kind ?? "unknown");
+      let rawText = typeof entry.text === "string" ? entry.text : "";
+      let recoveredTruncated = false;
+      let recoveredTotalBytes: number | undefined;
+      if (entry.truncated === true && entry.complete !== false && typeof entry.ord === "number") {
+        try {
+          const recovered = await recoverLongEntryText(entry);
+          if (recovered !== undefined) {
+            rawText = recovered.text;
+            recoveredTruncated = recovered.truncated;
+            recoveredTotalBytes = recovered.totalBytes;
+          } else {
+            recoveredTruncated = true;
+            recoveredTotalBytes =
+              typeof entry.totalBytes === "number" ? entry.totalBytes : Buffer.byteLength(rawText, "utf8");
+          }
+        } catch {
+          // Bounded fallback: keep the verified partial prefix as a limited entry so coverage progresses.
+          recoveredTruncated = true;
+          recoveredTotalBytes =
+            typeof entry.totalBytes === "number" ? entry.totalBytes : Buffer.byteLength(rawText, "utf8");
+        }
+      }
+      // Skip Continuity's own warm-handoff prompt + immediate assistant response so it never pollutes capsules.
+      if (kind === "user" && rawText.includes(HANDOFF_PROMPT_MARKER)) {
+        if (typeof entry.ord === "number") skippedOrdinals.add(entry.ord);
+        skipNextAssistantReply = true;
+        pendingHandoffReplySkip.add(recoverySessionKey);
+        continue;
+      }
+      if (skipNextAssistantReply && (kind === "assistant" || kind === "thinking")) {
+        if (typeof entry.ord === "number") skippedOrdinals.add(entry.ord);
+        if (kind === "assistant") {
+          skipNextAssistantReply = false;
+          pendingHandoffReplySkip.delete(recoverySessionKey);
+        }
+        continue;
+      }
+      if (kind === "user") {
+        skipNextAssistantReply = false;
+        pendingHandoffReplySkip.delete(recoverySessionKey);
+      }
+
+      const text = normalizeRangeEntryText(kind, rawText);
+      const stableId =
+        typeof entry.stableId === "string" && entry.stableId.length > 0
+          ? entry.stableId
+          : typeof entry.locator === "string" && entry.locator.length > 0
+            ? entry.locator
+            : `ord-${entry.ord}`;
+      const role = mapRangeRole(String(entry.role ?? "unknown"));
+      const at = typeof entry.at === "number" ? entry.at : now();
+      if (text.length > 0) {
+        cachedRecordBytes.set(
+          `${opts.installation}:${opts.nativeId}:${incarnation}:${stableId}`,
+          Buffer.from(text, "utf8"),
+        );
+      }
+      normalized.push({
+        stableId,
+        ord: entry.ord,
+        role,
+        at,
+        text,
+        complete: entry.complete !== false,
+        ...(recoveredTruncated
+          ? {
+              truncated: true,
+              totalBytes: recoveredTotalBytes,
+              receivedBytes: Buffer.byteLength(text, "utf8"),
+            }
+          : {}),
+      });
+    }
+
+    if (recoveryIncarnationChanged || recoveryEntryChanged) {
+      const fallbackIncarnation =
+        expectedIncarnation ??
+        (opts.incarnation !== undefined && opts.incarnation !== "unavailable" ? opts.incarnation : "inc-1");
+      return {
+        incarnation: fallbackIncarnation,
+        through: opts.after,
+        prefixHash: null,
+        entries: [],
+        accessRev: "v1",
+        status: "unreadable",
+        reason: recoveryIncarnationChanged
+          ? "incarnation_changed_during_recovery"
+          : "entry_changed_during_recovery",
+      };
+    }
+
+    const upper = requestedThrough ?? snapshotThrough;
+    const byOrd = new Map<number, TranscriptEntry>();
+    for (const e of normalized) byOrd.set(e.ord, e);
+    // Delivered coverage boundary: contiguous completed entries starting at `after`.
+    let coveredThrough = Math.min(upper, opts.after);
+    while (coveredThrough < upper) {
+      if (skippedOrdinals.has(coveredThrough)) {
+        coveredThrough += 1;
+        continue;
+      }
+      const nextEntry = byOrd.get(coveredThrough);
+      if (nextEntry === undefined || !nextEntry.complete) break;
+      coveredThrough += 1;
+    }
+    const entries = normalized.filter((e) => e.ord >= opts.after && e.ord < coveredThrough);
+    // Prefix digest at the actual covered boundary (never at a growing `through` when coverage stops early).
+    let prefixHash: string | null = null;
+    if (coveredThrough === snapshotThrough) {
+      prefixHash = prefixDigest;
+    } else if (coveredThrough === opts.after && afterDigest !== null) {
+      prefixHash = afterDigest;
+    } else if (coveredThrough === 0) {
+      prefixHash = sha256Hex("");
+    } else {
+      // Pagination stopped early or an incomplete/truncated entry sits before `snapshotThrough`:
+      // ask the transcript reader for the exact digest at the covered boundary.
+      try {
+        const boundary = (await api.call(historyReadRange, {
+          ref,
+          ...(expectedIncarnation === undefined ? {} : { incarnation: expectedIncarnation }),
+          after: coveredThrough,
+          through: coveredThrough,
+          limit: 1,
+          maxBytes: 32_768,
+        })) as { readonly incarnation?: string; readonly prefixDigest?: string; readonly afterDigest?: string };
+        if (boundary.incarnation !== undefined && boundary.incarnation !== incarnation) incarnationChanged = true;
+        if (boundary.incarnation !== "unavailable") {
+          prefixHash =
+            typeof boundary.prefixDigest === "string"
+              ? boundary.prefixDigest
+              : typeof boundary.afterDigest === "string"
+                ? boundary.afterDigest
+                : null;
+        }
+      } catch {
+        prefixHash = null;
+      }
+    }
+    return {
+      incarnation,
+      through: coveredThrough,
+      head: Math.max(head, coveredThrough),
+      prefixHash,
+      afterDigest,
+      entries,
+      accessRev: "v1",
+      status: "available",
+      ...(reason === undefined ? {} : { reason }),
+      ...(incarnationChanged ? { incarnationChanged: true } : {}),
+    };
+  };
 
   return {
     async listMetadata(opts) {
       const byKey = new Map<string, ObservedSessionMetadata>();
       const unreadable: Array<{ harness: string; reason: string }> = [];
+      const rootCache = new Map<string, RootFields>();
 
       // 1. Read managed (and visible) sessions via public `session.list` when available.
       try {
@@ -506,7 +1172,8 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
           ...(opts.since === undefined ? {} : { since: opts.since }),
           ...(opts.limit === undefined ? {} : { limit: Math.min(opts.limit, 500) }),
           ...(opts.runningOnly ? { state: "running" as const } : {}),
-          ...(opts.managedOnly ? { managedOnly: true } : {}),
+          // `session.list` defaults to managedOnly=true; reconciliation must also see external sessions.
+          managedOnly: opts.managedOnly === true,
           includeBelongings: true,
         });
         if (res.unreadable) unreadable.push(...res.unreadable);
@@ -516,17 +1183,20 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
           const nativeId = spaceIdx > 0 ? s.ref.slice(spaceIdx + 1) : s.ref;
           const key = `${installation}:${nativeId}`;
           const managedId = s.id ?? null;
-          const updatedAt = s.lastActivityAt ?? s.startedAt ?? Date.now();
+          const updatedAt = s.lastActivityAt ?? s.startedAt ?? 0;
           const hasRun = typeof s.run === "string" && s.run.length > 0;
           const belongings = res.belongings?.filter(
             (b) => b.session === managedId || b.session === s.ref,
           );
           const attachedAgent = belongings?.find((b) => b.to.kind === "agent")?.to;
+          const ownerBelonging = belongings?.some((b) => b.to.kind === "owner") === true;
           const isManaged = managedId !== null;
           const origin: SourceOrigin = isManaged ? "managed" : "external";
           const label = (s.title ?? managedId ?? `${installation}:${nativeId}`).slice(0, 240);
           const isSelf = isSelfSession(selfSessions, { managedId, installation, nativeId, ref: s.ref });
           const agySubagent = !isSelf && isInternalAgySubagent(installation, origin, s.title, label);
+          const stored = readStoredState(installation, nativeId);
+          const root = await rootFields(s.cwd ?? null, rootCache);
           let messageTarget: string | null = null;
           let canMessage = false;
           let messageRev = 1;
@@ -543,12 +1213,13 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
           byKey.set(key, {
             installation,
             nativeId,
-            incarnation: "inc-1",
+            ...(stored === undefined ? {} : { incarnation: stored.incarnation }),
             managedId,
             harness: installation,
             provider: null,
             label,
             cwd: s.cwd ?? null,
+            ...root,
             openSession: managedId ?? s.ref,
             messageTarget,
             canMessage,
@@ -556,20 +1227,25 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
             running: s.state === "running",
             terminal: s.state === "ended",
             lastMeaningfulAt: updatedAt,
-            lastRequestAt: null,
+            lastRequestAt: updatedAt > 0 ? updatedAt : null,
             cacheAnchorAt: null,
-            clockQuality: "unknown",
-            head: 1,
-            prefixHash: null,
+            clockQuality: updatedAt > 0 ? "observed" : "unknown",
+            ...(stored === undefined ? {} : { head: stored.head }),
+            prefixHash: stored?.prefixHash ?? null,
+            parentRef: s.parent ?? null,
+            isSubagent: s.isSubagent === true ? true : undefined,
             classification: {
               origin,
               runRef: hasRun ? s.run : null,
-              parentRef: null,
+              parentRef: s.parent ?? null,
+              isSubagent: s.isSubagent === true ? true : undefined,
               delegated: agySubagent ? true : undefined,
+              interactiveOwnerLaunch: isManaged && ownerBelonging && !hasRun && s.parent === undefined && s.isSubagent !== true && s.context !== "isolated" ? true : undefined,
               isolatedContext: s.context === "isolated" ? true : undefined,
               isContinuityInternal: isSelf ? true : undefined,
               attachedToAgent: attachedAgent && attachedAgent.kind === "agent" ? `agent:${attachedAgent.id}` : null,
-              actorAuditTrusted: false,
+              // Managed launch metadata comes from the host's trusted session registry.
+              actorAuditTrusted: isManaged,
             },
           });
         }
@@ -590,7 +1266,9 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
             const nativeId = h.session.native;
             const key = `${installation}:${nativeId}`;
             const existing = byKey.get(key);
-            const updatedAt = h.updatedAt ?? h.startedAt ?? Date.now();
+            const updatedAt = h.updatedAt ?? h.startedAt ?? 0;
+            const stored = readStoredState(installation, nativeId);
+            const root = await rootFields(h.cwd ?? existing?.cwd ?? null, rootCache);
             const isSelf = isSelfSession(selfSessions, {
               managedId: existing?.managedId ?? null,
               installation,
@@ -610,14 +1288,26 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
                 (origin === "external"
                   ? isInternalAgySubagent(installation, origin, h.title ?? (existingLabelIsRaw ? undefined : existing.label), nextLabel)
                   : existing.classification?.delegated === true);
+              const parentRef = existing.classification?.parentRef ?? h.parent ?? null;
+              const isSubagent = existing.classification?.isSubagent === true || h.isSubagent === true ? true : undefined;
               // Merge disk metadata into managed metadata on exact (installation, nativeId).
               byKey.set(key, {
                 ...existing,
                 label: nextLabel,
                 cwd: existing.cwd ?? h.cwd ?? null,
-                lastMeaningfulAt: Math.max(existing.lastMeaningfulAt, updatedAt),
+                ...(Object.keys(root).length > 0 ? root : {}),
+                // Disk `updatedAt` (often file mtime) NEVER resets idle or invents activity for a managed session.
+                lastMeaningfulAt:
+                  origin === "managed" ? existing.lastMeaningfulAt : Math.max(existing.lastMeaningfulAt, updatedAt),
+                ...(existing.head === undefined && stored !== undefined ? { head: stored.head } : {}),
+                ...(existing.incarnation === undefined && stored !== undefined ? { incarnation: stored.incarnation } : {}),
+                prefixHash: existing.prefixHash ?? stored?.prefixHash ?? null,
+                parentRef,
+                isSubagent,
                 classification: {
                   ...existing.classification,
+                  parentRef,
+                  ...(isSubagent ? { isSubagent } : {}),
                   ...(isSelf ? { isContinuityInternal: true } : {}),
                   ...(origin === "external" ? { delegated: agySubagent ? true : undefined } : {}),
                 },
@@ -628,12 +1318,13 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
               byKey.set(key, {
                 installation,
                 nativeId,
-                incarnation: "inc-1",
+                ...(stored === undefined ? {} : { incarnation: stored.incarnation }),
                 managedId: null,
                 harness: installation,
                 provider: null,
                 label,
                 cwd: h.cwd ?? null,
+                ...root,
                 openSession: `${installation} ${nativeId}`,
                 messageTarget: null,
                 canMessage: false,
@@ -643,11 +1334,15 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
                 lastMeaningfulAt: updatedAt,
                 lastRequestAt: null,
                 cacheAnchorAt: null,
-                clockQuality: "unknown",
-                head: 1,
-                prefixHash: null,
+                clockQuality: updatedAt > 0 ? "estimated" : "unknown",
+                ...(stored === undefined ? {} : { head: stored.head }),
+                prefixHash: stored?.prefixHash ?? null,
+                parentRef: h.parent ?? null,
+                isSubagent: h.isSubagent === true ? true : undefined,
                 classification: {
                   origin: "external",
+                  parentRef: h.parent ?? null,
+                  isSubagent: h.isSubagent === true ? true : undefined,
                   delegated: agySubagent ? true : undefined,
                   isContinuityInternal: isSelf ? true : undefined,
                   actorAuditTrusted: false,
@@ -665,6 +1360,14 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
     },
 
     async readRange(opts) {
+      if (api.actionMeta("history.readRange") !== undefined) {
+        try {
+          const ranged = await readViaHistoryRange(opts);
+          if (ranged !== undefined) return ranged;
+        } catch {
+          // Fall back to the legacy digest/window reader on older hosts.
+        }
+      }
       let records: Array<Record<string, unknown>> | undefined;
       let hasEarlier = false;
       try {
@@ -749,7 +1452,7 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
           stableId,
           ord,
           role,
-          at: typeof raw.at === "number" ? raw.at : Date.now(),
+          at: typeof raw.at === "number" ? raw.at : now(),
           text,
           complete: raw.incomplete !== true,
         });
@@ -789,7 +1492,7 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
             records.length,
             allNormalized.length > 0 ? allNormalized.at(-1)!.ord + 1 : 0,
           );
-          const nowAt = Date.now();
+          const nowAt = now();
           const appendBriefItems = (
             items: ReadonlyArray<{ text: string; source?: { locator: string }; locator?: string }> | undefined,
             role: Actor,
@@ -827,20 +1530,30 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
           : maxOrdPlusOne;
       const entries = allNormalized.filter((e) => e.ord >= opts.after && e.ord < effectiveThrough);
 
-      // Only compute prefixHash when reading from the true beginning of the transcript (`!hasEarlier`),
-      // so sliding tail windows on long sessions never cause spurious `prefix_changed` supersedes.
-      const prefixSeed = !hasEarlier
-        ? allNormalized
-            .slice(0, Math.min(3, allNormalized.length))
-            .map((e) => `${e.stableId}:${sha256Hex(e.text)}`)
-            .join("|")
-        : "";
-      const prefixHash = prefixSeed.length > 0 ? sha256Hex(prefixSeed) : null;
+      // Equal-boundary rolling prefix digests for the legacy reader: `afterDigest` covers exactly
+      // `opts.after` entries and `prefixHash` exactly the delivered boundary, so normal appends never
+      // change the digest at the previously covered ordinal (1 -> 2 -> 3 entries stays stable).
+      const digestOrdered = [...allNormalized].sort((a, b) => a.ord - b.ord);
+      const boundaryDigest = (boundary: number): string => {
+        const included = digestOrdered.filter((e) => e.ord < boundary);
+        if (included.length === 0) return sha256Hex("");
+        return sha256Hex(
+          included
+            .map((e) => JSON.stringify([e.ord, e.stableId, e.role, sha256Hex(e.text), e.complete]))
+            .join("\n"),
+        );
+      };
+      const boundaryThrough = Math.max(opts.after, effectiveThrough);
+      const deliveredAny = digestOrdered.some((e) => e.ord >= opts.after && e.ord < boundaryThrough);
+      const prefixHash = !hasEarlier && deliveredAny ? boundaryDigest(boundaryThrough) : null;
+      const afterDigest = !hasEarlier ? boundaryDigest(opts.after) : undefined;
 
       return {
         incarnation,
-        through: Math.max(opts.after, effectiveThrough),
+        through: boundaryThrough,
+        ...(hasEarlier ? {} : { head: Math.max(maxOrdPlusOne, records.length) }),
         prefixHash,
+        ...(afterDigest === undefined ? {} : { afterDigest }),
         entries,
         accessRev: "v1",
         status: "available",
@@ -875,7 +1588,7 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
       if (!resumed.resumed) {
         throw new Error("warm_handoff_resume_declined");
       }
-      const timeoutMs = Math.max(5_000, Math.min(60_000, req.deadline - Date.now()));
+      const timeoutMs = Math.max(5_000, Math.min(60_000, req.deadline - now()));
       const settled =
         resumed.result ??
         (resumed.handle !== undefined
@@ -890,7 +1603,7 @@ export function createHostSourcePort(api: PluginApi, options: HostSourcePortOpti
         throw new Error(`warm_handoff_turn_${settled?.status ?? "no_handle"}`);
       }
       const text = typeof settled.value === "string" ? settled.value : JSON.stringify(settled.value);
-      const completedAt = Date.now();
+      const completedAt = now();
       return {
         text,
         completedAt,
@@ -1031,9 +1744,11 @@ export function upsertSourceMetadata(
 
   const scope = resolvedScope.scope;
   const accessRev = resolvedScope.accessRev;
-  const incomingIncarnation = meta.incarnation ?? "inc-1";
+  // Only an explicitly reported incarnation is authoritative; listing metadata omits it when unknown.
+  const incomingIncarnation = meta.incarnation;
+  const incomingHead = meta.head;
 
-  // Check active source for (scope, installation, native_id).
+  // Check the active source for (scope, installation, native_id).
   const activeExisting = tx
     .select()
     .from(continuitySourcesTable)
@@ -1047,24 +1762,84 @@ export function upsertSourceMetadata(
     )
     .get();
 
-  // Detect truncation, reused nativeId with different incarnation, or altered prefix hash.
-  const truncatedOrChangedPrefix =
+  const identityRows = tx
+    .select()
+    .from(continuitySourcesTable)
+    .where(
+      and(
+        eq(continuitySourcesTable.scope, scope),
+        eq(continuitySourcesTable.installation, meta.installation),
+        eq(continuitySourcesTable.nativeId, meta.nativeId),
+      ),
+    )
+    .all();
+  const revokedRow = identityRows.find((row) => row.state === "revoked");
+  if (activeExisting === undefined && revokedRow !== undefined) {
+    // Access was revoked for this session: fail closed and never re-create an active source.
+    return {
+      sourceId: revokedRow.id,
+      scope,
+      created: false,
+      rotatedIncarnation: false,
+      generationBumped: false,
+      becameProtected: false,
+      skipped: true,
+      skipReason: "access_revoked",
+    };
+  }
+
+  // Detect truncation only from authoritative signals: an explicit incarnation change,
+  // an altered prefix hash, or an explicitly reported smaller head (never a fabricated placeholder).
+  const explicitIncarnationMismatch =
     activeExisting !== undefined &&
-    (activeExisting.incarnation !== incomingIncarnation ||
-      meta.head < activeExisting.covered ||
-      (meta.prefixHash != null &&
-        activeExisting.prefixHash !== null &&
-        meta.prefixHash !== activeExisting.prefixHash));
+    incomingIncarnation !== undefined &&
+    incomingIncarnation !== activeExisting.incarnation;
+  const prefixHashChanged =
+    activeExisting !== undefined &&
+    meta.prefixHash != null &&
+    activeExisting.prefixHash !== null &&
+    meta.prefixHash !== activeExisting.prefixHash;
+  const headShrank =
+    activeExisting !== undefined && incomingHead !== undefined && incomingHead < activeExisting.covered;
+  const truncatedOrChangedPrefix =
+    activeExisting !== undefined && (explicitIncarnationMismatch || prefixHashChanged || headShrank);
+
+  // Stale metadata for an old superseded/revoked incarnation must never rotate the active source back
+  // (and must never collide with the old unique identity row).
+  if (explicitIncarnationMismatch && incomingIncarnation !== undefined && activeExisting !== undefined) {
+    const staleIncarnationRow = identityRows.find(
+      (row) => row.incarnation === incomingIncarnation && row.state !== "active",
+    );
+    if (staleIncarnationRow !== undefined) {
+      return {
+        sourceId: activeExisting.id,
+        scope,
+        created: false,
+        rotatedIncarnation: false,
+        generationBumped: false,
+        becameProtected: false,
+        skipped: true,
+        skipReason: "stale_incarnation",
+      };
+    }
+  }
 
   let rotatedIncarnation = false;
-  let effectiveIncarnation = incomingIncarnation;
+  let effectiveIncarnation = incomingIncarnation ?? activeExisting?.incarnation ?? "inc-1";
 
   if (truncatedOrChangedPrefix && activeExisting !== undefined) {
     rotatedIncarnation = true;
-    effectiveIncarnation =
-      incomingIncarnation !== activeExisting.incarnation
+    const candidate =
+      incomingIncarnation !== undefined && incomingIncarnation !== activeExisting.incarnation
         ? incomingIncarnation
         : `${activeExisting.incarnation}#r${opts.now}-${makeId("inc").slice(4, 8)}`;
+    effectiveIncarnation = candidate;
+    let attempts = 0;
+    while (identityRows.some((row) => row.incarnation === effectiveIncarnation)) {
+      attempts += 1;
+      effectiveIncarnation = `${candidate}#r${opts.now}-${makeId("inc").slice(4, 8)}-${attempts}`;
+      if (attempts > 8) break;
+    }
 
     // Mark old incarnation superseded and flag its dependent evidence for recheck.
     tx.update(continuitySourcesTable)
@@ -1078,7 +1853,7 @@ export function upsertSourceMetadata(
       .where(eq(continuityEvidenceTable.sourceId, activeExisting.id))
       .all();
 
-    const newStatus = meta.head < activeExisting.covered ? "missing" : "changed";
+    const newStatus = headShrank ? "missing" : "changed";
     for (const ev of oldEvidence) {
       if (ev.status === "available") {
         tx.update(continuityEvidenceTable)
@@ -1118,9 +1893,28 @@ export function upsertSourceMetadata(
         eq(continuitySourcesTable.installation, meta.installation),
         eq(continuitySourcesTable.nativeId, meta.nativeId),
         eq(continuitySourcesTable.incarnation, effectiveIncarnation),
+        eq(continuitySourcesTable.state, "active"),
       ),
     )
     .get();
+
+  // Never resurrect or overwrite a superseded/revoked historical incarnation row.
+  const inactiveConflict =
+    existing === undefined
+      ? identityRows.find((row) => row.incarnation === effectiveIncarnation && row.state !== "active")
+      : undefined;
+  if (inactiveConflict !== undefined && activeExisting === undefined) {
+    return {
+      sourceId: inactiveConflict.id,
+      scope,
+      created: false,
+      rotatedIncarnation: false,
+      generationBumped: false,
+      becameProtected: false,
+      skipped: true,
+      skipReason: inactiveConflict.state === "revoked" ? "access_revoked" : "inactive_incarnation",
+    };
+  }
 
   // Merge classification metadata carefully: never downgrade managed to external on partial page.
   const mergedOrigin: SourceOrigin =
@@ -1132,26 +1926,33 @@ export function upsertSourceMetadata(
   const classInput: SourceClassificationInput = {
     ...meta.classification,
     origin: effectiveOrigin,
-    parentRef: meta.classification?.parentRef ?? existing?.parentId ?? null,
-    runRef: meta.classification?.runRef ?? existing?.runId ?? null,
-    agentRef: meta.classification?.agentRef ?? existing?.agentId ?? null,
+    parentRef:
+      meta.classification?.parentRef ??
+      meta.parentRef ??
+      existing?.parentId ??
+      activeExisting?.parentId ??
+      null,
+    isSubagent: meta.classification?.isSubagent ?? meta.isSubagent,
+    runRef: meta.classification?.runRef ?? existing?.runId ?? activeExisting?.runId ?? null,
+    agentRef: meta.classification?.agentRef ?? existing?.agentId ?? activeExisting?.agentId ?? null,
   };
+  const previousRow = existing ?? activeExisting;
   const cls = classifySource(
     classInput,
-    existing === undefined
+    previousRow === undefined
       ? undefined
       : {
-          kind: existing.kind as SourceKind,
-          origin: existing.origin as SourceOrigin,
-          protected: existing.protected !== 0,
-          humanTouched: existing.humanTouched !== 0,
-          classRev: existing.classRev,
+          kind: previousRow.kind as SourceKind,
+          origin: previousRow.origin as SourceOrigin,
+          protected: previousRow.protected !== 0,
+          humanTouched: previousRow.humanTouched !== 0,
+          classRev: previousRow.classRev,
         },
   );
 
   if (cls.skip) {
     return {
-      sourceId: existing?.id ?? `skip:${meta.installation}:${meta.nativeId}`,
+      sourceId: existing?.id ?? activeExisting?.id ?? `skip:${meta.installation}:${meta.nativeId}`,
       scope,
       created: false,
       rotatedIncarnation: false,
@@ -1190,7 +1991,9 @@ export function upsertSourceMetadata(
       !meta.running &&
       meta.lastMeaningfulAt <= opts.startupAt &&
       !rotatedIncarnation;
-    const head = Math.max(0, meta.head);
+    // When listing metadata cannot know the real entry count, start with a one-entry probe head;
+    // `history.readRange` reports the authoritative `totalEntries` on the first read.
+    const head = incomingHead !== undefined ? Math.max(0, incomingHead) : 1;
     const covered = isHistoricalBaseline ? head : 0;
     const generation = head > covered ? 1 : 0;
 
@@ -1277,14 +2080,16 @@ export function upsertSourceMetadata(
 
   const lastHandoffAt = existingDetail?.lastHandoffAt ?? null;
   const handoffHead = existingDetail?.handoffHead ?? null;
+  const incomingHandoffHead = incomingHead ?? existing.head;
   const isHandoffEcho =
     lastHandoffAt !== null &&
-    (handoffHead === null || meta.head <= handoffHead) &&
+    (handoffHead === null || incomingHandoffHead <= handoffHead) &&
     meta.lastMeaningfulAt <= lastHandoffAt + HANDOFF_ECHO_GRACE_MS;
 
-  const baseHead = Math.max(existing.head, meta.head);
-  const meaningfulAdvanced = !isHandoffEcho && (meta.lastMeaningfulAt > existing.lastMeaningful || meta.head > existing.head);
-  // If live metadata (placeholder `head: 1`) reports newer meaningful activity beyond covered, bump head by 1.
+  const baseHead = Math.max(existing.head, incomingHead ?? 0);
+  const headAdvanced = incomingHead !== undefined && incomingHead > existing.head;
+  const meaningfulAdvanced = !isHandoffEcho && (meta.lastMeaningfulAt > existing.lastMeaningful || headAdvanced);
+  // New activity with an unknown real entry count: probe one entry; `history.readRange` reports the real head.
   const head = meaningfulAdvanced && baseHead <= existing.covered ? existing.covered + 1 : baseHead;
   const covered = isHandoffEcho
     ? Math.min(head, Math.max(existing.covered, handoffHead !== null ? Math.min(head, handoffHead) : head))
@@ -1378,6 +2183,354 @@ export function upsertSourceMetadata(
     generationBumped,
     becameProtected,
     skipped: false,
+  };
+}
+
+export interface ApplyReadObservationResult {
+  readonly outcome: "inactive" | "unchanged" | "adopted" | "rotated";
+  /** Active source id after applying (the new row id when rotated). */
+  readonly sourceId: string;
+  readonly incarnation: string;
+  readonly prefixHash: string | null;
+  readonly head: number;
+  /** New active source row id when `outcome === "rotated"`. */
+  readonly rotatedSourceId?: string;
+}
+
+/** Whether a stored source incarnation corresponds to the transcript fingerprint reported by a read. */
+export function matchesReadIncarnation(stored: string | null | undefined, read: string): boolean {
+  if (stored === null || stored === undefined) return false;
+  return stored === read || stored.startsWith(`${read}#r`);
+}
+
+/**
+ * Apply an authoritative transcript read observation (`history.readRange`) to an active source:
+ * - a provisional incarnation (`inc-1` / `inc-1#r...`) adopts the real fingerprint in place;
+ * - an established incarnation or prefix-hash mismatch rotates to a fresh active row and flags old
+ *   evidence/jobs for recheck (never overwriting the established incarnation);
+ * - `head` is only raised (never lowered) and `covered` is never advanced here.
+ */
+export function applyReadObservation(
+  tx: ContinuityTx,
+  params: {
+    readonly sourceId: string;
+    readonly readIncarnation: string;
+    readonly head?: number;
+    /**
+     * Digest of the transcript prefix at the requested `after` ordinal (normally `source.covered`).
+     * Only this digest is compared with the stored covered-boundary digest; omit/null when unknown.
+     */
+    readonly afterDigest?: string | null;
+    /** Digest at the newly delivered boundary, returned to the caller for guarded persistence. */
+    readonly prefixHash?: string | null;
+    readonly now: number;
+  },
+): ApplyReadObservationResult {
+  const source = tx
+    .select()
+    .from(continuitySourcesTable)
+    .where(eq(continuitySourcesTable.id, params.sourceId))
+    .get();
+  if (source === undefined || source.state !== "active") {
+    return {
+      outcome: "inactive",
+      sourceId: params.sourceId,
+      incarnation: source?.incarnation ?? params.readIncarnation,
+      prefixHash: source?.prefixHash ?? null,
+      head: source?.head ?? 0,
+    };
+  }
+  const readInc = params.readIncarnation;
+  if (readInc.length === 0 || readInc === "unavailable") {
+    return {
+      outcome: "unchanged",
+      sourceId: source.id,
+      incarnation: source.incarnation,
+      prefixHash: source.prefixHash,
+      head: source.head,
+    };
+  }
+  const shrinkBelowCovered = params.head !== undefined && params.head < source.covered;
+  const nextHead =
+    params.head !== undefined
+      ? shrinkBelowCovered
+        ? source.head
+        : Math.max(params.head, source.covered)
+      : source.head;
+  // Compare only at the same ordinal: `afterDigest` is the prefix digest at `source.covered`.
+  const digestChanged =
+    params.afterDigest != null && source.prefixHash !== null && params.afterDigest !== source.prefixHash;
+  const incarnationMatches = matchesReadIncarnation(source.incarnation, readInc);
+
+  if (incarnationMatches && !digestChanged && !shrinkBelowCovered) {
+    if (nextHead !== source.head) {
+      tx.update(continuitySourcesTable)
+        .set({ head: nextHead })
+        .where(eq(continuitySourcesTable.id, source.id))
+        .run();
+    }
+    return {
+      outcome: "unchanged",
+      sourceId: source.id,
+      incarnation: source.incarnation,
+      prefixHash: params.prefixHash ?? source.prefixHash,
+      head: nextHead,
+    };
+  }
+
+  // Same incarnation but the covered prefix digest changed at the same ordinal (in-place rewrite,
+  // legacy digest upgrade, or truncated prefix): reset coverage on the same row once instead of
+  // creating a suffixed/colliding incarnation that would rotate on every subsequent read.
+  if (incarnationMatches && (digestChanged || shrinkBelowCovered)) {
+    const resetHead = Math.max(1, params.head ?? source.head);
+    let resetIncarnation = source.incarnation;
+    if (isProvisionalIncarnation(source.incarnation)) {
+      const conflict = tx
+        .select({ id: continuitySourcesTable.id })
+        .from(continuitySourcesTable)
+        .where(
+          and(
+            eq(continuitySourcesTable.scope, source.scope),
+            eq(continuitySourcesTable.installation, source.installation),
+            eq(continuitySourcesTable.nativeId, source.nativeId),
+            eq(continuitySourcesTable.incarnation, readInc),
+          ),
+        )
+        .get();
+      if (conflict === undefined || conflict.id === source.id) resetIncarnation = readInc;
+    }
+    tx.update(continuitySourcesTable)
+      .set({
+        incarnation: resetIncarnation,
+        head: resetHead,
+        covered: 0,
+        prefixHash: null,
+        generation: source.generation + 1,
+      })
+      .where(eq(continuitySourcesTable.id, source.id))
+      .run();
+    const resetEvidence = tx
+      .select({ id: continuityEvidenceTable.id, status: continuityEvidenceTable.status })
+      .from(continuityEvidenceTable)
+      .where(eq(continuityEvidenceTable.sourceId, source.id))
+      .all();
+    for (const ev of resetEvidence) {
+      if (ev.status === "available") {
+        tx.update(continuityEvidenceTable)
+          .set({ status: "changed" })
+          .where(eq(continuityEvidenceTable.id, ev.id))
+          .run();
+        publishEvent(tx, {
+          type: "continuity.evidence.changed",
+          scope: source.scope,
+          entityId: ev.id,
+          rev: 1,
+          at: params.now,
+          data: { status: "changed" },
+        });
+      }
+    }
+    tx.update(continuityDistillJobsTable)
+      .set({ state: "superseded", reason: "prefix_changed", updatedAt: params.now })
+      .where(
+        and(
+          eq(continuityDistillJobsTable.sourceId, source.id),
+          inArray(continuityDistillJobsTable.state, ["scheduled", "leased", "reading", "verifying"]),
+        ),
+      )
+      .run();
+    publishEvent(tx, {
+      type: "continuity.source.changed",
+      scope: source.scope,
+      entityId: source.id,
+      rev: source.classRev,
+      at: params.now,
+      data: { generation: source.generation + 1, kind: source.kind as SourceKind, protected: source.protected !== 0 },
+    });
+    return {
+      outcome: "rotated",
+      sourceId: source.id,
+      rotatedSourceId: source.id,
+      incarnation: resetIncarnation,
+      prefixHash: null,
+      head: resetHead,
+    };
+  }
+
+  if (isProvisionalIncarnation(source.incarnation) && !digestChanged && !shrinkBelowCovered) {
+    const conflict = tx
+      .select({ id: continuitySourcesTable.id })
+      .from(continuitySourcesTable)
+      .where(
+        and(
+          eq(continuitySourcesTable.scope, source.scope),
+          eq(continuitySourcesTable.installation, source.installation),
+          eq(continuitySourcesTable.nativeId, source.nativeId),
+          eq(continuitySourcesTable.incarnation, readInc),
+        ),
+      )
+      .get();
+    if (conflict === undefined || conflict.id === source.id) {
+      tx.update(continuitySourcesTable)
+        .set({ incarnation: readInc, head: nextHead })
+        .where(eq(continuitySourcesTable.id, source.id))
+        .run();
+      return {
+        outcome: "adopted",
+        sourceId: source.id,
+        incarnation: readInc,
+        prefixHash: params.prefixHash ?? source.prefixHash,
+        head: nextHead,
+      };
+    }
+  }
+
+  // Established mismatch (or unique identity collision): rotate to a fresh active incarnation row.
+  const existingRows = tx
+    .select({ incarnation: continuitySourcesTable.incarnation })
+    .from(continuitySourcesTable)
+    .where(
+      and(
+        eq(continuitySourcesTable.scope, source.scope),
+        eq(continuitySourcesTable.installation, source.installation),
+        eq(continuitySourcesTable.nativeId, source.nativeId),
+      ),
+    )
+    .all();
+  const taken = new Set(existingRows.map((r) => r.incarnation));
+  let effectiveIncarnation = incarnationMatches ? source.incarnation : readInc;
+  if (taken.has(effectiveIncarnation)) {
+    let attempts = 0;
+    do {
+      attempts += 1;
+      effectiveIncarnation = `${readInc}#r${params.now}-${makeId("inc").slice(4, 8)}${attempts > 1 ? `-${attempts}` : ""}`;
+    } while (taken.has(effectiveIncarnation) && attempts < 8);
+  }
+
+  tx.update(continuitySourcesTable)
+    .set({ state: "superseded" })
+    .where(eq(continuitySourcesTable.id, source.id))
+    .run();
+
+  const oldEvidence = tx
+    .select({ id: continuityEvidenceTable.id, status: continuityEvidenceTable.status })
+    .from(continuityEvidenceTable)
+    .where(eq(continuityEvidenceTable.sourceId, source.id))
+    .all();
+  for (const ev of oldEvidence) {
+    if (ev.status === "available") {
+      tx.update(continuityEvidenceTable)
+        .set({ status: "changed" })
+        .where(eq(continuityEvidenceTable.id, ev.id))
+        .run();
+      publishEvent(tx, {
+        type: "continuity.evidence.changed",
+        scope: source.scope,
+        entityId: ev.id,
+        rev: 1,
+        at: params.now,
+        data: { status: "changed" },
+      });
+    }
+  }
+
+  tx.update(continuityDistillJobsTable)
+    .set({ state: "superseded", reason: "incarnation_rotated", updatedAt: params.now })
+    .where(
+      and(
+        eq(continuityDistillJobsTable.sourceId, source.id),
+        inArray(continuityDistillJobsTable.state, ["scheduled", "leased", "reading", "verifying"]),
+      ),
+    )
+    .run();
+
+  const newSourceId = makeId("src");
+  const newHead = Math.max(1, params.head ?? 1);
+  // Never carry a legacy/stale digest onto the fresh incarnation; the next read from zero seeds it.
+  const newPrefixHash: string | null = null;
+  tx.insert(continuitySourcesTable)
+    .values({
+      id: newSourceId,
+      scope: source.scope,
+      installation: source.installation,
+      nativeId: source.nativeId,
+      incarnation: effectiveIncarnation,
+      origin: source.origin,
+      kind: source.kind,
+      protected: source.protected,
+      humanTouched: source.humanTouched,
+      classRev: source.classRev,
+      messageRev: source.messageRev,
+      reasonsJson: source.reasonsJson,
+      harness: source.harness,
+      provider: source.provider,
+      parentId: source.parentId,
+      runId: source.runId,
+      agentId: source.agentId,
+      lastMeaningful: source.lastMeaningful,
+      lastRequest: source.lastRequest,
+      cacheAnchor: source.cacheAnchor,
+      clockQuality: source.clockQuality,
+      generation: 1,
+      head: newHead,
+      covered: 0,
+      prefixHash: newPrefixHash,
+      accessRev: source.accessRev,
+      state: "active",
+    })
+    .run();
+
+  const oldDetail = tx
+    .select()
+    .from(continuitySourceDetailsTable)
+    .where(eq(continuitySourceDetailsTable.sourceId, source.id))
+    .get();
+  if (oldDetail !== undefined) {
+    tx.insert(continuitySourceDetailsTable)
+      .values({
+        sourceId: newSourceId,
+        label: oldDetail.label,
+        cwd: oldDetail.cwd,
+        openSession: oldDetail.openSession,
+        messageTarget: oldDetail.messageTarget,
+        canMessage: oldDetail.canMessage,
+        lifetime: oldDetail.lifetime,
+        terminal: oldDetail.terminal,
+        running: oldDetail.running,
+        lastHandoffAt: null,
+        handoffHead: null,
+        updatedAt: params.now,
+      })
+      .run();
+  }
+
+  // Re-point every scope alias of the superseded row to the fresh active incarnation.
+  tx.update(continuitySourceAliasesTable)
+    .set({ sourceId: newSourceId })
+    .where(
+      and(
+        eq(continuitySourceAliasesTable.scope, source.scope),
+        eq(continuitySourceAliasesTable.sourceId, source.id),
+      ),
+    )
+    .run();
+
+  publishEvent(tx, {
+    type: "continuity.source.changed",
+    scope: source.scope,
+    entityId: newSourceId,
+    rev: source.classRev,
+    at: params.now,
+    data: { generation: 1, kind: source.kind as SourceKind, protected: source.protected !== 0 },
+  });
+
+  return {
+    outcome: "rotated",
+    sourceId: newSourceId,
+    rotatedSourceId: newSourceId,
+    incarnation: effectiveIncarnation,
+    prefixHash: newPrefixHash,
+    head: newHead,
   };
 }
 
@@ -1523,7 +2676,7 @@ export async function reconcileSources(params: {
     const res = await params.port.listMetadata({ since, limit: pageSize, cursor });
     for (const u of res.unreadable ?? []) unreadableSet.add(`${u.harness}:${u.reason}`);
     for (const item of res.items) {
-      const k = `${item.installation}:${item.nativeId}:${item.incarnation ?? "inc-1"}`;
+      const k = `${item.installation}:${item.nativeId}`;
       const prev = collected.get(k);
       collected.set(k, prev ? mergeObserved(prev, item) : item);
     }
@@ -1535,7 +2688,7 @@ export async function reconcileSources(params: {
   const runningRes = await params.port.listMetadata({ runningOnly: true, limit: pageSize });
   for (const u of runningRes.unreadable ?? []) unreadableSet.add(`${u.harness}:${u.reason}`);
   for (const item of runningRes.items) {
-    const k = `${item.installation}:${item.nativeId}:${item.incarnation ?? "inc-1"}`;
+    const k = `${item.installation}:${item.nativeId}`;
     const prev = collected.get(k);
     collected.set(k, prev ? mergeObserved(prev, item) : item);
   }
@@ -1575,11 +2728,13 @@ export async function reconcileSources(params: {
           const cls = classifySource({
             ...meta.classification,
             origin: meta.classification?.origin ?? (meta.managedId ? "managed" : "unknown"),
+            parentRef: meta.classification?.parentRef ?? meta.parentRef ?? null,
+            isSubagent: meta.classification?.isSubagent ?? meta.isSubagent,
           });
           if (cls.skip) continue;
           const sourceId = makeId("src");
           const inc = meta.incarnation ?? "inc-1";
-          const head = Math.max(0, meta.head);
+          const head = meta.head !== undefined ? Math.max(0, meta.head) : 1;
           const clockQuality: ClockQuality =
             meta.clockQuality ?? (meta.cacheAnchorAt != null ? "observed" : meta.lastRequestAt != null ? "estimated" : "unknown");
           insertSrc.run(
@@ -1688,18 +2843,44 @@ function mergeObserved(a: ObservedSessionMetadata, b: ObservedSessionMetadata): 
     a.classification?.origin === "managed" || b.classification?.origin === "managed"
       ? "managed"
       : b.classification?.origin ?? a.classification?.origin ?? "unknown";
+  const head = a.head !== undefined || b.head !== undefined ? Math.max(a.head ?? 0, b.head ?? 0) : undefined;
+  const clockRank = (q: ClockQuality | undefined): number =>
+    q === "observed" ? 3 : q === "estimated" ? 2 : q === "unknown" ? 1 : 0;
+  const clockQuality =
+    clockRank(b.clockQuality) >= clockRank(a.clockQuality) ? (b.clockQuality ?? a.clockQuality) : a.clockQuality;
+  const parentRef = b.parentRef ?? b.classification?.parentRef ?? a.parentRef ?? a.classification?.parentRef ?? null;
+  const isSubagent =
+    a.isSubagent === true || b.isSubagent === true || a.classification?.isSubagent === true || b.classification?.isSubagent === true
+      ? true
+      : undefined;
+  const actorAuditTrusted =
+    a.classification?.actorAuditTrusted === true || b.classification?.actorAuditTrusted === true
+      ? true
+      : (b.classification?.actorAuditTrusted ?? a.classification?.actorAuditTrusted ?? false);
   return {
     ...a,
     ...b,
     managedId: b.managedId ?? a.managedId ?? null,
+    incarnation: b.incarnation ?? a.incarnation,
+    ...(head === undefined ? {} : { head }),
+    prefixHash: b.prefixHash ?? a.prefixHash ?? null,
+    parentRef,
+    isSubagent,
+    rootId: b.rootId ?? a.rootId ?? null,
+    rootLabel: b.rootLabel ?? a.rootLabel ?? null,
+    clockQuality,
+    lastRequestAt: b.lastRequestAt ?? a.lastRequestAt ?? null,
+    cacheAnchorAt: b.cacheAnchorAt ?? a.cacheAnchorAt ?? null,
     lastMeaningfulAt: Math.max(a.lastMeaningfulAt, b.lastMeaningfulAt),
-    head: Math.max(a.head, b.head),
     running: Boolean(a.running || b.running),
     terminal: Boolean(a.terminal || b.terminal),
     classification: {
       ...a.classification,
       ...b.classification,
       origin,
+      parentRef,
+      ...(isSubagent ? { isSubagent } : {}),
+      actorAuditTrusted,
       humanTouched: Boolean(a.classification?.humanTouched || b.classification?.humanTouched),
     },
   };

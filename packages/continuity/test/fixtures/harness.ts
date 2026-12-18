@@ -91,7 +91,7 @@ export class FakeSourcePort implements SourcePort {
     const digest = sha256Hex(JSON.stringify(list));
     const prev = this.sessions.get(key);
     this.sessions.set(key, {
-      metadata: { ...meta, incarnation, head: Math.max(meta.head, list.length) },
+      metadata: { ...meta, incarnation, head: Math.max(meta.head ?? 0, list.length) },
       entries: list,
       revoked: false,
       initialDigest: prev?.initialDigest ?? digest,

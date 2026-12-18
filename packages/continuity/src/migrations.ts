@@ -407,4 +407,24 @@ ALTER TABLE continuity_source_details ADD COLUMN last_handoff_at INTEGER;
 ALTER TABLE continuity_source_details ADD COLUMN handoff_head INTEGER;
 `,
   },
+  {
+    version: 3,
+    name: "index_source_parent_and_active_identity",
+    sql: `
+CREATE INDEX IF NOT EXISTS continuity_sources_parent
+  ON continuity_sources(scope, parent_id);
+CREATE INDEX IF NOT EXISTS continuity_sources_identity_active
+  ON continuity_sources(scope, installation, native_id, state);
+`,
+  },
+  {
+    version: 4,
+    name: "add_durable_self_session_identities",
+    sql: `
+CREATE TABLE IF NOT EXISTS continuity_self_sessions(
+  identity TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL
+);
+`,
+  },
 ];

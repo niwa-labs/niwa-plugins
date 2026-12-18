@@ -65,6 +65,8 @@ export const continuitySourcesTable = sqliteTable(
   },
   (table) => [
     uniqueIndex("continuity_sources_identity_uq").on(table.scope, table.installation, table.nativeId, table.incarnation),
+    index("continuity_sources_parent").on(table.scope, table.parentId),
+    index("continuity_sources_identity_active").on(table.scope, table.installation, table.nativeId, table.state),
     check("continuity_sources_covered_chk", sql`${table.covered} >= 0 AND ${table.covered} <= ${table.head}`),
   ],
 );
@@ -476,3 +478,9 @@ export const continuityErasedNotesTable = sqliteTable(
   },
   (table) => [primaryKey({ columns: [table.scope, table.noteId] })],
 );
+
+/** Durable exact identities of Continuity's own observer sessions so restarts never ingest them. */
+export const continuitySelfSessionsTable = sqliteTable("continuity_self_sessions", {
+  identity: text("identity").primaryKey(),
+  createdAt: integer("created_at").notNull(),
+});

@@ -54,6 +54,7 @@ import {
   continuityPointsTable,
   continuityReturnTriggersTable,
   continuitySignalRefsTable,
+  continuitySourceAliasesTable,
   continuitySourceDetailsTable,
   continuitySourcesTable,
   continuityWorkstreamLinksTable,
@@ -417,6 +418,254 @@ export function rebuildWorkstreamProjection(
   };
 }
 
+/** Resolve a source reference (id, alias, or `"<harness> <native>"`/`<harness>:<native>` ref) within a scope. */
+function resolveParentSourceRow(
+  tx: ContinuityTx,
+  scope: string,
+  ref: string,
+): typeof continuitySourcesTable.$inferSelect | undefined {
+  const trimmed = ref.trim();
+  if (trimmed.length === 0) return undefined;
+  const direct = tx
+    .select()
+    .from(continuitySourcesTable)
+    .where(and(eq(continuitySourcesTable.id, trimmed), eq(continuitySourcesTable.scope, scope)))
+    .get();
+  if (direct !== undefined) return direct;
+  const alias = tx
+    .select({ sourceId: continuitySourceAliasesTable.sourceId })
+    .from(continuitySourceAliasesTable)
+    .where(and(eq(continuitySourceAliasesTable.scope, scope), eq(continuitySourceAliasesTable.alias, trimmed)))
+    .get();
+  if (alias !== undefined) {
+    const row = tx
+      .select()
+      .from(continuitySourcesTable)
+      .where(and(eq(continuitySourcesTable.id, alias.sourceId), eq(continuitySourcesTable.scope, scope)))
+      .get();
+    if (row !== undefined) return row;
+  }
+  const separator = trimmed.includes(" ") ? " " : trimmed.includes(":") ? ":" : null;
+  if (separator !== null) {
+    const idx = trimmed.indexOf(separator);
+    const installation = trimmed.slice(0, idx);
+    const nativeId = trimmed.slice(idx + 1);
+    if (installation.length > 0 && nativeId.length > 0) {
+      const byNative = tx
+        .select()
+        .from(continuitySourcesTable)
+        .where(
+          and(
+            eq(continuitySourcesTable.scope, scope),
+            eq(continuitySourcesTable.installation, installation),
+            eq(continuitySourcesTable.nativeId, nativeId),
+          ),
+        )
+        .orderBy(desc(continuitySourcesTable.lastMeaningful), asc(continuitySourcesTable.id))
+        .all();
+      const active = byNative.find((row) => row.state === "active");
+      if (active !== undefined) return active;
+      if (byNative[0] !== undefined) return byNative[0];
+    }
+  }
+  return undefined;
+}
+
+/** Collect all ancestor source rows through `parent_id` lineage (bounded depth, cycle-safe). */
+function collectAncestorSources(
+  tx: ContinuityTx,
+  scope: string,
+  sourceRow: typeof continuitySourcesTable.$inferSelect | undefined,
+): { readonly ancestors: Array<typeof continuitySourcesTable.$inferSelect>; readonly directParent: typeof continuitySourcesTable.$inferSelect | undefined } {
+  const ancestors: Array<typeof continuitySourcesTable.$inferSelect> = [];
+  if (sourceRow === undefined) return { ancestors, directParent: undefined };
+  const seen = new Set<string>([sourceRow.id]);
+  let currentRef = sourceRow.parentId;
+  let directParent: typeof continuitySourcesTable.$inferSelect | undefined;
+  for (let depth = 0; depth < 8 && currentRef !== null && currentRef.trim().length > 0; depth++) {
+    const parent = resolveParentSourceRow(tx, scope, currentRef);
+    if (parent === undefined || seen.has(parent.id)) break;
+    if (depth === 0) directParent = parent;
+    seen.add(parent.id);
+    ancestors.push(parent);
+    currentRef = parent.parentId;
+  }
+  return { ancestors, directParent };
+}
+
+/** Workstreams already linked to any ancestor session (most recently changed first). */
+function ancestorWorkstreamIds(
+  tx: ContinuityTx,
+  scope: string,
+  ancestors: ReadonlyArray<typeof continuitySourcesTable.$inferSelect>,
+): string[] {
+  if (ancestors.length === 0) return [];
+  const ancestorIds = ancestors.map((a) => a.id);
+  const linkedStreamIds = [
+    ...new Set(
+      tx
+        .select({ streamId: continuityWorkstreamLinksTable.streamId })
+        .from(continuityWorkstreamLinksTable)
+        .where(
+          and(
+            eq(continuityWorkstreamLinksTable.kind, "session"),
+            inArray(continuityWorkstreamLinksTable.ref, ancestorIds),
+            inArray(continuityWorkstreamLinksTable.disposition, ["auto", "manual"]),
+          ),
+        )
+        .all()
+        .map((r) => r.streamId),
+    ),
+  ];
+  if (linkedStreamIds.length === 0) return [];
+  return tx
+    .select({ id: continuityWorkstreamsTable.id })
+    .from(continuityWorkstreamsTable)
+    .where(
+      and(
+        eq(continuityWorkstreamsTable.scope, scope),
+        inArray(continuityWorkstreamsTable.id, linkedStreamIds),
+        inArray(continuityWorkstreamsTable.state, ["provisional", "active", "waiting", "done"]),
+      ),
+    )
+    .orderBy(desc(continuityWorkstreamsTable.changedAt), asc(continuityWorkstreamsTable.id))
+    .all()
+    .map((r) => r.id);
+}
+
+/** All aliases that identify a source row for parent matching. */
+function aliasesOfSource(
+  tx: ContinuityTx,
+  scope: string,
+  row: typeof continuitySourcesTable.$inferSelect,
+): Set<string> {
+  const aliases = new Set<string>([
+    row.id,
+    `${row.installation}:${row.nativeId}`,
+    `${row.harness} ${row.nativeId}`,
+    `${row.installation} ${row.nativeId}`,
+  ]);
+  for (const alias of tx
+    .select({ alias: continuitySourceAliasesTable.alias })
+    .from(continuitySourceAliasesTable)
+    .where(and(eq(continuitySourceAliasesTable.scope, scope), eq(continuitySourceAliasesTable.sourceId, row.id)))
+    .all()) {
+    aliases.add(alias.alias);
+  }
+  if (row.harness !== row.installation) aliases.add(`${row.harness}:${row.nativeId}`);
+  return aliases;
+}
+
+/** Bounded breadth-first lookup of child sources by `parent_id` aliases. */
+function descendantSourceIds(
+  tx: ContinuityTx,
+  scope: string,
+  parentRow: typeof continuitySourcesTable.$inferSelect,
+): string[] {
+  const found = new Set<string>();
+  let frontier = aliasesOfSource(tx, scope, parentRow);
+  for (let depth = 0; depth < 8 && frontier.size > 0; depth++) {
+    const children = tx
+      .select()
+      .from(continuitySourcesTable)
+      .where(
+        and(
+          eq(continuitySourcesTable.scope, scope),
+          inArray(continuitySourcesTable.parentId, [...frontier]),
+        ),
+      )
+      .all();
+    const nextFrontier = new Set<string>();
+    for (const child of children) {
+      if (child.id === parentRow.id || found.has(child.id)) continue;
+      found.add(child.id);
+      for (const alias of aliasesOfSource(tx, scope, child)) nextFrontier.add(alias);
+    }
+    frontier = nextFrontier;
+  }
+  return [...found];
+}
+
+/**
+ * Stitch already-distilled child/subagent capsule points into a parent workstream so a child that
+ * was distilled before its parent never becomes or stays a standalone micro-workstream.
+ */
+function stitchDescendantPointsIntoWorkstream(
+  tx: ContinuityTx,
+  params: {
+    readonly scope: string;
+    readonly streamId: string;
+    readonly parentRow: typeof continuitySourcesTable.$inferSelect;
+    readonly now: number;
+  },
+): { readonly added: number; readonly affectedStreamIds: string[] } {
+  const descendantIds = descendantSourceIds(tx, params.scope, params.parentRow);
+  if (descendantIds.length === 0) return { added: 0, affectedStreamIds: [] };
+  const capRows = tx
+    .select({ id: continuityCapsulesTable.id })
+    .from(continuityCapsulesTable)
+    .where(inArray(continuityCapsulesTable.sourceId, descendantIds))
+    .all();
+  const capIds = capRows.map((c) => c.id);
+  if (capIds.length === 0) return { added: 0, affectedStreamIds: [] };
+  const points = tx
+    .select({ id: continuityPointsTable.id, seq: continuityPointsTable.seq })
+    .from(continuityPointsTable)
+    .where(inArray(continuityPointsTable.capsuleId, capIds))
+    .all();
+  let added = 0;
+  const affected = new Set<string>();
+  for (const point of points) {
+    const links = tx
+      .select({
+        streamId: continuityWorkstreamLinksTable.streamId,
+        disposition: continuityWorkstreamLinksTable.disposition,
+      })
+      .from(continuityWorkstreamLinksTable)
+      .where(
+        and(
+          eq(continuityWorkstreamLinksTable.kind, "point"),
+          eq(continuityWorkstreamLinksTable.ref, point.id),
+        ),
+      )
+      .all();
+    if (links.some((l) => l.streamId === params.streamId && l.disposition === "excluded")) continue;
+    if (links.some((l) => l.streamId === params.streamId && (l.disposition === "auto" || l.disposition === "manual"))) continue;
+    if (links.some((l) => l.streamId !== params.streamId && l.disposition === "manual")) continue;
+    for (const other of links) {
+      if (other.streamId !== params.streamId && other.disposition === "auto") {
+        tx.update(continuityWorkstreamLinksTable)
+          .set({ disposition: "excluded", basisJson: JSON.stringify(["stitched_to_parent"]) })
+          .where(
+            and(
+              eq(continuityWorkstreamLinksTable.streamId, other.streamId),
+              eq(continuityWorkstreamLinksTable.kind, "point"),
+              eq(continuityWorkstreamLinksTable.ref, point.id),
+            ),
+          )
+          .run();
+        affected.add(other.streamId);
+      }
+    }
+    tx.insert(continuityWorkstreamLinksTable)
+      .values({
+        streamId: params.streamId,
+        kind: "point",
+        ref: point.id,
+        disposition: "auto",
+        basisJson: JSON.stringify(["parent_stitch"]),
+        seq: point.seq,
+      })
+      .onConflictDoUpdate({
+        target: [continuityWorkstreamLinksTable.streamId, continuityWorkstreamLinksTable.kind, continuityWorkstreamLinksTable.ref],
+        set: { disposition: "auto", basisJson: JSON.stringify(["parent_stitch"]) },
+      })
+      .run();
+    added += 1;
+  }
+  return { added, affectedStreamIds: [...affected] };
+}
+
 /**
  * Automatically link points from a newly created capsule to workstreams in the same scope.
  *
@@ -449,13 +698,10 @@ export function projectCapsuleIntoWorkstreams(
     .from(continuitySourcesTable)
     .where(eq(continuitySourcesTable.id, params.sourceId))
     .get();
-  const capsulePath: DistillPath | undefined =
-    params.capsulePath ??
-    (tx
-      .select({ path: continuityCapsulesTable.path })
-      .from(continuityCapsulesTable)
-      .where(eq(continuityCapsulesTable.id, params.capsuleId))
-      .get()?.path as DistillPath | undefined);
+
+  const { ancestors, directParent } = collectAncestorSources(tx, params.scope, sourceRow);
+  const isChildSource = sourceRow?.parentId != null || ancestors.length > 0;
+  const ancestorStreamIds = ancestorWorkstreamIds(tx, params.scope, ancestors);
 
   // Subagent, ephemeral, and receipt-only AI (`workflow`/`agent`) capsules NEVER create standalone
   // top-level Workstreams; they may only attach to matching existing human workstreams.
@@ -464,7 +710,10 @@ export function projectCapsuleIntoWorkstreams(
   const allowNewWorkstream =
     sourceKind !== "subagent" &&
     sourceKind !== "ephemeral" &&
-    !((sourceKind === "workflow" || sourceKind === "agent") && !isHumanTouched && capsulePath === "receipt");
+    !isChildSource &&
+    // Non-human-touched AI workflow/agent sessions never create standalone micro-workstreams,
+    // regardless of whether they were distilled through the observer or receipt path.
+    !((sourceKind === "workflow" || sourceKind === "agent") && !isHumanTouched);
 
   // Detect whether this capsule explicitly splits into multiple distinct goals (e.g. multi-topic chat).
   const distinctGoalHints = params.pointDrafts
@@ -503,6 +752,16 @@ export function projectCapsuleIntoWorkstreams(
   // Track streams created during this capsule so closely-related points in the same episode join cleanly,
   // while distinct goals in the same chat still split cleanly!
   const pool = [...activeStreams];
+  // Ensure ancestor streams (even older than the recent-50 window) participate in stitching.
+  for (const streamId of ancestorStreamIds) {
+    if (pool.some((w) => w.id === streamId)) continue;
+    const ancestorStream = tx
+      .select()
+      .from(continuityWorkstreamsTable)
+      .where(eq(continuityWorkstreamsTable.id, streamId))
+      .get();
+    if (ancestorStream !== undefined) pool.unshift(ancestorStream);
+  }
   let capsulePrimaryStreamId: string | null = null;
 
   for (let i = 0; i < params.pointIds.length; i++) {
@@ -553,6 +812,15 @@ export function projectCapsuleIntoWorkstreams(
       if (!cur.basis.includes(reason)) cur.basis.push(reason);
       exactStreamScores.set(streamId, cur);
     };
+
+    // Child sessions and short subagents stitch into their parent/ancestor workstream with top priority.
+    for (let ancestorIdx = 0; ancestorIdx < ancestorStreamIds.length; ancestorIdx++) {
+      addScore(
+        ancestorStreamIds[ancestorIdx]!,
+        30 - Math.min(ancestorIdx, 5),
+        `parent_stitch:${directParent?.id ?? "ancestor"}`,
+      );
+    }
 
     for (const anchor of entityAnchors) {
       const links = tx
@@ -782,6 +1050,20 @@ export function projectCapsuleIntoWorkstreams(
 
       touched.add(matchedStreamId);
       pointToStream.set(pointId, matchedStreamId);
+    }
+  }
+
+  // When a parent session projects, stitch any already-distilled descendant capsule points so
+  // children distilled earlier never remain orphaned or standalone.
+  if (sourceRow !== undefined) {
+    for (const streamId of [...touched]) {
+      const stitched = stitchDescendantPointsIntoWorkstream(tx, {
+        scope: params.scope,
+        streamId,
+        parentRow: sourceRow,
+        now: params.now,
+      });
+      for (const affected of stitched.affectedStreamIds) touched.add(affected);
     }
   }
 

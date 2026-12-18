@@ -20,6 +20,8 @@ export interface SourceClassificationInput {
   readonly parentRef?: string | null;
   /** Trusted delegation flag (verified delegation record). */
   readonly delegated?: boolean;
+  /** Trusted listing flag (`session.list` / `history.list` `isSubagent`). */
+  readonly isSubagent?: boolean;
   /** Verified workflow run ref (`session.run` / trusted launch context). */
   readonly runRef?: string | null;
   /** Verified agent principal ref (`agent:*`) when started by or exclusively owned by that agent. */
@@ -86,7 +88,7 @@ export function classifySource(
     lifetime === "ephemeral" ||
     lifetime === "disposable" ||
     meta.initiator === "system";
-  const isSubagent = parentId !== null || meta.delegated === true;
+  const isSubagent = parentId !== null || meta.delegated === true || meta.isSubagent === true;
   const isWorkflow = runId !== null || meta.initiator === "workflow";
   const isAgent =
     (meta.initiator === "agent" && agentId !== null) ||
@@ -125,6 +127,7 @@ export function classifySource(
     kind = "subagent";
     if (parentId !== null) reasons.push("lineage:verified_parent");
     if (meta.delegated === true) reasons.push("lineage:delegated");
+    if (meta.isSubagent === true) reasons.push("lineage:is_subagent");
   } else if (isWorkflow) {
     // Rule 4: workflow — linked via session.run / trusted run ref.
     kind = "workflow";
