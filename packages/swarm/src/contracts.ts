@@ -230,6 +230,7 @@ export type MissionBudget = z.infer<typeof MissionBudgetSchema>;
 
 export const GoalSchema = z.strictObject({
   title: z.string().min(1).max(160),
+  badge: z.string().trim().min(1).max(18).optional().describe("Ultra-short 1-2 word badge (<=18 chars) for status bars and compact UI slots."),
   line: z.string().max(240).optional(),
   details: z.string().max(8192).optional(),
   ref: z.string().min(1).max(256).optional(),
@@ -240,6 +241,7 @@ export const GoalInputSchema = z.union([
   z.string().min(1).max(8192),
   z.strictObject({
     title: z.string().min(1).max(160),
+    badge: z.string().trim().min(1).max(18).optional().describe("Ultra-short 1-2 word badge (<=18 chars) for status bars and compact UI slots."),
     line: z.string().max(240).optional(),
     details: z.string().max(8192).optional(),
   }),
@@ -287,6 +289,7 @@ export type ProgressSummary = z.infer<typeof ProgressSummarySchema>;
 export const MissionRowSchema = z.strictObject({
   mission: MissionIdSchema,
   title: z.string().min(1).max(160),
+  badge: z.string().min(1).max(18).optional(),
   line: z.string().max(240).optional(),
   project: ProjectBadgeSchema,
   state: MissionStateSchema,
@@ -663,6 +666,7 @@ export const PlanPatchOpSchema = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("goal"),
     title: z.string().min(1).max(160),
+    badge: z.string().trim().min(1).max(18).optional().describe("Ultra-short 1-2 word badge (<=18 chars) for status bars and compact UI slots."),
     line: z.string().max(240).optional(),
     details: z.string().max(8192).optional(),
   }),
@@ -684,7 +688,7 @@ export const PlanPatchOpSchema = z.discriminatedUnion("op", [
   }),
   z.strictObject({
     op: z.literal("addNode"),
-    id: z.string().min(1).max(128),
+    id: z.string().min(1).max(128).describe("Short 1-word node id (<=12 chars, e.g. 'clock', 'replay', 'review') for compact progress bars."),
     thread: z.string().min(1).max(128),
     title: z.string().min(1).max(200),
     kind: NodeKindSchema.optional(),

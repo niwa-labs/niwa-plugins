@@ -183,8 +183,12 @@ export function registerSteps(api: PluginApi, options: DevOptions, projects: Map
         const check = z.object({ blocking: z.array(nonempty) }).parse(await api.call(actionName("swarm.preflight"), spec));
         if (check.blocking.length) return { blocked: check.blocking.join("\n") };
         const brief = briefText(task);
-        const goal = task.title
-          ? { title: task.title.slice(0, 160), details: brief.slice(0, 8192) }
+        const goal = task.title || task.badge
+          ? {
+              title: (task.title ?? task.badge!).slice(0, 160),
+              ...(task.badge === undefined ? {} : { badge: task.badge.slice(0, 18) }),
+              details: brief.slice(0, 8192),
+            }
           : brief;
         const started = z.object({ mission: nonempty, open_board: nonempty, state: nonempty.optional() })
           .parse(await api.call(actionName("swarm.launch"), { ...spec, goal, key: req.ref }));

@@ -843,7 +843,7 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
         await host.call(swarmLaunch, {
           rootPin: { id: "root_kimi", rev: 1 },
           profile: "standard",
-          goal: "Ship unified Kimi progress",
+          goal: { title: "Ship unified Kimi progress", badge: "Kimi CPM" },
           key: "launch-kimi",
         })
       ).mission;
@@ -981,6 +981,7 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
         makeSliceContext(ownerAuth, clock.now()),
       )!;
       expect(() => ItemSchema.parse(ownerItem)).not.toThrow();
+      expect(ownerItem.badge).toBe("Kimi CPM");
       expect(ownerItem.progress).toBeDefined();
 
       // 100% Kimi CPM parity with computeMetricsSnapshot: C=2+6=8, W=2+6+3=11, P=11/8=1.38
@@ -1004,6 +1005,7 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
       expect(buildPhase.done).toBe(1);
       expect(buildPhase.total).toBe(3);
       const apiNode = buildPhase.children?.find((n) => n.id === "n-api")!;
+      expect(apiNode.badge).toBe("writer-a");
       expect(apiNode.critical).toBe(true);
       expect(apiNode.rounds).toBe(6);
       expect(apiNode.toolCalls).toBe(14);
@@ -1029,6 +1031,7 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
         surface.missionsSource.visible(publicAuth, row)!,
         makeSliceContext(publicAuth, clock.now()),
       )!;
+      expect(publicItem.badge).toBeUndefined();
       expect(publicItem.progress!.tree).toEqual([]);
       expect(publicItem.progress!.bottleneck).toBeUndefined();
       expect(publicItem.progress!.criticalSteps).toBe(8);

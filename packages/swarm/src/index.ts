@@ -347,6 +347,7 @@ function normalizeGoal(input: GoalInput | undefined, fallback?: Goal): Goal {
   }
   return {
     title: input.title.trim(),
+    ...(input.badge === undefined ? {} : { badge: input.badge.trim() }),
     ...(input.line === undefined ? {} : { line: input.line.trim() }),
     ...(input.details === undefined ? {} : { details: input.details }),
   };

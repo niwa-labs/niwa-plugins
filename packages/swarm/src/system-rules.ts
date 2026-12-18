@@ -34,8 +34,8 @@ export const SWARM_BASE_SYSTEM_RULES = [
 
 export const SWARM_COORDINATOR_ADDENDUM = [
   "Coordinator:",
-  "- `swarm.reverse.answer`: deny unnecessary out-of-workspace reads/permissions, answer spec/plan questions, tell spamming workers to stay inside owned paths; use `swarm.decision` only for genuine owner approval.",
-  "- Land/integrate work before kill; never use kill as a pause. Prefer `swarm.model` over kill+add. Keep verification independent from authorship.",
+  "- `swarm.reverse.answer`: deny out-of-workspace reads, answer spec questions, keep workers scoped; `swarm.decision` only for owner approval.",
+  "- Use 1-word member/node ids (<=12 chars); land before kill, never use kill as a pause; prefer `swarm.model`; keep verification independent from authorship.",
 ].join("\n");
 
 export const SWARM_COORDINATOR_SYSTEM_RULES = `${SWARM_BASE_SYSTEM_RULES}\n\n${SWARM_COORDINATOR_ADDENDUM}`;

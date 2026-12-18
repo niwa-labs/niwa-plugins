@@ -9,6 +9,7 @@ export function schemas(z: ScriptApi["z"]) {
   const DevBrief = z.strictObject({
     request: text.max(12000).describe("Agreed outcome. Keep exact decisions, omit chat history."),
     title: text.max(120).regex(/^[^\r\n]+$/).optional().describe("Short, safe label for personal tracking. No sources or private data."),
+    badge: text.max(18).regex(/^[^\r\n]+$/).optional().describe("Ultra-short 1-2 word badge (<=18 chars, e.g. 'Continuity', 'Replay') for status bars and compact UI slots."),
     cwd: text.describe("Absolute checkout path."),
     key: key.optional().describe("Reuse only for an identical retry."),
     kind: z.enum(["feature","bug-fix","refactor","research","procedure"]).optional(),

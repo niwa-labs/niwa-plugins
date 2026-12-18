@@ -217,6 +217,7 @@ export function applyPlanPatchInTx(params: {
         const nextGoal: Goal = {
           ...prevGoal,
           title: op.title,
+          ...(op.badge !== undefined ? { badge: op.badge } : {}),
           ...(op.line !== undefined ? { line: op.line } : {}),
           ...(op.details !== undefined ? { details: op.details } : {}),
         };

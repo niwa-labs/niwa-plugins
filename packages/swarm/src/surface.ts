@@ -713,9 +713,11 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
       nodeRow?.estimate !== null && nodeRow?.estimate !== undefined && nodeRow.estimate > 0
         ? nodeRow.estimate
         : undefined;
+    const badge = (owner ?? lane.nodeId).trim().slice(0, 12);
     return {
       id: lane.nodeId,
       title: lane.title,
+      ...(badge.length > 0 ? { badge } : {}),
       state,
       ...(criticalNodeIds.has(lane.nodeId) ? { critical: true } : {}),
       ...(rawNodeRounds > 0 ? { rounds: rawNodeRounds } : {}),
@@ -796,6 +798,7 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
         return {
           id: m.name,
           title: m.name,
+          badge: m.name.slice(0, 12),
           state,
           owner: m.name,
           ...(mRounds > 0 ? { rounds: mRounds } : {}),
@@ -968,6 +971,7 @@ export function createSwarmSurface(deps: {
         return {
           ...row,
           title: "Сворм",
+          badge: undefined,
           line: undefined,
           project: { id: row.project.id, label: "Проект" },
           progress: {
@@ -1076,6 +1080,7 @@ export function createSwarmSurface(deps: {
         severity,
         short,
         title: row.title,
+        ...(row.redacted || row.badge === undefined ? {} : { badge: row.badge }),
         ...(subtitle === undefined ? {} : { subtitle }),
         origin: "system",
         measures,

@@ -69,6 +69,7 @@ export function buildMissionRow(
   return {
     mission: mission.id,
     title: goal.title,
+    ...(goal.badge === undefined ? {} : { badge: goal.badge }),
     ...(goal.line === undefined ? {} : { line: goal.line }),
     project: {
       id: mission.rootId,
