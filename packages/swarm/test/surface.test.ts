@@ -41,6 +41,7 @@ import {
   swarmNodesTable,
   swarmPlanPatch,
   swarmPost,
+  swarmRunsTable,
   swarmSegmentsTable,
   swarmTick,
   swarmUiModule,
@@ -335,23 +336,54 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
         .run();
       expect(surface.missionsSource.visible(memberAuth, rowA)).toBeNull();
 
-      // 3. publicLine redaction: hides mission title, line, project label, and bottleneck title/member
+      // 3. publicLine redaction: hides mission title, line, project label, run, member sessions, and bottleneck title/member
+      // Insert a supervisor run + active member session and re-snapshot to verify owner linkage vs publicLine redaction
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting" })
+        .where(and(eq(swarmMembersTable.m, mA), eq(swarmMembersTable.id, writerA.id)))
+        .run();
+      host.db.client
+        .update(swarmGenerationsTable)
+        .set({ session: "s-member-active" })
+        .where(
+          and(
+            eq(swarmGenerationsTable.m, mA),
+            eq(swarmGenerationsTable.member, writerA.id),
+            eq(swarmGenerationsTable.isCurrent, 1),
+          ),
+        )
+        .run();
+      host.db.client
+        .insert(swarmRunsTable)
+        .values({ m: mA, epoch: 1, run: "run-swarm-sup-a", state: "running" })
+        .run();
+      const snapLinked = await surface.missionsSource.snapshot("default", { seq: 15, at: clock.now() });
+      const rowLinked = snapLinked.rows.find((r) => r.mission === mA)!;
+
       const publicAuth = makeReadContext({ isOwner: true, audience: "publicLine" });
-      const redactedA = surface.missionsSource.visible(publicAuth, rowA)!;
+      const redactedA = surface.missionsSource.visible(publicAuth, rowLinked)!;
       expect(redactedA.redacted).toBe(true);
       expect(redactedA.title).toBe("Сворм");
       expect(redactedA.title).not.toContain("secret");
       expect(redactedA.project.label).toBe("Проект");
       expect(redactedA.line).toBeUndefined();
+      expect(redactedA.run).toBeUndefined();
+      expect(redactedA.memberSessions).toEqual([]);
 
-      // 4. Slice projection conforms to ItemSchema with subject, open, root, and measures
+      // 4. Slice projection conforms to ItemSchema with subject, open, root, run, related sessions, and measures
       const missionsSlice = surface.slices.find((s) => s.id === "swarm.missions")!;
-      const safeA = surface.missionsSource.visible(ownerAuth, rowA)!;
+      const safeA = surface.missionsSource.visible(ownerAuth, rowLinked)!;
       const item = missionsSlice.project(safeA, makeSliceContext(ownerAuth, clock.now()))!;
       expect(() => ItemSchema.parse(item)).not.toThrow();
       expect(item.subject).toEqual({ kind: "mission", id: mA });
       expect(formatTarget(item.open)).toBe(`niwa://entity/mission/${mA}`);
       expect(item.root).toBe("root_alpha");
+      expect(item.run).toBe("run-swarm-sup-a");
+      expect(item.related).toContainEqual({ kind: "session", id: "s-member-active" });
+      const redactedItem = missionsSlice.project(redactedA, makeSliceContext(publicAuth, clock.now()))!;
+      expect(redactedItem.run).toBeUndefined();
+      expect(redactedItem.related).toBeUndefined();
       expect(item.measures.some((m) => m.kind === "count" && m.label === "activeWorkers")).toBe(true);
       expect(item.measures.some((m) => m.kind === "count" && m.label === "nodes" && m.total === 1)).toBe(true);
       expect(item.measures.some((m) => m.kind === "phase" && m.name.includes("bottleneck"))).toBe(true);

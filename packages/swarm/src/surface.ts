@@ -34,6 +34,7 @@ import {
   type ProgressNodeState,
   type ProgressSummary,
   type ReadContext,
+  type Ref,
   type ResolvedScope,
   type SliceSpec,
   type Source,
@@ -46,12 +47,14 @@ import {
   swarmDecisionsTable,
   swarmEdgesTable,
   swarmFactsTable,
+  swarmGenerationsTable,
   swarmIncidentsTable,
   swarmJobsTable,
   swarmMembersTable,
   swarmMissionsTable,
   swarmNodesTable,
   swarmPhasesTable,
+  swarmRunsTable,
   swarmSegmentsTable,
   swarmThreadsTable,
 } from "./db.ts";
@@ -79,6 +82,8 @@ export function swarmDecisionKey(mission: string, id: string, request?: string |
 
 export interface SwarmMissionSurfaceRow extends MissionRow {
   readonly surfaceProgress: ProgressSummary;
+  readonly run?: string;
+  readonly memberSessions: readonly string[];
 }
 
 export interface SwarmMissionSafeRow extends SwarmMissionSurfaceRow {
@@ -781,9 +786,49 @@ function buildSwarmMissionSurfaceRow(
   mission: typeof swarmMissionsTable.$inferSelect,
   now: number,
 ): SwarmMissionSurfaceRow {
+  const latestRun = db.open
+    ? db.client
+        .select({ run: swarmRunsTable.run })
+        .from(swarmRunsTable)
+        .where(eq(swarmRunsTable.m, mission.id))
+        .orderBy(desc(swarmRunsTable.epoch))
+        .limit(1)
+        .get()
+    : undefined;
+  const memberSessions = db.open
+    ? (() => {
+        const liveMembers = new Set(
+          db.client
+            .select({ id: swarmMembersTable.id, state: swarmMembersTable.state })
+            .from(swarmMembersTable)
+            .where(eq(swarmMembersTable.m, mission.id))
+            .all()
+            .filter((row) => row.state !== "killed")
+            .map((row) => row.id),
+        );
+        return [
+          ...new Set(
+            db.client
+              .select({ member: swarmGenerationsTable.member, session: swarmGenerationsTable.session })
+              .from(swarmGenerationsTable)
+              .where(and(eq(swarmGenerationsTable.m, mission.id), eq(swarmGenerationsTable.isCurrent, 1)))
+              .all()
+              .filter(
+                (row) =>
+                  liveMembers.has(row.member) &&
+                  typeof row.session === "string" &&
+                  row.session.length > 0,
+              )
+              .map((row) => row.session!),
+          ),
+        ];
+      })()
+    : [];
   return {
     ...buildMissionRow(db, mission, now),
     surfaceProgress: buildSwarmProgressSummary(db, mission.id, now),
+    ...(latestRun === undefined ? {} : { run: latestRun.run }),
+    memberSessions,
   };
 }
 
@@ -893,6 +938,8 @@ export function createSwarmSurface(deps: {
               : null,
           },
           surfaceProgress: redactProgressForAudience(row.surfaceProgress, "publicLine"),
+          run: undefined,
+          memberSessions: [],
           redacted: true,
         };
       }
@@ -971,6 +1018,11 @@ export function createSwarmSurface(deps: {
             ? ["swarm.pause", "swarm.cancel"]
             : [];
 
+      const related: readonly Ref[] | undefined =
+        !row.redacted && row.memberSessions.length > 0
+          ? row.memberSessions.map((id) => ({ kind: "session", id }))
+          : undefined;
+
       return {
         id: `swarm-mission/${row.mission}`,
         subject: { kind: "mission", id: row.mission },
@@ -983,6 +1035,8 @@ export function createSwarmSurface(deps: {
         progress: row.surfaceProgress,
         open: target.entity("mission", row.mission),
         commands,
+        ...(related === undefined ? {} : { related }),
+        ...(row.redacted || row.run === undefined ? {} : { run: row.run }),
         root: row.project.id,
         sortAt: row.updated,
       };
