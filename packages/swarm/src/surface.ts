@@ -525,11 +525,15 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
   const latestPendingAt = new Map<string, number>();
   const memberByName = new Map(members.map((m) => [m.name, m]));
   const factCallsByNode = new Map<string, number>();
+  const unassignedFactCallsByMember = new Map<string, number>();
 
   for (const f of toolFacts) {
     const seg = segById.get(f.segment);
     if (seg === undefined) continue;
     factCallsByNode.set(seg.node, (factCallsByNode.get(seg.node) ?? 0) + 1);
+    if (seg.node === "__unassigned") {
+      unassignedFactCallsByMember.set(seg.member, (unassignedFactCallsByMember.get(seg.member) ?? 0) + 1);
+    }
     let parsed: { tool?: string; status?: string; started?: number; ended?: number | null };
     try {
       parsed = JSON.parse(f.payload) as { tool?: string; status?: string; started?: number; ended?: number | null };
@@ -555,10 +559,16 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
   const callsByNode = new Map<string, number>();
   const roundsByMember = new Map<string, number>();
   const callsByMember = new Map<string, number>();
+  const unassignedRoundsByMember = new Map<string, number>();
+  const unassignedCallsByMember = new Map<string, number>();
 
   for (const s of rawSegments) {
     roundsByMember.set(s.member, (roundsByMember.get(s.member) ?? 0) + Math.max(0, s.rounds));
     callsByMember.set(s.member, (callsByMember.get(s.member) ?? 0) + Math.max(0, s.calls));
+    if (s.node === "__unassigned") {
+      unassignedRoundsByMember.set(s.member, (unassignedRoundsByMember.get(s.member) ?? 0) + Math.max(0, s.rounds));
+      unassignedCallsByMember.set(s.member, (unassignedCallsByMember.get(s.member) ?? 0) + Math.max(0, s.calls));
+    }
     if (s.node.startsWith("__coord:") || s.node === "__unassigned") continue;
 
     roundsByNode.set(s.node, (roundsByNode.get(s.node) ?? 0) + Math.max(0, s.rounds));
@@ -656,15 +666,48 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
         }
       : fallbackBottleneck;
 
-  const laneToNode = (lane: (typeof metrics.lanes)[number]): ProgressNode => {
-    const state = nodeStateToProgressState(lane.state, lane.waiting);
+  // Attribute live member working state and unassigned member calls/rounds to each
+  // member's primary open assigned plan node when workers have not bound currentNodeId.
+  const primaryOpenNodeByMember = new Map<string, string>();
+  for (const lane of metrics.lanes) {
     const owner = lane.member ?? undefined;
+    if (owner === undefined) continue;
+    if (
+      lane.state === "accepted" ||
+      lane.state === "rejected" ||
+      lane.state === "superseded" ||
+      lane.state === "dropped"
+    ) continue;
+    if (lane.state === "running" || !primaryOpenNodeByMember.has(owner)) {
+      primaryOpenNodeByMember.set(owner, lane.nodeId);
+    }
+  }
+
+  const laneToNode = (lane: (typeof metrics.lanes)[number]): ProgressNode => {
+    const owner = lane.member ?? undefined;
+    const member = owner !== undefined ? memberByName.get(owner) : undefined;
+    const isPrimaryForMember = owner !== undefined && primaryOpenNodeByMember.get(owner) === lane.nodeId;
+    const baseState = nodeStateToProgressState(lane.state, lane.waiting);
+    const state: ProgressNodeState =
+      baseState === "waiting" && isPrimaryForMember && member?.state === "working" ? "active" : baseState;
     const nodeRow = nodeById.get(lane.nodeId);
-    const rawNodeRounds =
+    const baseRounds =
       unit === "turns"
         ? (turnsByNode.get(lane.nodeId) ?? 0)
         : Math.max(roundsByNode.get(lane.nodeId) ?? 0, nodeRow?.creditedRounds ?? 0);
-    const nodeCalls = Math.max(callsByNode.get(lane.nodeId) ?? 0, factCallsByNode.get(lane.nodeId) ?? 0);
+    const rawNodeRounds =
+      baseRounds > 0
+        ? baseRounds
+        : isPrimaryForMember && owner !== undefined
+          ? (unassignedRoundsByMember.get(owner) ?? 0)
+          : 0;
+    const baseCalls = Math.max(callsByNode.get(lane.nodeId) ?? 0, factCallsByNode.get(lane.nodeId) ?? 0);
+    const nodeCalls =
+      baseCalls > 0
+        ? baseCalls
+        : isPrimaryForMember && owner !== undefined
+          ? Math.max(unassignedCallsByMember.get(owner) ?? 0, unassignedFactCallsByMember.get(owner) ?? 0)
+          : 0;
     const activeTool = state === "active" && owner !== undefined ? activeToolByMember.get(owner) : undefined;
     const estRounds =
       nodeRow?.estimate !== null && nodeRow?.estimate !== undefined && nodeRow.estimate > 0
@@ -710,16 +753,17 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
           : undefined;
       const hasFailed = children.some((c) => c.state === "failed");
       const hasBlocked = children.some((c) => c.state === "blocked");
+      const hasActive = children.some((c) => c.state === "active");
       const state: ProgressNodeState = hasFailed
         ? "failed"
         : hasBlocked
           ? "blocked"
-          : stage !== undefined
-            ? stageStateToProgressState(stage.state)
-            : children.every((c) => c.state === "done")
-              ? "done"
-              : children.some((c) => c.state === "active")
-                ? "active"
+          : hasActive
+            ? "active"
+            : stage !== undefined
+              ? stageStateToProgressState(stage.state)
+              : children.every((c) => c.state === "done")
+                ? "done"
                 : "waiting";
 
       phaseNodes.push({
@@ -988,6 +1032,9 @@ export function createSwarmSurface(deps: {
           ...(row.progress.requiredNodes === undefined ? {} : { total: row.progress.requiredNodes }),
           label: "nodes",
         },
+        ...(!row.redacted && row.created > 0
+          ? [{ kind: "time" as const, at: row.created, meaning: "since" as const }]
+          : []),
       ];
 
       const bn = row.progress.bottleneck;

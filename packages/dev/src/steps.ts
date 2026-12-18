@@ -182,8 +182,12 @@ export function registerSteps(api: PluginApi, options: DevOptions, projects: Map
         const spec = { ...project.swarm, autoStartCoordinator: true, devStartRun: run };
         const check = z.object({ blocking: z.array(nonempty) }).parse(await api.call(actionName("swarm.preflight"), spec));
         if (check.blocking.length) return { blocked: check.blocking.join("\n") };
+        const brief = briefText(task);
+        const goal = task.title
+          ? { title: task.title.slice(0, 160), details: brief.slice(0, 8192) }
+          : brief;
         const started = z.object({ mission: nonempty, open_board: nonempty, state: nonempty.optional() })
-          .parse(await api.call(actionName("swarm.launch"), { ...spec, goal: briefText(task), key: req.ref }));
+          .parse(await api.call(actionName("swarm.launch"), { ...spec, goal, key: req.ref }));
         if (started.state === "manual") return { blocked: "Autonomous supervisor unavailable" };
         return { mission: started.mission, open_board: started.open_board };
       }

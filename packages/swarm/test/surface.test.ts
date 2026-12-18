@@ -1050,6 +1050,30 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
       expect(fallbackItem.progress!.unit).toBe("turns");
       expect(fallbackItem.progress!.criticalSteps).toBe(3); // 1 + 2 turns
       expect(fallbackItem.progress!.totalWork).toBe(4); // 1 + 2 + 1 turns
+
+      // Working member on a ready node with unassigned tool calls promotes node/phase to active and exposes since measure.
+      db.client
+        .update(swarmNodesTable)
+        .set({ state: "ready" })
+        .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.id, "n-api")))
+        .run();
+      db.client
+        .update(swarmSegmentsTable)
+        .set({ node: "__unassigned", calls: 37, rounds: 9 })
+        .where(and(eq(swarmSegmentsTable.m, missionId), eq(swarmSegmentsTable.id, "seg-api")))
+        .run();
+      const snapLive = await surface.missionsSource.snapshot("default", { seq: 22, at: clock.now() });
+      const rowLive = snapLive.rows.find((r) => r.mission === missionId)!;
+      const liveItem = missionsSlice.project(
+        surface.missionsSource.visible(ownerAuth, rowLive)!,
+        makeSliceContext(ownerAuth, clock.now()),
+      )!;
+      const liveBuild = liveItem.progress!.tree.find((n) => n.id === "build")!;
+      const liveApi = liveBuild.children!.find((n) => n.id === "n-api")!;
+      expect(liveBuild.state).toBe("active");
+      expect(liveApi.state).toBe("active");
+      expect(liveApi.toolCalls).toBe(37);
+      expect(liveItem.measures.some((m) => m.kind === "time" && m.meaning === "since" && m.at === rowLive.created)).toBe(true);
     } finally {
       await host.close();
       await home.cleanup();
