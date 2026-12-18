@@ -184,7 +184,7 @@ test("warmHuman=false (default) zero-write spy: human and mid-lease humanTouched
   expect(clsH.protected).toBe(true);
 });
 
-test("owner-directed warmHuman policy: warm idle human gets pre-expiry handoff without looping, cold/running/failed human falls back to observer, AI defaults to receipt", async () => {
+test("owner-directed warmHuman policy: warm idle human gets pre-expiry handoff without looping, cold/running/failed human falls back to observer, AI workflow uses observer while subagents stay receipt", async () => {
   const host = await createContinuityHost({
     continuity: {
       defaultScope: "s-warm-human",
@@ -292,7 +292,7 @@ test("owner-directed warmHuman policy: warm idle human gets pre-expiry handoff w
   );
   const failSrc = host.controller.ingestSource(host.port.sessions.get("claude:human-fail-warm:inc-1")!.metadata);
 
-  // 4. AI workflow & subagent sessions (warmAi=false) -> lightweight `receipt` path, ZERO warm or observer calls!
+  // 4. AI workflow -> read-only observer (never forced receipt-only); subagent -> lightweight `receipt`!
   host.port.putSession(
     {
       installation: "claude",
@@ -338,7 +338,7 @@ test("owner-directed warmHuman policy: warm idle human gets pre-expiry handoff w
   expect(bySrc.get(warmSrc.sourceId)?.path).toBe("warm");
   expect(bySrc.get(warmSrc.sourceId)?.headline).toBe("Исправление тёплого хэндоффа");
   expect(bySrc.get(failSrc.sourceId)?.path).toBe("observer"); // graceful immediate fallback!
-  expect(bySrc.get(aiWfSrc.sourceId)?.path).toBe("receipt"); // AI workflow defaults to receipt!
+  expect(bySrc.get(aiWfSrc.sourceId)?.path).toBe("observer"); // AI workflow is eligible for observer!
   expect(bySrc.get(aiSubSrc.sourceId)?.path).toBe("receipt"); // AI subagent uses receipt!
   // Running human session was NOT warmly resumed!
   expect(host.port.spies.warmHandoffCalls.map((c) => c.nativeId)).not.toContain("human-running");

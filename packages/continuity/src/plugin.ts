@@ -16,6 +16,7 @@ import type { Plugin, PluginApi, ServiceContext } from "@niwa-labs/niwa/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 import { sleepKey, timerSleepRequest } from "@niwa-labs/niwa/timer/records";
 import { SwarmRollup } from "@niwa-labs/niwa-swarm/records";
+import type { HostSourcePortOptions } from "./sources.ts";
 import { createContinuitySurfaces } from "./surface.ts";
 
 import {
@@ -31,6 +32,7 @@ import type {
   DistillPath,
   Job,
   JobState,
+  ObserverEffort,
   Page,
   Run,
   Source,
@@ -158,6 +160,7 @@ import {
 import {
   createHostSourcePort,
   defaultScopeResolver,
+  loadSelfSessions,
   reconcileSources,
   resolveSourceAcrossScopes,
   revokeSourceAccess,
@@ -260,6 +263,8 @@ export interface ContinuityOptions {
   readonly observerHarness?: string;
   /** Optional model override for the Niwa observer extractor. */
   readonly observerModel?: string;
+  /** Optional reasoning effort for observer turns (defaults to `defaultConfig.observerEffort`). */
+  readonly observerEffort?: ObserverEffort;
   /** Optional working directory for ephemeral observer sessions. */
   readonly observerCwd?: string;
   /** Optional turn timeout in ms for ephemeral observer sessions. */
@@ -304,7 +309,11 @@ export interface ContinuityController {
 }
 
 export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
-  const defaultConfig: Config = { ...DEFAULT_HOST_CONFIG, ...options.defaultConfig };
+  const defaultConfig: Config = {
+    ...DEFAULT_HOST_CONFIG,
+    ...(options.observerEffort === undefined ? {} : { observerEffort: options.observerEffort }),
+    ...options.defaultConfig,
+  };
   const cursorSecret = options.cursorSecret ?? randomBytes(32).toString("hex");
   const scopeResolver = options.scopeResolver ?? defaultScopeResolver(options.defaultScope ?? "default");
   const reconcileIntervalMs = options.reconcileIntervalMs ?? 5 * 60_000;
@@ -316,7 +325,14 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
       api.declare(...CONTINUITY_TYPES);
 
       const selfSessions = new Set<string>();
-      const sourcePort = options.sourcePort ?? createHostSourcePort(api, { selfSessions });
+      let clock: () => number = () => {
+        throw fault("UNAVAILABLE", "Continuity clock is unavailable before the host service starts");
+      };
+      const hostSourcePortOptions: HostSourcePortOptions & { readonly now: () => number } = {
+        selfSessions,
+        now: () => clock(),
+      };
+      const sourcePort = options.sourcePort ?? createHostSourcePort(api, hostSourcePortOptions);
       const memoryPort = options.memoryPort ?? createHostMemoryPort(api);
       const extractor =
         options.extractor ??
@@ -324,18 +340,20 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
           ? createNiwaObserverExtractor(api, {
               harness: options.observerHarness,
               model: options.observerModel,
+              effort: options.observerEffort ?? defaultConfig.observerEffort,
               cwd: options.observerCwd,
               timeoutMs: options.observerTimeoutMs,
               selfSessions,
+              now: () => clock(),
             })
           : defaultDeterministicExtractor);
 
-      let clock: () => number = Date.now;
       let startupAt = 0;
       let stopped = false;
       let cancelWakeup: (() => void) | null = null;
       let cancelReconcile: (() => void) | null = null;
       let cancelDream: (() => void) | null = null;
+      let cancelEventSync: (() => void) | null = null;
       let serviceCtx: ServiceContext | null = null;
       const observedCommitments = new Map<string, ObservedCommitment>();
 
@@ -536,6 +554,15 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
           .get();
         if (cap === undefined) return;
 
+        // Non-human-touched AI workflow/agent capsules may attach to an existing human stream but
+        // never create a standalone top-level workstream, regardless of the capsule extraction path.
+        const capSource = tx
+          .select({ kind: continuitySourcesTable.kind, humanTouched: continuitySourcesTable.humanTouched })
+          .from(continuitySourcesTable)
+          .where(eq(continuitySourcesTable.id, cap.sourceId))
+          .get();
+        const aiNonHuman =
+          (capSource?.kind === "workflow" || capSource?.kind === "agent") && (capSource.humanTouched ?? 0) === 0;
         const { pointToStream } = projectCapsuleIntoWorkstreams(tx, {
           scope,
           capsuleId,
@@ -545,7 +572,7 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
           now,
           streamTitle: meta?.streamTitle,
           streamGoal: meta?.streamGoal,
-          capsulePath: meta?.path,
+          capsulePath: aiNonHuman ? "receipt" : meta?.path,
         });
 
         // Auto-register any extracted condition points as triggers (owner unambiguous -> armed, else candidate).
@@ -834,12 +861,56 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
         },
       };
 
+      const LIFECYCLE_RECORD_TYPES = new Set([
+        "session.turn-ended",
+        "session.ended",
+        "session.detached",
+        "session.compacted",
+        "session.subagent",
+        "session.turn.settled",
+        "history.session.seen",
+        "history.session.paused",
+        "history.session.ended",
+      ]);
+      let eventSyncRunning = false;
+      let eventSyncQueued = false;
+
+      /** Coalesce session/history lifecycle records into one bounded reconcile + tick on the host clock. */
+      const requestEventSync = () => {
+        if (stopped || !api.db.open || serviceCtx === null) return;
+        if (cancelEventSync !== null) return;
+        if (eventSyncRunning) {
+          eventSyncQueued = true;
+          return;
+        }
+        cancelEventSync = serviceCtx.schedule(clock(), async () => {
+          cancelEventSync = null;
+          if (stopped || !api.db.open) return;
+          eventSyncRunning = true;
+          try {
+            await controller.reconcile();
+            if (!stopped && api.db.open) await runTick();
+          } catch {
+            // Lifecycle sync is best-effort; the periodic reconcile will retry.
+          } finally {
+            eventSyncRunning = false;
+            if (eventSyncQueued) {
+              eventSyncQueued = false;
+              requestEventSync();
+            }
+          }
+        });
+      };
+
       // React to journal commits without forcing hard dependencies on optional sibling plugins!
       const handleCommittedRecords = (records: readonly StoredRecord[]) => {
         if (stopped || !api.db.open) return;
         const now = clock();
+        let lifecycleChanged = false;
         for (const rec of records) {
-          if (rec.type === "memory.note.erased") {
+          if (LIFECYCLE_RECORD_TYPES.has(rec.type)) {
+            lifecycleChanged = true;
+          } else if (rec.type === "memory.note.erased") {
             const data = rec.data as { memory?: string; note?: string };
             if (data.memory && data.note) {
               api.db.transaction((tx) => {
@@ -892,6 +963,7 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
             }
           }
         }
+        if (lifecycleChanged) requestEventSync();
       };
 
       api.service((ctx) => {
@@ -899,6 +971,11 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
         serviceCtx = ctx;
         clock = () => ctx.now();
         startupAt = ctx.now();
+
+        // Reload observer self-session identities persisted before a host restart so they never become sources.
+        if (api.db.open) {
+          loadSelfSessions(api.db, selfSessions);
+        }
 
         // Install any declaratively configured scope -> memory bindings.
         if (options.memoryBindings && options.memoryBindings.length > 0 && api.db.open) {
@@ -1005,6 +1082,11 @@ export function continuityPlugin(options: ContinuityOptions = {}): Plugin {
             cancelDream();
             cancelDream = null;
           }
+          if (cancelEventSync !== null) {
+            cancelEventSync();
+            cancelEventSync = null;
+          }
+          eventSyncQueued = false;
           // Release active Continuity leases cleanly on shutdown/disable without deleting primary sources!
           if (api.db.open) {
             try {

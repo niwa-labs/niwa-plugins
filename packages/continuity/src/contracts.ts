@@ -204,10 +204,14 @@ export const Override = O({
 }).refine((p) => !!(p.harness || p.provider));
 export type Override = z.output<typeof Override>;
 
+export const ObserverEffort = E(["low", "medium", "high"]);
+export type ObserverEffort = z.output<typeof ObserverEffort>;
+
 export const Config = O({
   enabled: B,
   warmHuman: B.default(false),
   warmAi: B,
+  observerEffort: ObserverEffort.default("low"),
   global: Profile,
   overrides: z.array(Override).max(64),
   minQuietMs: R.max(3_600_000),

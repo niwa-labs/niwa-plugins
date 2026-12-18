@@ -57,8 +57,12 @@ export {
   createHostSourcePort,
   defaultScopeResolver,
   extractRecordText,
+  loadSelfSessions,
   normalizeScopeFromCwd,
+  persistSelfSession,
   registerSelfSession,
+  rememberSelfSession,
+  selfSessionIdentities,
 } from "./sources.ts";
 export type {
   HostSourcePortOptions,

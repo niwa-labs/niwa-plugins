@@ -37,6 +37,7 @@ import type {
   JobCause,
   JobState,
   Line,
+  ObserverEffort,
   Point,
   Profile,
   SourceKind,
@@ -57,8 +58,9 @@ import {
 } from "./schema.ts";
 import {
   HANDOFF_PROMPT_MARKER,
+  applyReadObservation,
   cleanTranscriptText,
-  registerSelfSession,
+  rememberSelfSession,
   toSourceView,
 } from "./sources.ts";
 import type { SourceDetailRow, SourcePort, SourceRow, TranscriptEntry } from "./sources.ts";
@@ -74,6 +76,7 @@ export const DEFAULT_HOST_CONFIG: Config = {
   enabled: false,
   warmHuman: false,
   warmAi: false,
+  observerEffort: "low",
   global: { ttlMs: null, afterMs: 240_000, leadMs: 0 },
   overrides: [],
   minQuietMs: 15_000,
@@ -155,6 +158,8 @@ export interface DistillExtractor {
     readonly entries: readonly TranscriptEntry[];
     readonly previousHandoff: CapsuleHandoff | null;
     readonly modelAllowed: boolean;
+    /** Effective reasoning effort configured for this observer turn. */
+    readonly effort?: ObserverEffort;
   }): Promise<ExtractedCapsuleDraft>;
 }
 
@@ -1167,12 +1172,44 @@ export const defaultDeterministicExtractor: DistillExtractor = {
   },
 };
 
+const ObserverArtifactSchema = z.object({
+  ref: z.string().trim().min(1).max(256),
+  state: z.enum(["available", "passed", "failed"]),
+});
+
+const ObserverFactSchema = z.object({
+  subject: z.string().trim().min(1).max(256),
+  key: z.string().trim().min(1).max(256),
+  context: z.string().trim().min(1).max(256),
+  value: z.union([z.boolean(), z.number().finite(), z.string().trim().min(1).max(1000)]),
+  proof: z.enum(["owner", "verified", "reported", "inferred"]).optional(),
+});
+
+const ObserverConditionSchema = z.object({
+  intent: z.string().trim().min(1).max(1000).optional(),
+  subject: z.string().trim().min(1).max(256).optional(),
+  key: z.string().trim().min(1).max(256).optional(),
+  context: z.string().trim().min(1).max(256).optional(),
+  value: z.union([z.boolean(), z.number().finite(), z.string().trim().min(1).max(1000)]).optional(),
+  artifact: ObserverArtifactSchema.optional(),
+  artifactRef: z.string().trim().min(1).max(256).optional(),
+  artifactState: z.enum(["available", "passed", "failed"]).optional(),
+  ambiguous: z.boolean().optional(),
+  ownerVoiced: z.boolean().optional(),
+});
+
 const ObserverPointSchema = z.object({
   kind: PointKind,
   text: z.string().trim().min(1).max(1000),
   actor: Actor.optional(),
   status: PointStatus.optional().default("current"),
   evidenceIdx: z.number().int().nonnegative().optional(),
+  // Parsed leniently per point below so one malformed fact/condition never discards the whole observer draft.
+  fact: z.unknown().optional(),
+  artifact: z.unknown().optional(),
+  condition: z.unknown().optional(),
+  artifactRef: z.string().optional(),
+  artifactState: z.string().optional(),
 });
 
 const ObserverHandoffSchema = z.object({
@@ -1193,6 +1230,22 @@ const ObserverOutputSchema = z.object({
 });
 
 const MAX_OBSERVER_DIGEST_CHARS = 12_000;
+
+const OBSERVER_POINT_JSON_SHAPE =
+  '{"kind":"intent|action|decision|rejection|discovery|evidence|loop|condition|correction","text":"concise factual claim","actor":"owner|assistant|tool|system","status":"open|current|resolved","evidenceIdx":0,"fact":{"subject":"entity","key":"attribute","context":"scope-or-env","value":"scalar","proof":"owner|verified|reported|inferred"},"artifact":{"ref":"artifact-ref","state":"available|passed|failed"},"condition":{"intent":"what to revisit","subject":"entity","key":"attribute","context":"scope-or-env","value":"expected scalar","artifact":{"ref":"artifact-ref","state":"passed"},"ambiguous":false}}';
+
+const OBSERVER_JSON_SHAPE = `{"title":"3-7 word human title (<=76 chars, no paths/IDs/JSON)","goal":"1 concise goal sentence","delta":"1 crisp sentence describing latest meaningful result (<=140 chars)","handoff":{"goal":"string|null","state":"string|null","verified":["..."],"limits":["..."],"remaining":["..."],"next":"string|null"},"points":[${OBSERVER_POINT_JSON_SHAPE}]}`;
+
+const OBSERVER_RULES = [
+  "- Every point MUST set `evidenceIdx` to an exact integer `[N]` present in the transcript below.",
+  "- Never output file paths containing /Users/ or /home/, raw JSON, XML tags, stack traces, or markdown.",
+  "- Keep `title` short (3-7 words, <=76 chars) and `delta` crisp (1 sentence, <=140 chars).",
+  "- Keep at most 12 high-signal points (decisions, actions, verified outcomes, open loops, corrections).",
+  "- Emit `fact` for concrete durable state using stable `subject`, `key`, `context` and scalar `value`; set `proof` to owner only when the owner stated it, verified only when a tool receipt confirms it, otherwise reported or inferred.",
+  "- Emit `artifact` when a concrete artifact/check is available, passed, or failed.",
+  "- For deferred future conditions emit kind `condition` with a `condition` object: give the matching `fact` fields or `artifact` state when known, otherwise just `intent` and `ambiguous: true`.",
+  "- Never invent facts, artifacts, or conditions unsupported by the cited transcript entry; omit the structured field when unsure.",
+] as const;
 
 /** Extract balanced top-level `{ ... }` JSON object substrings from free-form model output. */
 function extractJsonObjects(text: string): string[] {
@@ -1321,13 +1374,10 @@ function buildObserverPrompt(params: {
     "Write concise Russian matching the user's language (use English only if the conversation is purely English).",
     "",
     "Output JSON schema (ONLY raw JSON, no markdown fences, no commentary):",
-    '{"title":"3-7 word human title (<=76 chars, no paths/IDs/JSON)","goal":"1 concise goal sentence","delta":"1 crisp sentence describing latest meaningful result (<=140 chars)","handoff":{"goal":"string|null","state":"string|null","verified":["..."],"limits":["..."],"remaining":["..."],"next":"string|null"},"points":[{"kind":"intent|action|decision|rejection|discovery|evidence|loop|condition|correction","text":"concise factual claim","actor":"owner|assistant|tool|system","status":"open|current|resolved","evidenceIdx":0}]}',
+    OBSERVER_JSON_SHAPE,
     "",
     "Rules:",
-    "- Every point MUST set `evidenceIdx` to an exact integer `[N]` present in the transcript below.",
-    "- Never output file paths containing /Users/ or /home/, raw JSON, XML tags, stack traces, or markdown.",
-    "- Keep `title` short (3-7 words, <=76 chars) and `delta` crisp (1 sentence, <=140 chars).",
-    "- Keep at most 12 high-signal points (decisions, actions, verified outcomes, open loops, corrections).",
+    ...OBSERVER_RULES,
   ];
 
   if (params.sourceLabel) {
@@ -1350,10 +1400,102 @@ export function buildWarmHandoffPrompt(params: {
     HANDOFF_PROMPT_MARKER,
     "Before prompt cache expires, produce a compact structured handoff + action/decision log of our work so far.",
     "Do NOT run any tools or edit files. Reply ONLY with a single raw JSON object (no markdown fences, no extra prose) in concise Russian matching our conversation:",
-    '{"title":"3-7 word human title (<=76 chars)","goal":"1 concise goal sentence","delta":"1 crisp sentence describing current state (<=140 chars)","handoff":{"goal":"string|null","state":"string|null","verified":["..."],"limits":["..."],"remaining":["..."],"next":"string|null"},"points":[{"kind":"intent|action|decision|rejection|discovery|evidence|loop|condition|correction","text":"concise factual log item","actor":"owner|assistant|tool","status":"open|current|resolved","evidenceIdx":0}]}',
+    OBSERVER_JSON_SHAPE,
+    "",
+    "Rules:",
+    ...OBSERVER_RULES,
     ...(params.sourceLabel ? [`Session title hint: ${params.sourceLabel}`] : []),
     ...(indexMap.length > 0 ? ["", "Reference indices for `evidenceIdx`:", indexMap] : []),
   ].join("\n");
+}
+
+/** Normalize a structured scalar fact value from observer JSON. */
+function cleanStructuredScalar(raw: string): boolean | number | string | null {
+  const cleaned = sanitizeDisplayLine(raw, 1000);
+  if (cleaned.length === 0) return null;
+  const value = parseFactValue(cleaned);
+  if (typeof value === "number" && !Number.isFinite(value)) return null;
+  return value;
+}
+
+function normalizeStructuredFact(params: {
+  readonly raw: unknown;
+  readonly actor: Actor;
+  readonly kind: PointKind;
+  readonly at: number;
+}): Fact | null {
+  const parsed = ObserverFactSchema.safeParse(params.raw);
+  if (!parsed.success) return null;
+  const subject = sanitizeDisplayLine(parsed.data.subject, 256);
+  const key = sanitizeDisplayLine(parsed.data.key, 256);
+  const context = sanitizeDisplayLine(parsed.data.context, 256);
+  if (subject.length === 0 || key.length === 0 || context.length === 0) return null;
+  const value =
+    typeof parsed.data.value === "string" ? cleanStructuredScalar(parsed.data.value) : parsed.data.value;
+  if (value === null) return null;
+  const defaultProof: Fact["proof"] =
+    params.actor === "owner"
+      ? "owner"
+      : params.actor === "tool" || params.kind === "evidence"
+        ? "verified"
+        : "reported";
+  return {
+    subject,
+    key,
+    context,
+    value,
+    validFrom: params.at,
+    validTo: null,
+    proof: parsed.data.proof ?? defaultProof,
+  };
+}
+
+function normalizeStructuredArtifact(raw: unknown): { readonly ref: string; readonly state: "available" | "passed" | "failed" } | null {
+  const parsed = ObserverArtifactSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const ref = sanitizeDisplayLine(parsed.data.ref, 256);
+  if (ref.length === 0) return null;
+  return { ref, state: parsed.data.state };
+}
+
+function normalizeStructuredCondition(params: {
+  readonly raw: unknown;
+  readonly fallbackIntent: string;
+  readonly actor: Actor;
+}): NonNullable<ExtractedPointDraft["conditionHint"]> | undefined {
+  if (params.raw === undefined || params.raw === null) return undefined;
+  const parsed = ObserverConditionSchema.safeParse(params.raw);
+  if (!parsed.success) return undefined;
+  const data = parsed.data;
+  const intent = sanitizeDisplayLine(data.intent ?? params.fallbackIntent, 1000) || params.fallbackIntent.slice(0, 1000);
+  if (intent.length === 0) return undefined;
+
+  const subject = data.subject ? sanitizeDisplayLine(data.subject, 256) : "";
+  const key = data.key ? sanitizeDisplayLine(data.key, 256) : "";
+  const context = data.context ? sanitizeDisplayLine(data.context, 256) : "";
+  const value =
+    data.value === undefined
+      ? undefined
+      : typeof data.value === "string"
+        ? cleanStructuredScalar(data.value) ?? undefined
+        : data.value;
+  const artifact =
+    normalizeStructuredArtifact(data.artifact) ??
+    (data.artifactRef && data.artifactState ? normalizeStructuredArtifact({ ref: data.artifactRef, state: data.artifactState }) : null);
+  const hasFactCondition = subject.length > 0 && key.length > 0 && context.length > 0 && value !== undefined;
+  const hasArtifactCondition = artifact !== null;
+  const ambiguous = data.ambiguous ?? !(hasFactCondition || hasArtifactCondition);
+
+  return {
+    intent,
+    ...(subject.length > 0 ? { subject } : {}),
+    ...(key.length > 0 ? { key } : {}),
+    ...(context.length > 0 ? { context } : {}),
+    ...(value !== undefined ? { value } : {}),
+    ...(artifact !== null ? { artifactRef: artifact.ref, artifactState: artifact.state } : {}),
+    ambiguous,
+    ownerVoiced: data.ownerVoiced ?? params.actor === "owner",
+  };
 }
 
 /** Parse and validate strict JSON output from an LLM observer or warm handoff into a grounded `ExtractedCapsuleDraft`. */
@@ -1415,14 +1557,40 @@ export function parseObserverJsonToDraft(params: {
     }
     if (entry === undefined) continue;
 
+    const actor: Actor = pt.actor ?? (entry.role === "tool" ? "assistant" : entry.role);
+    const artifact =
+      normalizeStructuredArtifact(pt.artifact) ??
+      (pt.artifactRef && (pt.artifactState === "available" || pt.artifactState === "passed" || pt.artifactState === "failed")
+        ? normalizeStructuredArtifact({ ref: pt.artifactRef, state: pt.artifactState })
+        : null);
+    let fact = normalizeStructuredFact({ raw: pt.fact, actor, kind: pt.kind, at: entry.at });
+    if (artifact !== null) {
+      fact = {
+        subject: artifact.ref,
+        key: "artifact.state",
+        context: "default",
+        value: artifact.state,
+        validFrom: entry.at,
+        validTo: null,
+        proof: "verified",
+      };
+    }
+    const conditionHint =
+      normalizeStructuredCondition({ raw: pt.condition, fallbackIntent: cleanText, actor }) ??
+      (pt.kind === "condition"
+        ? { intent: cleanText, ambiguous: true, ownerVoiced: actor === "owner" }
+        : undefined);
+
     groundedPoints.push({
       kind: pt.kind,
       text: cleanText,
-      actor: pt.actor ?? (entry.role === "tool" ? "assistant" : entry.role),
+      actor,
       at: entry.at,
       status: pt.status ?? "current",
-      fact: null,
+      fact,
       citations: [citeEntry(entry)],
+      ...(artifact !== null ? { artifactRef: artifact.ref, artifactState: artifact.state } : {}),
+      ...(conditionHint !== undefined ? { goalHint: conditionHint.intent, conditionHint } : {}),
     });
   }
 
@@ -1498,12 +1666,16 @@ export interface NiwaObserverExtractorOptions {
   readonly harness: string;
   /** Optional model override passed to `session.start`. */
   readonly model?: string;
+  /** Optional reasoning effort default passed to `session.start` when the job config does not set one. */
+  readonly effort?: ObserverEffort;
   /** Working directory for ephemeral observer sessions (defaults to `process.cwd()`). */
   readonly cwd?: string;
   /** Turn wait timeout in ms (defaults to 60_000). */
   readonly timeoutMs?: number;
   /** Shared set tracking Continuity's own observer sessions so reconciliation always skips them. */
   readonly selfSessions?: Set<string>;
+  /** Injected host clock for durable self-session timestamps (defaults to 0 when built standalone). */
+  readonly now?: () => number;
 }
 
 /**
@@ -1516,6 +1688,7 @@ export interface NiwaObserverExtractorOptions {
 export function createNiwaObserverExtractor(api: PluginApi, options: NiwaObserverExtractorOptions): DistillExtractor {
   const version = `continuity-niwa-observer-v1:${options.harness}`;
   const timeoutMs = options.timeoutMs ?? 60_000;
+  const isNcodeHarness = /(?:^|[-_:])ncode(?:$|[-_:])/i.test(options.harness) || options.harness.toLowerCase().includes("ncode");
 
   return {
     version,
@@ -1545,18 +1718,22 @@ export function createNiwaObserverExtractor(api: PluginApi, options: NiwaObserve
 
       let startedSessionId: string | undefined;
       try {
+        const effort = ctx.effort ?? options.effort ?? "low";
         const started = await api.call(sessionStart, {
           harness: options.harness,
           ...(options.model === undefined ? {} : { model: options.model }),
+          effort,
           cwd: options.cwd ?? process.cwd(),
           mode: "full",
           tools: "niwa-only",
           visible: { actions: [] },
           prompt,
+          // Low-effort ncode observers do not need Programmatic Tool Calling; disabling it keeps turns short.
+          ...(isNcodeHarness && effort === "low" ? { ncode: { ptc: false } } : {}),
         });
         startedSessionId = started.session;
-        // Register immediately so Continuity reconciliation always classifies this session as `ephemeral` and skips it.
-        registerSelfSession(options.selfSessions, { session: started.session, ref: started.ref });
+        // Register and persist immediately so reconciliation skips this session even after a host restart.
+        rememberSelfSession(options.selfSessions, api.db, { session: started.session, ref: started.ref }, options.now?.() ?? 0);
 
         const settled =
           started.result ??
@@ -1651,15 +1828,36 @@ export async function processDueDistillJobs(params: {
     recoverStaleJobs(tx, params.now);
   });
 
-  for (let step = 0; step < maxJobs; step++) {
-    // 1. Pick and atomically lease the next eligible due job.
-    const leased = params.db.transaction((tx) => {
+  // 1. Pick and atomically lease the next eligible due job.
+  const leaseNext = () =>
+    params.db.transaction((tx) => {
       const activeJobs = tx
         .select()
         .from(continuityDistillJobsTable)
         .where(inArray(continuityDistillJobsTable.state, ["leased", "reading", "verifying"]))
         .all();
       const activeSources = new Set(activeJobs.map((j) => j.sourceId));
+      // Serialize noisy subagent/ephemeral receipt siblings per scope+parent so dedup sees committed siblings,
+      // while independent scopes/parents and other session kinds still run concurrently.
+      const activeReceiptGroups = new Set<string>();
+      for (const activeJob of activeJobs) {
+        const activeSrc = tx
+          .select({
+            scope: continuitySourcesTable.scope,
+            kind: continuitySourcesTable.kind,
+            parentId: continuitySourcesTable.parentId,
+          })
+          .from(continuitySourcesTable)
+          .where(eq(continuitySourcesTable.id, activeJob.sourceId))
+          .get();
+        if (
+          activeSrc !== undefined &&
+          (activeSrc.kind === "subagent" || activeSrc.kind === "ephemeral") &&
+          activeSrc.parentId !== null
+        ) {
+          activeReceiptGroups.add(`${activeSrc.scope}\u0000${activeSrc.parentId}`);
+        }
+      }
 
       const candidates = tx
         .select()
@@ -1681,6 +1879,13 @@ export async function processDueDistillJobs(params: {
             .set({ state: "skipped", reason: "source_inactive", updatedAt: params.now })
             .where(eq(continuityDistillJobsTable.id, job.id))
             .run();
+          continue;
+        }
+        if (
+          (src.kind === "subagent" || src.kind === "ephemeral") &&
+          src.parentId !== null &&
+          activeReceiptGroups.has(`${src.scope}\u0000${src.parentId}`)
+        ) {
           continue;
         }
         const eff = getEffectiveConfig(params.db, src.scope, params.defaultConfig);
@@ -1714,8 +1919,9 @@ export async function processDueDistillJobs(params: {
       // Determine execution path under lock:
       // - Human sessions (`kind === "human"` or `humanTouched`) are the PRIMARY target for warm handoffs
       //   when `warmHuman: true` and cache is warm & session is idle; otherwise fall back cleanly to `observer`.
-      // - AI/Niwa sessions (`workflow`, `agent`, `subagent`, `ephemeral`) default to lightweight `receipt`
-      //   (only using `warm` if `warmAi: true` and explicitly eligible; never burning observer LLM on noisy churn).
+      // - Managed AI workflow/agent sessions are eligible for read-only `observer` (never forced to limited
+      //   receipt-only), using `warm` only when `warmAi: true` and explicitly eligible.
+      // - Noisy subagent/ephemeral sessions always use lightweight `receipt`.
       const profile = resolveProfile(chosen.config, chosen.source.harness, chosen.source.provider);
       const isProtected = chosen.source.protected !== 0;
       const isHumanSession = chosen.source.kind === "human" || chosen.source.humanTouched !== 0;
@@ -1798,7 +2004,6 @@ export async function processDueDistillJobs(params: {
           reservedBucket = "warm_calls";
           reservedAmount = 1;
         } else if (
-          (chosen.job.path === "observer" || (isOverdue && chosen.config.warmAi)) &&
           modelAllowed &&
           reserveBudget(tx, {
             scope: chosen.source.scope,
@@ -1868,8 +2073,9 @@ export async function processDueDistillJobs(params: {
       };
     });
 
-    if (leased === null) break;
-    processed += 1;
+  type LeasedJob = NonNullable<ReturnType<typeof leaseNext>>;
+
+  const processLeased = async (leased: LeasedJob): Promise<void> => {
 
     let effectivePath: DistillPath = leased.path;
     let effectiveReservedBucket: string | null = leased.reservedBucket;
@@ -1974,11 +2180,15 @@ export async function processDueDistillJobs(params: {
         return { ok: true as const, source: freshSrc, detail: freshDetail };
       });
 
-      if (!stillValid.ok) continue;
+      if (!stillValid.ok) return;
 
       let entries: readonly TranscriptEntry[];
       let prefixHash: string | null = stillValid.source.prefixHash;
       let incarnation = stillValid.source.incarnation;
+      let prefixValidated = false;
+      let hasIncompleteTail = false;
+      let readBoundary: number | null = null;
+      let readBoundaryPrefixHash: string | null = null;
       let warmUsage: { inputTokens: number; outputTokens: number; cachedReadTokens?: number; cachedWriteTokens?: number } | undefined;
       let humanWarmDraft: ExtractedCapsuleDraft | null = null;
       let humanWarmCompletedAt: number | null = null;
@@ -2022,20 +2232,144 @@ export async function processDueDistillJobs(params: {
               .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
               .run();
           });
-          continue;
+          return;
         }
         if (readRes.status === "unreadable") {
           throw new Error(readRes.reason ?? "source_unreadable");
         }
-        incarnation = readRes.incarnation;
-        prefixHash = readRes.prefixHash ?? prefixHash;
         entries = readRes.entries;
+        const rawThrough = (readRes as { readonly through?: unknown }).through;
+        readBoundary =
+          typeof rawThrough === "number" && Number.isFinite(rawThrough) && rawThrough >= 0
+            ? Math.floor(rawThrough)
+            : stillValid.source.head;
+        const rawPrefixHash = (readRes as { readonly prefixHash?: unknown }).prefixHash;
+        readBoundaryPrefixHash =
+          typeof rawPrefixHash === "string" && rawPrefixHash.length > 0 ? rawPrefixHash : null;
+        const rawAfterDigest = (readRes as { readonly afterDigest?: unknown }).afterDigest;
+        const afterDigest = typeof rawAfterDigest === "string" && rawAfterDigest.length > 0 ? rawAfterDigest : null;
+        const rawHead = (readRes as { readonly head?: unknown }).head;
+        const readHead =
+          typeof rawHead === "number" && Number.isFinite(rawHead) && rawHead >= 0 ? Math.floor(rawHead) : undefined;
+        const observed = params.db.transaction((tx) => {
+          const freshJob = tx
+            .select()
+            .from(continuityDistillJobsTable)
+            .where(eq(continuityDistillJobsTable.id, leased.jobId))
+            .get();
+          const freshSrc = tx
+            .select()
+            .from(continuitySourcesTable)
+            .where(eq(continuitySourcesTable.id, stillValid.source.id))
+            .get();
+          if (!freshJob || freshJob.fence !== leased.fence || !freshSrc || freshSrc.state !== "active") {
+            if (freshJob && freshJob.fence === leased.fence) {
+              if (effectiveReservedBucket) {
+                settleBudget(tx, {
+                  scope: stillValid.source.scope,
+                  day: leased.day,
+                  bucket: effectiveReservedBucket,
+                  reservedAmount: effectiveReservedAmount,
+                  actualSpent: 0,
+                });
+              }
+              tx.update(continuityDistillJobsTable)
+                .set({ state: "skipped", leaseUntil: null, reason: "source_inactive", updatedAt: params.now })
+                .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
+                .run();
+            }
+            return { outcome: "inactive" as const };
+          }
+
+          const result = applyReadObservation(tx, {
+            sourceId: freshSrc.id,
+            readIncarnation: readRes.incarnation,
+            ...(readHead === undefined ? {} : { head: readHead }),
+            afterDigest,
+            now: params.now,
+          });
+
+          if (result.outcome === "inactive") {
+            if (effectiveReservedBucket) {
+              settleBudget(tx, {
+                scope: stillValid.source.scope,
+                day: leased.day,
+                bucket: effectiveReservedBucket,
+                reservedAmount: effectiveReservedAmount,
+                actualSpent: 0,
+              });
+            }
+            tx.update(continuityDistillJobsTable)
+              .set({ state: "skipped", leaseUntil: null, reason: "source_inactive", updatedAt: params.now })
+              .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
+              .run();
+            return { outcome: "inactive" as const };
+          }
+          if (result.outcome === "rotated") {
+            if (effectiveReservedBucket) {
+              settleBudget(tx, {
+                scope: stillValid.source.scope,
+                day: leased.day,
+                bucket: effectiveReservedBucket,
+                reservedAmount: effectiveReservedAmount,
+                actualSpent: 0,
+              });
+            }
+            const currentJobRow = tx
+              .select({ state: continuityDistillJobsTable.state, reason: continuityDistillJobsTable.reason })
+              .from(continuityDistillJobsTable)
+              .where(eq(continuityDistillJobsTable.id, leased.jobId))
+              .get();
+            const supersedeReason =
+              currentJobRow?.state === "superseded" && currentJobRow.reason !== null
+                ? currentJobRow.reason
+                : result.sourceId === freshSrc.id
+                  ? "prefix_changed"
+                  : "incarnation_rotated";
+            tx.update(continuityDistillJobsTable)
+              .set({ state: "superseded", leaseUntil: null, reason: supersedeReason, updatedAt: params.now })
+              .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
+              .run();
+            publishEvent(tx, {
+              type: "continuity.distill.changed",
+              scope: stillValid.source.scope,
+              entityId: leased.jobId,
+              rev: leased.attempts + 1,
+              at: params.now,
+              data: { sourceId: stillValid.source.id, state: "superseded", path: effectivePath, reasonCode: supersedeReason },
+            });
+            if (result.sourceId.length > 0) {
+              scheduleDistillForSource(tx, params.db, {
+                sourceId: result.sourceId,
+                cause: "idle",
+                now: params.now,
+                defaultConfig: params.defaultConfig,
+              });
+            }
+            return { outcome: "rotated" as const };
+          }
+          if (result.head > freshJob.hi) {
+            tx.update(continuityDistillJobsTable)
+              .set({ hi: result.head, updatedAt: params.now })
+              .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
+              .run();
+          }
+          return {
+            outcome: result.outcome,
+            incarnation: result.incarnation,
+            prefixHash: result.prefixHash,
+          };
+        });
+        if (observed.outcome === "inactive" || observed.outcome === "rotated") return;
+        incarnation = observed.incarnation;
+        prefixValidated = true;
       }
 
       // Check prefix stability (Section 3.5: discard changed prefix!).
       if (
-        incarnation !== stillValid.source.incarnation ||
-        (stillValid.source.prefixHash !== null && prefixHash !== null && prefixHash !== stillValid.source.prefixHash)
+        !prefixValidated &&
+        (incarnation !== stillValid.source.incarnation ||
+          (stillValid.source.prefixHash !== null && prefixHash !== null && prefixHash !== stillValid.source.prefixHash))
       ) {
         params.db.transaction((tx) => {
           if (effectiveReservedBucket) {
@@ -2052,11 +2386,12 @@ export async function processDueDistillJobs(params: {
             .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
             .run();
         });
-        continue;
+        return;
       }
 
       // Keep open/incomplete tool pairs out of covered range.
       const { completed } = resolveCompletedPrefix(entries);
+      hasIncompleteTail = completed.length < entries.length;
       if (completed.length === 0) {
         params.db.transaction((tx) => {
           if (effectiveReservedBucket) {
@@ -2073,7 +2408,7 @@ export async function processDueDistillJobs(params: {
             .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
             .run();
         });
-        continue;
+        return;
       }
 
       // Group noisy identical child subagent/ephemeral receipts without dropping unique failures!
@@ -2100,7 +2435,7 @@ export async function processDueDistillJobs(params: {
             .where(and(eq(continuityDistillJobsTable.id, leased.jobId), eq(continuityDistillJobsTable.fence, leased.fence)))
             .run();
         });
-        continue;
+        return;
       }
 
       // Execute human warm handoff BEFORE cache expiry when eligible; fall back cleanly to `observer` on failure/unsupported!
@@ -2219,6 +2554,7 @@ export async function processDueDistillJobs(params: {
                 entries: chunk,
                 previousHandoff,
                 modelAllowed: leased.modelAllowed,
+                effort: leased.config.observerEffort,
               });
 
         totalInputTokens += warmUsage?.inputTokens ?? draft.usage.inputTokens;
@@ -2446,11 +2782,19 @@ export async function processDueDistillJobs(params: {
           // Advance source covered watermark continuously inside the same transaction.
           const newCovered = Math.max(checkSrc.covered, chunkHi, humanWarmPostHead ?? 0);
           const nextHead = Math.max(checkSrc.head, newCovered);
+          const nextPrefixHash =
+            readBoundary === null
+              ? checkSrc.prefixHash
+              : newCovered === readBoundary
+                ? readBoundaryPrefixHash
+                : newCovered === checkSrc.covered
+                  ? checkSrc.prefixHash
+                  : null;
           tx.update(continuitySourcesTable)
             .set({
               head: nextHead,
               covered: Math.min(newCovered, nextHead),
-              prefixHash: prefixHash ?? checkSrc.prefixHash,
+              prefixHash: nextPrefixHash,
             })
             .where(eq(continuitySourcesTable.id, checkSrc.id))
             .run();
@@ -2541,6 +2885,23 @@ export async function processDueDistillJobs(params: {
             reasonCode: finalQuality === "limited" ? "limited_quality" : null,
           },
         });
+
+        // Authoritative head discovery or a bounded read page may leave more completed entries to read.
+        if (lastCapsuleId !== null && !hasIncompleteTail) {
+          const freshSrc = tx
+            .select()
+            .from(continuitySourcesTable)
+            .where(eq(continuitySourcesTable.id, leased.source.id))
+            .get();
+          if (freshSrc !== undefined && freshSrc.state === "active" && freshSrc.covered < freshSrc.head) {
+            scheduleDistillForSource(tx, params.db, {
+              sourceId: freshSrc.id,
+              cause: "idle",
+              now: params.now,
+              defaultConfig: params.defaultConfig,
+            });
+          }
+        }
       });
     } catch (err) {
       const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240);
@@ -2578,7 +2939,26 @@ export async function processDueDistillJobs(params: {
         });
       });
     }
+  };
+
+  // Real bounded concurrency: lease and launch up to the effective `maxConcurrent` jobs at once.
+  // The lease transaction counts live rows, so starting a task immediately blocks a slot for later
+  // candidates; waiting on the earliest completion lets the next due job take the freed slot.
+  const inFlight = new Set<Promise<void>>();
+  while (processed < maxJobs) {
+    const leased = leaseNext();
+    if (leased === null) {
+      if (inFlight.size === 0) break;
+      await Promise.race(inFlight);
+      continue;
+    }
+    processed += 1;
+    const task = processLeased(leased).finally(() => {
+      inFlight.delete(task);
+    });
+    inFlight.add(task);
   }
+  await Promise.all(inFlight);
 
   return { processed, capsuleIds, warmAttempted, warmSucceeded };
 }
