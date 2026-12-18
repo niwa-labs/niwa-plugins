@@ -1065,9 +1065,11 @@ export function createSwarmSurface(deps: {
       const commands =
         row.state === "paused"
           ? ["swarm.resume", "swarm.cancel"]
-          : row.state === "running" || row.state === "creating"
-            ? ["swarm.pause", "swarm.cancel"]
-            : [];
+          : row.state === "failed"
+            ? ["swarm.resume"]
+            : row.state === "running" || row.state === "creating"
+              ? ["swarm.pause", "swarm.cancel"]
+              : [];
 
       const related: readonly Ref[] | undefined =
         !row.redacted && row.memberSessions.length > 0

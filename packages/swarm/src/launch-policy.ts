@@ -126,6 +126,6 @@ export function supervisorCanBind(api: PluginApi, run: string, mission: string, 
   if (row.run === run) return true;
   if (row.run !== null) return request.continuedFrom === row.run && epoch > 1;
   const source = api.journal!()!.find({ type: RunRequested.name, field: "run", equals: run })[0]!;
-  return epoch === 1 && source.actor.kind === "host" &&
-    source.id.startsWith(`swarm-supervisor/${mission}/1/emit/`) && !request.resumedFrom && !request.continuedFrom;
+  return epoch >= 1 && source.actor.kind === "host" &&
+    source.id.startsWith(`swarm-supervisor/${mission}/${epoch}/emit/`) && !request.resumedFrom && !request.continuedFrom;
 }

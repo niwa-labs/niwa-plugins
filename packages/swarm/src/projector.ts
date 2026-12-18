@@ -33,6 +33,7 @@ import {
   SwarmDecisionChanged,
   SwarmMemberChanged,
   SwarmRollup,
+  SwarmStateChanged,
   SwarmTelemetry,
 } from "./records.ts";
 import {
@@ -1058,10 +1059,98 @@ export class SwarmProjector {
     const result = data.result as { status?: string; how?: string; diagnostic?: string } | undefined;
     if (member.role === "coordinator" && generation.ownsSession && result?.status === "ended" &&
         (result.how === "failed" || result.how === "unknown")) {
-      return {
-        missionId: mission.id, outcome: "failed",
-        reason: `Coordinator turn ${result.how}: ${result.diagnostic ?? "no result"}`.slice(0, 490),
-      };
+      const reason = `Coordinator turn ${result.how}: ${result.diagnostic ?? "no result"}`.slice(0, 490);
+      if (assignment !== undefined && (assignment.state === "queued" || assignment.state === "running")) {
+        tx.update(swarmAssignmentsTable)
+          .set({ state: "failed", ended: at })
+          .where(
+            and(
+              eq(swarmAssignmentsTable.m, mission.id),
+              eq(swarmAssignmentsTable.node, assignment.node),
+              eq(swarmAssignmentsTable.attempt, assignment.attempt),
+            ),
+          )
+          .run();
+      }
+      if (op !== undefined) {
+        tx.update(swarmSegmentsTable)
+          .set({ ended: at })
+          .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.op, op), isNull(swarmSegmentsTable.ended)))
+          .run();
+      }
+      const prevState = member.state as MemberState;
+      const prevMissionState = mission.state as MissionState;
+      const nextRev = prevMissionState === "paused" ? mission.rev : mission.rev + 1;
+      tx.update(swarmMembersTable)
+        .set({ state: "blocked", wait: null, reason, lastActive: at, rev: member.rev + 1 })
+        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+        .run();
+      emitSwarmRecord(
+        tx,
+        SwarmMemberChanged,
+        {
+          v: 1,
+          mission: mission.id,
+          rev: nextRev,
+          at,
+          actorId: "handler:swarm/projector",
+          epoch: mission.epoch,
+          member: member.name,
+          gen: member.gen,
+          from: prevState,
+          to: "blocked",
+          reason,
+        },
+        {
+          mission: mission.id,
+          rev: nextRev,
+          at,
+          actorId: "handler:swarm/projector",
+          epoch: mission.epoch,
+          sections: ["roster", "overview"],
+          entityIds: [`member:${member.name}`],
+          actionable: true,
+        },
+      );
+      if (prevMissionState !== "paused") {
+        tx.update(swarmMissionsTable)
+          .set({ state: "paused", nextTick: null, rev: nextRev, updated: at })
+          .where(eq(swarmMissionsTable.id, mission.id))
+          .run();
+        emitSwarmRecord(
+          tx,
+          SwarmStateChanged,
+          {
+            v: 1,
+            mission: mission.id,
+            rev: nextRev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            from: prevMissionState,
+            to: "paused",
+            reason,
+          },
+          {
+            mission: mission.id,
+            rev: nextRev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            sections: ["overview", "roster"],
+            entityIds: [mission.id],
+            actionable: true,
+          },
+        );
+        emitMissionRollupInTx({
+          tx,
+          db: this.api.db,
+          missionId: mission.id,
+          actorId: "handler:swarm/projector",
+          now: at,
+        });
+      }
+      return;
     }
 
     // Close active assignment & realized segment
@@ -1329,8 +1418,45 @@ export class SwarmProjector {
         actionable: true,
       },
     );
-    if (member.role === "coordinator") {
-      return { missionId: mission.id, outcome: "failed", reason: `Coordinator session ended: ${reason}` };
+    if (member.role === "coordinator" && mState !== "paused") {
+      const pauseReason = `Coordinator session ended: ${reason}`.slice(0, 490);
+      const nextRev = mission.rev + 1;
+      tx.update(swarmMissionsTable)
+        .set({ state: "paused", nextTick: null, rev: nextRev, updated: at })
+        .where(eq(swarmMissionsTable.id, mission.id))
+        .run();
+      emitSwarmRecord(
+        tx,
+        SwarmStateChanged,
+        {
+          v: 1,
+          mission: mission.id,
+          rev: nextRev,
+          at,
+          actorId: "handler:swarm/projector",
+          epoch: mission.epoch,
+          from: mState,
+          to: "paused",
+          reason: pauseReason,
+        },
+        {
+          mission: mission.id,
+          rev: nextRev,
+          at,
+          actorId: "handler:swarm/projector",
+          epoch: mission.epoch,
+          sections: ["overview", "roster"],
+          entityIds: [mission.id],
+          actionable: true,
+        },
+      );
+      emitMissionRollupInTx({
+        tx,
+        db: this.api.db,
+        missionId: mission.id,
+        actorId: "handler:swarm/projector",
+        now: at,
+      });
     }
   }
 

@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { action } from "@niwa-labs/niwa/core";
 import type { Action, ActionContext, Caller, StoredRecord } from "@niwa-labs/niwa/core";
 import { gitRootResolve } from "@niwa-labs/niwa/git/records";
@@ -14,7 +14,7 @@ import {
   SessionTurnSettled,
 } from "@niwa-labs/niwa/sessions/records";
 import type { EnvironmentContextProvider } from "@niwa-labs/niwa/sessions/records";
-import { workflowStart } from "@niwa-labs/niwa/workflow/records";
+import { workflowCancel, workflowStart } from "@niwa-labs/niwa/workflow/records";
 
 import { authorizeVerb, ensureMissionExists, resolveSwarmActor } from "./acl.ts";
 import type { SwarmActor } from "./acl.ts";
@@ -100,6 +100,7 @@ import {
 } from "./contracts.ts";
 import type {
   CatalogModel,
+  CommandState,
   Goal,
   GoalInput,
   MissionBudget,
@@ -165,7 +166,9 @@ import {
   SwarmDecisionChanged,
   SwarmGenerationBound,
   SwarmStateChanged,
+  SwarmWorkspaceChanged,
 } from "./records.ts";
+import { buildCoordinatorRecoveryNoteInTx, reviveStoppedMemberInTx } from "./recovery.ts";
 import {
   BUDGET_MAX_LIVE_MEMBERS,
   DEFAULT_MISSION_POLICY,
@@ -180,7 +183,7 @@ import {
   visibleActionsForRole,
 } from "./roster.ts";
 import type { MissionPolicy } from "./roster.ts";
-import { captureDirectoryManifest, createWorkspaceInTx } from "./workspace.ts";
+import { captureDirectoryManifest, createWorkspaceInTx, reserveOwnershipClaimsInTx } from "./workspace.ts";
 import { createSwarmSurface, swarmDecisionKey, swarmUiModule } from "./surface.ts";
 import { createSwarmEnvironmentContextProvider } from "./system-rules.ts";
 
@@ -1243,23 +1246,488 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmResume, {
           effect: "write",
           recovery: "repeat-with-key",
-          run(input, ctx) {
+          async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "resume", { mission: input.mission });
-            return db.transaction((tx) => {
+
+            const resumePayload: Record<string, unknown> = {
+              reason: input.reason,
+              ...(input.coordinatorModel === undefined ? {} : { coordinatorModel: input.coordinatorModel }),
+            };
+            const resumeDigest = canonicalDigest({
+              kind: "resume",
+              member: null,
+              gen: null,
+              payload: resumePayload,
+            });
+
+            // Check idempotent repeat BEFORE validating current mission state so retries after a
+            // successful transition to "running" still return the original acknowledgement cleanly.
+            const existingCmd = db.client
+              .select()
+              .from(swarmCommandsTable)
+              .where(
+                and(
+                  eq(swarmCommandsTable.m, missionId),
+                  eq(swarmCommandsTable.actor, actor.principalId),
+                  eq(swarmCommandsTable.key, input.key),
+                ),
+              )
+              .get();
+            if (existingCmd !== undefined) {
+              const cur = ensureMissionExists(db, missionId);
+              if (existingCmd.digest !== resumeDigest) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "idempotency-conflict",
+                  message: `Command key "${input.key}" already used with a different payload`,
+                  currentRev: cur.rev,
+                });
+              }
+              const lk = db.client
+                .select()
+                .from(swarmLaunchKeysTable)
+                .where(eq(swarmLaunchKeysTable.m, missionId))
+                .get();
+              if (
+                lk &&
+                lk.state === "starting" &&
+                cur.run === null &&
+                automaticSupervisor &&
+                api.actionMeta(workflowStart.name)
+              ) {
+                const started = await launches.result(lk, true);
+                return {
+                  mission: missionId,
+                  command: existingCmd.id,
+                  state: existingCmd.state as CommandState,
+                  rev: started.rev,
+                  ...("run" in started ? { run: started.run } : {}),
+                  epoch: cur.epoch,
+                };
+              }
+              return {
+                mission: missionId,
+                command: existingCmd.id,
+                state: existingCmd.state as CommandState,
+                rev: cur.rev,
+                ...(cur.run ? { run: cur.run } : {}),
+                epoch: cur.epoch,
+              };
+            }
+
+            const initialMission = ensureMissionExists(db, missionId);
+            const initialState = initialMission.state as MissionState;
+            if (initialState !== "paused" && initialState !== "failed") {
+              throw new SwarmDomainError({
+                status: "conflict",
+                code: "mission-not-resumable",
+                message: `Only paused or failed missions can be resumed (current state: "${initialState}")`,
+                currentRev: initialMission.rev,
+              });
+            }
+
+            const policy = {
+              ...DEFAULT_MISSION_POLICY,
+              ...(JSON.parse(initialMission.policy) as Partial<MissionPolicy>),
+            };
+            const existingLaunchKey = db.client
+              .select()
+              .from(swarmLaunchKeysTable)
+              .where(eq(swarmLaunchKeysTable.m, missionId))
+              .get();
+            const existingCoordinator = db.client
+              .select()
+              .from(swarmMembersTable)
+              .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, "coordinator")))
+              .get();
+
+            const supervisorEnabledForMission =
+              automaticSupervisor &&
+              api.actionMeta(workflowStart.name) !== undefined &&
+              existingLaunchKey?.state !== "manual";
+            const willLaunchSupervisor = initialState === "failed" && supervisorEnabledForMission;
+
+            let approvedCoordinatorModel: ModelSpec | undefined;
+            if (initialState === "failed") {
+              const rootWs = db.client
+                .select()
+                .from(swarmWorkspacesTable)
+                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, "ws_root")))
+                .get();
+              if (!rootWs?.pathRef || !existsSync(rootWs.pathRef)) {
+                throw new SwarmDomainError({
+                  status: "unavailable",
+                  code: "root-workspace-missing",
+                  message: "Mission root workspace directory no longer exists on disk",
+                });
+              }
+              const requestedModel: ModelSpec =
+                input.coordinatorModel ??
+                (existingCoordinator
+                  ? (JSON.parse(existingCoordinator.model) as ModelSpec)
+                  : policy.coordinatorModel);
+              if (!modelAllowedByPolicy(policy.allowedModels, requestedModel)) {
+                throw new SwarmDeniedError(
+                  "model-not-allowed",
+                  `Model "${requestedModel.model}" on "${requestedModel.harness}" is outside allowed mission policy`,
+                );
+              }
+              const catalog = await loadCatalog(ctx);
+              approvedCoordinatorModel = willLaunchSupervisor
+                ? await autonomousModel(api, catalog, requestedModel, automaticSupervisor)
+                : resolveApprovedModel(catalog, requestedModel);
+            } else if (input.coordinatorModel !== undefined) {
+              if (!modelAllowedByPolicy(policy.allowedModels, input.coordinatorModel)) {
+                throw new SwarmDeniedError(
+                  "model-not-allowed",
+                  `Model "${input.coordinatorModel.model}" on "${input.coordinatorModel.harness}" is outside allowed mission policy`,
+                );
+              }
+              const catalog = await loadCatalog(ctx);
+              const coordNeedsReprovision =
+                existingCoordinator !== undefined &&
+                (existingCoordinator.state === "stopped" || existingCoordinator.state === "blocked");
+              approvedCoordinatorModel =
+                coordNeedsReprovision && supervisorEnabledForMission
+                  ? await autonomousModel(api, catalog, input.coordinatorModel, automaticSupervisor)
+                  : resolveApprovedModel(catalog, input.coordinatorModel);
+            }
+
+            const txResult = db.transaction((tx) => {
               const m = tx
                 .select()
                 .from(swarmMissionsTable)
                 .where(eq(swarmMissionsTable.id, missionId))
                 .get()!;
               const prevState = m.state as MissionState;
-              if (prevState !== "paused") {
+              if (prevState !== "paused" && prevState !== "failed") {
                 throw new SwarmDomainError({
                   status: "conflict",
-                  code: "mission-not-paused",
-                  message: `Only manually paused missions can be resumed (current state: "${prevState}")`,
+                  code: "mission-not-resumable",
+                  message: `Only paused or failed missions can be resumed (current state: "${prevState}")`,
                   currentRev: m.rev,
                 });
               }
+
+              const at = now();
+
+              if (prevState === "paused") {
+                const cmd = enqueueCommandInTx({
+                  tx,
+                  artifacts,
+                  missionId,
+                  actor,
+                  key: input.key,
+                  expectedRev: input.expectedRev,
+                  kind: "resume",
+                  payload: resumePayload,
+                  now: at,
+                  sections: ["overview"],
+                  entityIds: [missionId],
+                });
+                if (cmd.duplicate) {
+                  return {
+                    mission: cmd.mission,
+                    command: cmd.command,
+                    state: cmd.state,
+                    rev: cmd.rev,
+                    epoch: m.epoch,
+                    run: m.run ?? undefined,
+                    priorRunToCancel: null as string | null,
+                    launchSupervisor: false,
+                    reactivatedWorkspaces: [] as string[],
+                  };
+                }
+
+                tx.update(swarmMissionsTable)
+                  .set({ state: "running", nextTick: at + MONITOR_TICK_MS, updated: at, lastActivityAt: at })
+                  .where(eq(swarmMissionsTable.id, missionId))
+                  .run();
+                tx.emit(SwarmStateChanged, {
+                  v: 1,
+                  mission: missionId,
+                  rev: cmd.rev,
+                  at,
+                  actorId: actor.principalId,
+                  commandId: cmd.command,
+                  epoch: m.epoch,
+                  from: prevState,
+                  to: "running",
+                  reason: input.reason,
+                });
+
+                let finalRev = cmd.rev;
+                const reactivatedWorkspaces: string[] = [];
+
+                const coord = tx
+                  .select()
+                  .from(swarmMembersTable)
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, "coordinator")))
+                  .get();
+                if (coord !== undefined && (coord.state === "stopped" || coord.state === "blocked")) {
+                  const recoveryNote = buildCoordinatorRecoveryNoteInTx({
+                    tx,
+                    missionId,
+                    previousState: prevState,
+                    previousReason: coord.reason,
+                    resumeReason: input.reason,
+                  });
+                  const revived = reviveStoppedMemberInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    member: coord,
+                    actor: { kind: "internal", principalId: "handler:swarm/resume", badge: "system" },
+                    key: `resume-coord:${cmd.command}:g${coord.gen + 1}`,
+                    now: at,
+                    modelOverride: approvedCoordinatorModel,
+                    recoveryNote,
+                  });
+                  if (revived !== null) {
+                    finalRev = revived.rev;
+                    if (revived.reactivatedWorkspace) {
+                      reactivatedWorkspaces.push(revived.reactivatedWorkspace);
+                    }
+                  }
+                } else if (coord !== undefined && approvedCoordinatorModel !== undefined) {
+                  const switched = requestModelSwitchInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    actor,
+                    key: `resume-model:${cmd.command}:g${coord.gen}`,
+                    memberName: coord.name,
+                    expectedGen: coord.gen,
+                    to: approvedCoordinatorModel,
+                    catalog: [
+                      {
+                        harness: approvedCoordinatorModel.harness,
+                        model: approvedCoordinatorModel.model,
+                        displayName: approvedCoordinatorModel.model,
+                        efforts: approvedCoordinatorModel.effort ? [approvedCoordinatorModel.effort] : ["medium"],
+                        supportsMcp: true,
+                        supportsResume: true,
+                        supportsLiveSteer: false,
+                        recommendedRoles: ["coordinator"],
+                        ...(approvedCoordinatorModel.sessionProfile === undefined
+                          ? {}
+                          : { sessionProfile: approvedCoordinatorModel.sessionProfile }),
+                        ...(approvedCoordinatorModel.mode === undefined
+                          ? {}
+                          : { mode: approvedCoordinatorModel.mode }),
+                        ...(approvedCoordinatorModel.vendor === undefined
+                          ? {}
+                          : { vendor: approvedCoordinatorModel.vendor }),
+                        ...(approvedCoordinatorModel.options === undefined
+                          ? {}
+                          : { options: approvedCoordinatorModel.options }),
+                      },
+                    ],
+                    now: at,
+                  });
+                  finalRev = switched.rev;
+                }
+
+                // Wake any sleeping bound members who accumulated pending mentions while paused.
+                const waitingMembers = tx
+                  .select()
+                  .from(swarmMembersTable)
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.state, "waiting")))
+                  .all();
+                for (const wm of waitingMembers) {
+                  const woke = enqueueWakeForMemberInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    member: wm,
+                    actorId: "handler:swarm/resume",
+                    now: at,
+                  });
+                  if (woke !== null) finalRev = woke.rev;
+                }
+
+                emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: at });
+
+                return {
+                  mission: cmd.mission,
+                  command: cmd.command,
+                  state: cmd.state,
+                  rev: finalRev,
+                  epoch: m.epoch,
+                  run: m.run ?? undefined,
+                  priorRunToCancel: null as string | null,
+                  launchSupervisor: false,
+                  reactivatedWorkspaces,
+                };
+              }
+
+              // Failed mission recovery path: preserve mission ID, board, DAG, roster, and retained worktrees.
+              const allMembers = tx
+                .select()
+                .from(swarmMembersTable)
+                .where(eq(swarmMembersTable.m, missionId))
+                .all();
+              const survivingMembers = allMembers.filter(
+                (mem) => mem.state !== "killed" && mem.state !== "retiring",
+              );
+              const allWorkspaces = tx
+                .select()
+                .from(swarmWorkspacesTable)
+                .where(eq(swarmWorkspacesTable.m, missionId))
+                .all();
+              const wsById = new Map(allWorkspaces.map((w) => [w.id, w]));
+
+              // 1. Re-acquire area ownership claims for surviving members BEFORE mutating mission state.
+              for (const mem of survivingMembers) {
+                const memPolicy = JSON.parse(mem.policy) as { ownedPaths?: string[] };
+                const ownedPaths = Array.isArray(memPolicy.ownedPaths) ? memPolicy.ownedPaths : [];
+                const ws = wsById.get(mem.workspace);
+                if (ownedPaths.length > 0 && ws !== undefined) {
+                  reserveOwnershipClaimsInTx({
+                    tx,
+                    resource: ws.physicalKey,
+                    missionId,
+                    nodeId: `__member:${mem.name}`,
+                    memberName: mem.name,
+                    paths: ownedPaths,
+                    mode: "write",
+                    actorId: actor.principalId,
+                    now: at,
+                  });
+                }
+              }
+
+              // Also re-acquire node-level write claims for unfinished claimed/running work nodes.
+              const activeNodes = tx
+                .select()
+                .from(swarmNodesTable)
+                .where(
+                  and(
+                    eq(swarmNodesTable.m, missionId),
+                    inArray(swarmNodesTable.state, ["claimed", "running"]),
+                  ),
+                )
+                .all();
+              const memberByName = new Map(survivingMembers.map((mem) => [mem.name, mem]));
+              for (const node of activeNodes) {
+                if (!node.owner) continue;
+                const ownerMem = memberByName.get(node.owner);
+                const ws = ownerMem ? wsById.get(ownerMem.workspace) : undefined;
+                const nodePaths = JSON.parse(node.paths) as string[];
+                if (ownerMem && ws && Array.isArray(nodePaths) && nodePaths.length > 0) {
+                  reserveOwnershipClaimsInTx({
+                    tx,
+                    resource: ws.physicalKey,
+                    missionId,
+                    nodeId: node.id,
+                    memberName: ownerMem.name,
+                    paths: nodePaths,
+                    mode: "write",
+                    actorId: actor.principalId,
+                    now: at,
+                  });
+                }
+              }
+
+              // 2. Reactivate retained workspaces referenced by surviving members when still on disk.
+              const survivingWsIds = new Set(survivingMembers.map((mem) => mem.workspace));
+              const reactivatedWorkspaces: string[] = [];
+              const nextEpoch = m.epoch + 1;
+              for (const ws of allWorkspaces) {
+                if (
+                  ws.mode !== "inherit" &&
+                  survivingWsIds.has(ws.id) &&
+                  (ws.state === "retained" || ws.state === "dirty-retained") &&
+                  ws.pathRef.length > 0 &&
+                  existsSync(ws.pathRef)
+                ) {
+                  tx.update(swarmWorkspacesTable)
+                    .set({ state: "active" })
+                    .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, ws.id)))
+                    .run();
+                  emitSwarmRecord(
+                    tx,
+                    SwarmWorkspaceChanged,
+                    {
+                      v: 1,
+                      mission: missionId,
+                      rev: m.rev,
+                      at,
+                      actorId: actor.principalId,
+                      epoch: nextEpoch,
+                      workspace: ws.id,
+                      mode: ws.mode as WorkspaceMode,
+                      state: "active",
+                      ...(ws.treeId ? { treeId: ws.treeId } : {}),
+                    },
+                    {
+                      mission: missionId,
+                      rev: m.rev,
+                      at,
+                      actorId: actor.principalId,
+                      epoch: nextEpoch,
+                      sections: ["roster", "overview"],
+                      entityIds: [`workspace:${ws.id}`],
+                      actionable: false,
+                    },
+                  );
+                  reactivatedWorkspaces.push(ws.treeId ?? ws.id);
+                }
+              }
+
+              // 3. Advance mission epoch and clear terminal closing state (keeping rev intact for CAS).
+              const priorRun = m.run;
+              const priorClosingReason = m.closingReason;
+              tx.update(swarmRunsTable)
+                .set({ state: "superseded" })
+                .where(and(eq(swarmRunsTable.m, missionId), eq(swarmRunsTable.state, "active")))
+                .run();
+
+              tx.update(swarmMissionsTable)
+                .set({
+                  state: "running",
+                  epoch: nextEpoch,
+                  run: null,
+                  closingReason: null,
+                  summaryRef: null,
+                  settledCommands: 0,
+                  replayBytes: 0,
+                  nextTick: at + MONITOR_TICK_MS,
+                  updated: at,
+                  lastActivityAt: at,
+                })
+                .where(eq(swarmMissionsTable.id, missionId))
+                .run();
+
+              const lk = tx
+                .select()
+                .from(swarmLaunchKeysTable)
+                .where(eq(swarmLaunchKeysTable.m, missionId))
+                .get();
+              if (lk !== undefined) {
+                tx.update(swarmLaunchKeysTable)
+                  .set({
+                    state: willLaunchSupervisor ? "starting" : "manual",
+                    shutdown: null,
+                    ...(actor.kind === "owner" ? { authority: "owner" } : {}),
+                  })
+                  .where(eq(swarmLaunchKeysTable.m, missionId))
+                  .run();
+              } else {
+                tx.insert(swarmLaunchKeysTable)
+                  .values({
+                    principal: actor.principalId,
+                    key: `resume:${missionId}:${nextEpoch}`,
+                    digest: resumeDigest,
+                    m: missionId,
+                    authority: actor.kind === "owner" ? "owner" : actor.kind,
+                    state: willLaunchSupervisor ? "starting" : "manual",
+                    shutdown: null,
+                  })
+                  .run();
+              }
+
+              // 4. Enqueue resume command (enforcing expectedRev CAS) & emit SwarmStateChanged.
               const cmd = enqueueCommandInTx({
                 tx,
                 artifacts,
@@ -1268,51 +1736,129 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 key: input.key,
                 expectedRev: input.expectedRev,
                 kind: "resume",
-                payload: { reason: input.reason },
-                now: now(),
-                sections: ["overview"],
+                payload: resumePayload,
+                now: at,
+                sections: ["overview", "roster"],
                 entityIds: [missionId],
               });
-              if (!cmd.duplicate) {
-                tx.update(swarmMissionsTable)
-                  .set({ state: "running", nextTick: now() + MONITOR_TICK_MS, updated: now(), lastActivityAt: now() })
-                  .where(eq(swarmMissionsTable.id, missionId))
-                  .run();
-                tx.emit(SwarmStateChanged, {
+
+              emitSwarmRecord(
+                tx,
+                SwarmStateChanged,
+                {
                   v: 1,
                   mission: missionId,
                   rev: cmd.rev,
-                  at: now(),
+                  at,
                   actorId: actor.principalId,
                   commandId: cmd.command,
-                  epoch: m.epoch,
+                  epoch: nextEpoch,
                   from: prevState,
                   to: "running",
                   reason: input.reason,
+                },
+                {
+                  mission: missionId,
+                  rev: cmd.rev,
+                  at,
+                  actorId: actor.principalId,
+                  commandId: cmd.command,
+                  epoch: nextEpoch,
+                  sections: ["overview", "roster"],
+                  entityIds: [missionId],
+                  actionable: true,
+                },
+              );
+
+              // 5. Re-provision coordinator into generation g + 1 with a full recovery summary.
+              let finalRev = cmd.rev;
+              const coord = tx
+                .select()
+                .from(swarmMembersTable)
+                .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, "coordinator")))
+                .get();
+              if (coord !== undefined && (coord.state === "stopped" || coord.state === "blocked")) {
+                const recoveryNote = buildCoordinatorRecoveryNoteInTx({
+                  tx,
+                  missionId,
+                  previousState: prevState,
+                  previousReason: priorClosingReason ?? coord.reason,
+                  resumeReason: input.reason,
                 });
-                emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: now() });
-                // Wake any sleeping bound members who accumulated pending mentions while paused.
-                const waitingMembers = tx
-                  .select()
-                  .from(swarmMembersTable)
-                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.state, "waiting")))
-                  .all();
-                let finalRev = cmd.rev;
-                for (const wm of waitingMembers) {
-                  const woke = enqueueWakeForMemberInTx({
-                    tx,
-                    artifacts,
-                    missionId,
-                    member: wm,
-                    actorId: "handler:swarm/resume",
-                    now: now(),
-                  });
-                  if (woke !== null) finalRev = woke.rev;
+                const revived = reviveStoppedMemberInTx({
+                  tx,
+                  artifacts,
+                  missionId,
+                  member: coord,
+                  actor: { kind: "internal", principalId: "handler:swarm/resume", badge: "system" },
+                  key: `resume-coord:${cmd.command}:g${coord.gen + 1}`,
+                  now: at,
+                  modelOverride: approvedCoordinatorModel,
+                  recoveryNote,
+                });
+                if (revived !== null) {
+                  finalRev = revived.rev;
+                  if (revived.reactivatedWorkspace) {
+                    reactivatedWorkspaces.push(revived.reactivatedWorkspace);
+                  }
                 }
-                return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: finalRev };
               }
-              return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
+
+              emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: at });
+
+              return {
+                mission: cmd.mission,
+                command: cmd.command,
+                state: cmd.state,
+                rev: finalRev,
+                epoch: nextEpoch,
+                run: undefined as string | undefined,
+                priorRunToCancel: priorRun,
+                launchSupervisor: willLaunchSupervisor,
+                reactivatedWorkspaces,
+              };
             });
+
+            // Best-effort cancel any lingering supervisor run from the superseded failed epoch.
+            if (txResult.priorRunToCancel && api.actionMeta(workflowCancel.name)) {
+              try {
+                await api.call(workflowCancel, { run: txResult.priorRunToCancel });
+              } catch {
+                // Old supervisor run may already have finished or been cancelled.
+              }
+            }
+
+            if (txResult.launchSupervisor) {
+              const lk = db.client
+                .select()
+                .from(swarmLaunchKeysTable)
+                .where(eq(swarmLaunchKeysTable.m, missionId))
+                .get()!;
+              const launched = await launches.result(lk, true);
+              return {
+                mission: txResult.mission,
+                command: txResult.command,
+                state: txResult.state,
+                rev: launched.rev,
+                ...("run" in launched ? { run: launched.run } : {}),
+                epoch: txResult.epoch,
+                ...(txResult.reactivatedWorkspaces.length > 0
+                  ? { reactivatedWorkspaces: txResult.reactivatedWorkspaces }
+                  : {}),
+              };
+            }
+
+            return {
+              mission: txResult.mission,
+              command: txResult.command,
+              state: txResult.state,
+              rev: txResult.rev,
+              ...(txResult.run ? { run: txResult.run } : {}),
+              epoch: txResult.epoch,
+              ...(txResult.reactivatedWorkspaces.length > 0
+                ? { reactivatedWorkspaces: txResult.reactivatedWorkspaces }
+                : {}),
+            };
           },
         }),
 
@@ -2771,7 +3317,13 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               }
               if (cmd && cmd.fence === input.fence && cmd.epoch === input.epoch &&
                   cmd.state === (input.status ?? "acknowledged")) {
-                if (cmd.kind === "provision" && cmd.member === "coordinator" && cmd.state === "failed") {
+                if (
+                  cmd.kind === "provision" &&
+                  cmd.member === "coordinator" &&
+                  cmd.state === "failed" &&
+                  mission.epoch === 1 &&
+                  cmd.gen === 1
+                ) {
                   failure = cmd.reason ?? "Coordinator launch failed";
                 }
                 return { mission: missionId, rev: mission.rev, state: input.status ?? "acknowledged" as const };
@@ -2797,11 +3349,72 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 return { mission: missionId, rev: ackRes.rev, state: ackRes.state };
               }
               if (cmd?.kind === "provision" && ackRes.state !== "acknowledged" && cmd.member && cmd.gen) {
+                const payload = JSON.parse(cmd.payloadJson) as { wakeOp?: string };
+                if (typeof payload.wakeOp === "string") {
+                  tx.update(swarmInboxTable)
+                    .set({ state: "pending", op: null })
+                    .where(
+                      and(
+                        eq(swarmInboxTable.m, missionId),
+                        eq(swarmInboxTable.member, cmd.member),
+                        eq(swarmInboxTable.state, "claimed"),
+                        eq(swarmInboxTable.op, payload.wakeOp),
+                      ),
+                    )
+                    .run();
+                }
                 const reason = (input.error ?? "Session provisioning failed").slice(0, 460);
-                tx.update(swarmMembersTable).set({ state: "blocked", reason, lastActive: now() })
+                const at = now();
+                tx.update(swarmMembersTable).set({ state: "blocked", reason, lastActive: at })
                   .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, cmd.member),
                     eq(swarmMembersTable.gen, cmd.gen), inArray(swarmMembersTable.state, ["provisioning", "queued", "working"]))).run();
-                if (cmd.member === "coordinator") failure = `Coordinator launch failed: ${reason}`;
+                if (cmd.member === "coordinator") {
+                  const currentCoord = tx
+                    .select({ gen: swarmMembersTable.gen })
+                    .from(swarmMembersTable)
+                    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, "coordinator")))
+                    .get();
+                  if (currentCoord !== undefined && currentCoord.gen !== cmd.gen) {
+                    // Stale generation provision failure — do not pause or fail the mission.
+                  } else if (mission.epoch === 1 && cmd.gen === 1) {
+                    failure = `Coordinator launch failed: ${reason}`;
+                  } else if (mission.state !== "paused") {
+                    const pauseReason = `Coordinator recovery failed: ${reason}`.slice(0, 490);
+                    const nextRev = ackRes.rev + 1;
+                    tx.update(swarmMissionsTable)
+                      .set({ state: "paused", nextTick: null, rev: nextRev, updated: at })
+                      .where(eq(swarmMissionsTable.id, missionId))
+                      .run();
+                    emitSwarmRecord(
+                      tx,
+                      SwarmStateChanged,
+                      {
+                        v: 1,
+                        mission: missionId,
+                        rev: nextRev,
+                        at,
+                        actorId: actor.principalId,
+                        commandId: cmd.id,
+                        epoch: mission.epoch,
+                        from: mission.state as MissionState,
+                        to: "paused",
+                        reason: pauseReason,
+                      },
+                      {
+                        mission: missionId,
+                        rev: nextRev,
+                        at,
+                        actorId: actor.principalId,
+                        commandId: cmd.id,
+                        epoch: mission.epoch,
+                        sections: ["overview", "roster"],
+                        entityIds: [missionId],
+                        actionable: true,
+                      },
+                    );
+                    emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: at });
+                  }
+                }
               }
               if (cmd?.kind === "wake" && ackRes.state !== "acknowledged" && cmd.member && cmd.gen) {
                 const payload = JSON.parse(cmd.payloadJson) as { wakeOp?: string };
@@ -2861,26 +3474,53 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   } else if (gen.session !== session || gen.status !== "bound") {
                     throw new SwarmDeniedError("unbound-provision", "Session binding required before acknowledgement");
                   }
+                  const wakeSeqs = Array.isArray(payload.wakeSeqs) ? (payload.wakeSeqs as number[]) : [];
+                  if (wakeSeqs.length > 0 && typeof payload.memberName === "string") {
+                    tx.update(swarmInboxTable)
+                      .set({ state: "delivered" })
+                      .where(
+                        and(
+                          eq(swarmInboxTable.m, missionId),
+                          eq(swarmInboxTable.member, payload.memberName),
+                          eq(swarmInboxTable.state, "claimed"),
+                          inArray(swarmInboxTable.seq, wakeSeqs),
+                        ),
+                      )
+                      .run();
+                  }
                   const handle = res.handle as { operation?: string } | undefined;
                   const settled = handle?.operation && api.journal?.()?.find({
                     type: SessionTurnSettled.name, field: "operation", equals: handle.operation,
                   }).length;
                   if (handle?.operation && typeof payload.memberName === "string") {
-                    tx.insert(swarmAssignmentsTable)
-                      .values({
-                        m: missionId,
-                        node: `__coord:${payload.memberName}`,
-                        attempt: 1,
-                        member: payload.memberName,
-                        gen: cmd.gen ?? 1,
-                        op: handle.operation,
-                        state: settled ? "settled" : "running",
-                        started: at,
-                        ended: settled ? at : null,
-                        resultRef: null,
-                      })
-                      .onConflictDoNothing()
-                      .run();
+                    const existingOp = tx
+                      .select({ attempt: swarmAssignmentsTable.attempt })
+                      .from(swarmAssignmentsTable)
+                      .where(eq(swarmAssignmentsTable.op, handle.operation))
+                      .get();
+                    if (existingOp === undefined) {
+                      const coordNode = `__coord:${payload.memberName}`;
+                      const maxRow = tx
+                        .select({ maxAttempt: sql<number>`coalesce(max(${swarmAssignmentsTable.attempt}), 0)` })
+                        .from(swarmAssignmentsTable)
+                        .where(and(eq(swarmAssignmentsTable.m, missionId), eq(swarmAssignmentsTable.node, coordNode)))
+                        .get();
+                      tx.insert(swarmAssignmentsTable)
+                        .values({
+                          m: missionId,
+                          node: coordNode,
+                          attempt: (maxRow?.maxAttempt ?? 0) + 1,
+                          member: payload.memberName,
+                          gen: cmd.gen ?? 1,
+                          op: handle.operation,
+                          state: settled ? "settled" : "running",
+                          started: at,
+                          ended: settled ? at : null,
+                          resultRef: null,
+                        })
+                        .onConflictDoNothing()
+                        .run();
+                    }
                   }
                   tx.update(swarmMembersTable)
                     .set({ state: handle?.operation && !settled ? "working" : "waiting", lastActive: at })

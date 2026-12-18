@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, isNotNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, lt, or } from "drizzle-orm";
 import { principalOf } from "@niwa-labs/niwa/core";
 import type { OperationId } from "@niwa-labs/niwa/core";
 import type { PluginApi } from "@niwa-labs/niwa/plugin";
@@ -95,9 +95,10 @@ export class SupervisorLaunches {
   private async start(key: KeyRow, fresh: boolean): Promise<string> {
     const { api } = this;
     const mission = ensureMissionExists(api.db, key.m);
+    const epoch = mission.epoch;
     const journal = api.journal?.();
     try {
-      if (!journal || mission.epoch !== 1) {
+      if (!journal || epoch < 1) {
         throw unavailable("Swarm launch reservation is no longer active");
       }
       const root = api.db.client.select().from(swarmWorkspacesTable).where(and(
@@ -106,7 +107,7 @@ export class SupervisorLaunches {
       if (!root?.pathRef) throw unavailable("Missing pinned Swarm workspace");
       const prior = journal.find({ type: RunRequested.name, field: "args.mission", equals: key.m })
         .map((row) => RunRequested.schema.parse(row.data))
-        .find((request) => supervisorCanBind(api, request.run, key.m, 1));
+        .find((request) => supervisorCanBind(api, request.run, key.m, epoch));
       let run = prior?.run;
       if (!run) {
         if (mission.state !== "running" || mission.run !== null) throw unavailable("Inactive Swarm launch reservation");
@@ -119,7 +120,7 @@ export class SupervisorLaunches {
           const provision = api.db.client.select().from(swarmCommandsTable).where(and(
             eq(swarmCommandsTable.m, key.m), eq(swarmCommandsTable.kind, "provision"),
             eq(swarmCommandsTable.member, "coordinator"),
-          )).get();
+          )).orderBy(desc(swarmCommandsTable.gen)).get();
           const as = key.authority === "dev/start" ? principalOf("run", key.principal.slice("run:".length)) : undefined;
           const preflight = await api.call(swarmPreflight, {
             rootPin: JSON.parse(mission.rootPin) as RootPin, profile: mission.profile, autoStartCoordinator: !!provision,
@@ -132,25 +133,37 @@ export class SupervisorLaunches {
           version: supervisor.latest.version,
           args: {
             mission: key.m,
-            epoch: 1,
+            epoch,
             rootPin: JSON.parse(mission.rootPin) as RootPin,
             profileId: mission.profile,
             policyHash: mission.policyHash,
           },
-          label: `swarm ${key.m}`,
+          label: epoch === 1 ? `swarm ${key.m}` : `swarm ${key.m} epoch ${epoch}`,
           directory: root.pathRef,
-        }, { operationId: `swarm-supervisor/${key.m}/1` as OperationId });
+        }, { operationId: `swarm-supervisor/${key.m}/${epoch}` as OperationId });
         run = started.run;
       }
-      if (!supervisorCanBind(api, run, key.m, 1)) throw unavailable("Invalid Swarm supervisor launch receipt");
+      if (!supervisorCanBind(api, run, key.m, epoch)) throw unavailable("Invalid Swarm supervisor launch receipt");
       if (journal.find({ type: RunFinished.name, field: "run", equals: run }).length &&
           mission.state !== "closing" && !TERMINAL_MISSION_STATES.has(ensureMissionExists(api.db, key.m).state as MissionState)) {
         throw unavailable("Swarm supervisor terminated during launch");
       }
       api.db.transaction((tx) => {
+        const priorRunRow = tx
+          .select({ run: swarmRunsTable.run })
+          .from(swarmRunsTable)
+          .where(and(eq(swarmRunsTable.m, key.m), lt(swarmRunsTable.epoch, epoch)))
+          .orderBy(desc(swarmRunsTable.epoch))
+          .get();
         tx.update(swarmMissionsTable).set({ run }).where(eq(swarmMissionsTable.id, key.m)).run();
-        tx.insert(swarmRunsTable).values({ m: key.m, epoch: 1, run, prior: null, checkpoint: null, state: "active" })
-          .onConflictDoNothing().run();
+        tx.insert(swarmRunsTable).values({
+          m: key.m,
+          epoch,
+          run,
+          prior: priorRunRow?.run ?? null,
+          checkpoint: null,
+          state: "active",
+        }).onConflictDoNothing().run();
         tx.update(swarmLaunchKeysTable).set({ state: "bound" }).where(eq(swarmLaunchKeysTable.m, key.m)).run();
       });
       return run;

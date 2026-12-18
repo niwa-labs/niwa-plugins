@@ -213,6 +213,7 @@ function MissionHeader({
 
   const isRunning = snapshot.state === "running" || snapshot.state === "creating";
   const isPaused = snapshot.state === "paused";
+  const isResumable = isPaused || snapshot.state === "failed";
   const isTerminal =
     snapshot.state === "completed" ||
     snapshot.state === "cancelled" ||
@@ -223,12 +224,12 @@ function MissionHeader({
     setBusy(true);
     setErrMsg("");
     try {
-      const action = isPaused ? "swarm.resume" : "swarm.pause";
+      const action = isResumable ? "swarm.resume" : "swarm.pause";
       await callSwarm<Ack>(client, action, {
         mission: snapshot.mission,
-        key: newIdempotencyKey(isPaused ? "resume" : "pause"),
+        key: newIdempotencyKey(isResumable ? "resume" : "pause"),
         expectedRev: snapshot.rev,
-        reason: isPaused
+        reason: isResumable
           ? "Возобновлено владельцем в Swarm Studio"
           : "Приостановлено владельцем в Swarm Studio",
       });
@@ -330,10 +331,10 @@ function MissionHeader({
           {stale ? "Есть расхождение" : syncedAt ? `Обновлено ${formatShortTime(syncedAt)}` : "Синхронизация…"}
         </span>
 
-        {canControl && (isRunning || isPaused) && (
+        {canControl && (isRunning || isResumable) && (
           <button type="button" className="ss-btn" disabled={busy} onClick={() => void togglePause()}>
-            <Icon name={isPaused ? "play" : "pause"} size={14} />
-            <span>{isPaused ? "Возобновить" : "Пауза"}</span>
+            <Icon name={isResumable ? "play" : "pause"} size={14} />
+            <span>{isResumable ? "Возобновить" : "Пауза"}</span>
           </button>
         )}
 

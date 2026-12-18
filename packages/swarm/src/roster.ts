@@ -38,6 +38,8 @@ import {
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
 import { SwarmGenerationBound, SwarmMemberAdded, SwarmMemberChanged } from "./records.ts";
+import { visibleActionsForRole } from "./recovery.ts";
+export { visibleActionsForRole } from "./recovery.ts";
 import {
   createWorkspaceInTx,
   normalizeOwnedPath,
@@ -197,38 +199,6 @@ export function memberDepth(
 /**
  * Add single worker, homogeneous group (`n`), or sharded workers (`tasks[]`) to a Swarm mission (Section 3.3).
  */
-const WORKER_VISIBLE_ACTIONS: readonly string[] = [
-  "swarm.status",
-  "swarm.snapshot",
-  "swarm.read",
-  "swarm.post",
-  "swarm.wait",
-  "swarm.thread",
-  "swarm.models",
-  "swarm.plan.get",
-  "swarm.work.report",
-  "swarm.decision",
-  "swarm.artifact.read",
-  "swarm.artifact.import",
-  "swarm.edit",
-];
-
-const COORDINATOR_EXTRA_ACTIONS: readonly string[] = [
-  "swarm.add",
-  "swarm.model",
-  "swarm.kill",
-  "swarm.plan.patch",
-  "swarm.build",
-  "swarm.reverse.answer",
-  "swarm.land",
-  "swarm.finish",
-];
-
-export function visibleActionsForRole(role: MemberRole): string[] {
-  return role === "coordinator"
-    ? [...WORKER_VISIBLE_ACTIONS, ...COORDINATOR_EXTRA_ACTIONS]
-    : [...WORKER_VISIBLE_ACTIONS];
-}
 
 export function addMembersInTx(params: {
   tx: SwarmTx;
@@ -967,7 +937,9 @@ export function requestModelSwitchInTx(params: {
       fromGen: member.gen,
       toGen: nextGen,
       startKey: nextStartKey,
-      ...(currentGen?.ownsSession && currentGen.session ? { oldSession: currentGen.session } : {}),
+      ...(currentGen?.ownsSession && currentGen.session && currentGen.ended === null
+        ? { oldSession: currentGen.session }
+        : {}),
       ...(memberWorkspace?.pathRef ? { cwd: memberWorkspace.pathRef } : {}),
       visibleActions: visibleActionsForRole(member.role as MemberRole),
       to,

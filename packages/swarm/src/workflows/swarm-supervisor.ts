@@ -176,6 +176,8 @@ export default workflow(
                   reuseWorkspace?: boolean;
                   treeId?: string;
                   oldSession?: string;
+                  oldSessionReason?: string;
+                  recovered?: boolean;
                   cwd?: string;
                   visibleActions?: string[];
                   holder?: string;
@@ -209,7 +211,7 @@ export default workflow(
                   try {
                     await niwa.call(
                       "session.end",
-                      { session: p.oldSession, reason: "zero-turn-session-evicted" },
+                      { session: p.oldSession, reason: p.oldSessionReason ?? "zero-turn-session-evicted" },
                       { key: `${baseKey}-end-old` },
                     );
                   } catch {
@@ -277,18 +279,33 @@ export default workflow(
 
                 const memberPrompt = [
                   `[Niwa Swarm] mission=${mission} member=@${p.memberName} role=${p.role}${cwd ? ` cwd=${cwd}` : ""}`,
-                  ...(p.role === "coordinator" ? [
-                    "You are the mission coordinator. Start now. Do not wait for the owner to join or select a team.",
-                    "Read swarm.status and swarm.plan.get. Turn the goal into verifiable work in swarm.plan.patch.",
-                    "Choose the smallest suitable team. Use swarm.add for workers and independent reviewers, with clear briefs, ownership and acceptance criteria.",
-                    "Use swarm.post to coordinate and publish progress, results and blockers. Use swarm.decision for a required owner decision.",
-                    "Handle worker reverse requests with swarm.reverse.answer: deny unnecessary out-of-workspace permissions, answer spec/plan questions, keep workers inside owned paths, and use swarm.decision only when owner approval is truly required.",
-                    "Verify deliverables, independent review and evidence. Call swarm.finish with the current planRev, concise owner-facing summary, summaryRef and evidence when the goal is satisfied.",
-                    "When waiting for replies use swarm.wait and end your turn. The board wakes you on a mention.",
-                  ] : [
-                    `Use Niwa MCP \`swarm.post\` (mission="${mission}", unique key, body starting with "@coordinator") to report progress, blockers, and final results (branch name, commit SHA, checks run).`,
-                    "Read board updates via swarm.read and park via swarm.wait if waiting on others.",
-                  ]),
+                  ...(p.role === "coordinator"
+                    ? p.recovered
+                      ? [
+                          "RECOVERY MODE: This mission was resumed from an earlier checkpoint. Do NOT restart from scratch or duplicate existing workers or branches.",
+                          "First read swarm.status, swarm.plan.get, and swarm.read to inspect accepted nodes, board history, and surviving stopped workers with retained worktrees.",
+                          "Mention any stopped worker (@name) via swarm.post to automatically revive them in their existing worktree; add new workers only if genuinely needed.",
+                          "Handle worker reverse requests with swarm.reverse.answer, verify deliverables and independent review, and call swarm.finish when all required goals are satisfied.",
+                          "When waiting for replies use swarm.wait and end your turn. The board wakes you on a mention.",
+                        ]
+                      : [
+                          "You are the mission coordinator. Start now. Do not wait for the owner to join or select a team.",
+                          "Read swarm.status and swarm.plan.get. Turn the goal into verifiable work in swarm.plan.patch.",
+                          "Choose the smallest suitable team. Use swarm.add for workers and independent reviewers, with clear briefs, ownership and acceptance criteria.",
+                          "Use swarm.post to coordinate and publish progress, results and blockers. Use swarm.decision for a required owner decision.",
+                          "Handle worker reverse requests with swarm.reverse.answer: deny unnecessary out-of-workspace permissions, answer spec/plan questions, keep workers inside owned paths, and use swarm.decision only when owner approval is truly required.",
+                          "Verify deliverables, independent review and evidence. Call swarm.finish with the current planRev, concise owner-facing summary, summaryRef and evidence when the goal is satisfied.",
+                          "When waiting for replies use swarm.wait and end your turn. The board wakes you on a mention.",
+                        ]
+                    : [
+                        ...(p.recovered
+                          ? [
+                              "RECOVERY MODE: Your previous session stopped and you are continuing in the same workspace. Inspect git status / git log and read swarm.read before acting; do not redo already committed or accepted work.",
+                            ]
+                          : []),
+                        `Use Niwa MCP \`swarm.post\` (mission="${mission}", unique key, body starting with "@coordinator") to report progress, blockers, and final results (branch name, commit SHA, checks run).`,
+                        "Read board updates via swarm.read and park via swarm.wait if waiting on others.",
+                      ]),
                   ...branchRules,
                   "",
                   p.briefText,
@@ -409,11 +426,15 @@ export default workflow(
                   { key: `${baseKey}-start` },
                 )) as { session: string; ref?: string; mark?: string };
                 if (p.oldSession !== undefined) {
-                  await niwa.call(
-                    "session.end",
-                    { session: p.oldSession, reason: "generation-switched" },
-                    { key: `${baseKey}-end-old` },
-                  );
+                  try {
+                    await niwa.call(
+                      "session.end",
+                      { session: p.oldSession, reason: "generation-switched" },
+                      { key: `${baseKey}-end-old` },
+                    );
+                  } catch {
+                    // Already-ended session cleanup is best-effort.
+                  }
                 }
                 result = {
                   session: started.session,

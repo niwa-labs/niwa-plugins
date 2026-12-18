@@ -4,6 +4,7 @@ import { allowedExternalChannels } from "./acl.ts";
 import type { SwarmActor } from "./acl.ts";
 import { canonicalDigest } from "./external.ts";
 import { enqueueWakeForMemberInTx } from "./commands.ts";
+import { reviveStoppedMemberInTx } from "./recovery.ts";
 import { sha256Hex } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
 import {
@@ -615,18 +616,32 @@ export function makePostInTx(params: {
 
   let finalRev = nextRev;
   if (mission.state === "running" && recipients.size > 0) {
-    for (const memberName of recipients.keys()) {
+    for (const [memberName, deliveryReason] of recipients) {
       const recipient = eligibleByName.get(memberName);
-      if (recipient === undefined || recipient.state !== "waiting") continue;
-      const woke = enqueueWakeForMemberInTx({
-        tx,
-        artifacts,
-        missionId,
-        member: recipient,
-        actorId: "handler:swarm/board",
-        now,
-      });
-      if (woke !== null) finalRev = woke.rev;
+      if (recipient === undefined) continue;
+      if (recipient.state === "waiting") {
+        const woke = enqueueWakeForMemberInTx({
+          tx,
+          artifacts,
+          missionId,
+          member: recipient,
+          actorId: "handler:swarm/board",
+          now,
+        });
+        if (woke !== null) finalRev = woke.rev;
+      } else if (recipient.state === "stopped" && !deliveryReason.startsWith("channel:")) {
+        const revived = reviveStoppedMemberInTx({
+          tx,
+          artifacts,
+          missionId,
+          member: recipient,
+          actor: { kind: "internal", principalId: "handler:swarm/board", badge: "system" },
+          key: `revive:${memberName}:g${recipient.gen + 1}:seq${seq}`,
+          now,
+          recoveryNote: `Revived by board ${deliveryReason} (#${seq}).`,
+        });
+        if (revived !== null) finalRev = revived.rev;
+      }
     }
   }
 

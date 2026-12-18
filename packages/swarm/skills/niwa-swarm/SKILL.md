@@ -23,7 +23,7 @@ Use **MCP for short calls** (listing, launching, status, snapshots, reading, pos
 | `swarm.add` | `swarm_add` | Add workers (`mission`, `key`, `expectedRev`, `name`, `brief`, `n?`/`tasks?`) |
 | `swarm.model` | `swarm_model` | Explicit settled-boundary model switch (`expectedRev`, `expectedGen`, `to`) |
 | `swarm.kill` | `swarm_kill` | Permanently retire a worker (`expectedRev`, `expectedGen`, `reason`) |
-| `swarm.pause` / `swarm.resume` | `swarm_pause` / `swarm_resume` | Freeze or resume mission dispatch (`expectedRev`, `reason`) |
+| `swarm.pause` / `swarm.resume` | `swarm_pause` / `swarm_resume` | Freeze dispatch or resume a paused or failed mission (`expectedRev`, `reason`, optional `coordinatorModel`), preserving board, plan, roster, and retained worktrees; mentioning a stopped worker revives it in its existing worktree |
 | `swarm.cancel` | `swarm_cancel` | Close mission lineage and run idempotent cleanup (`expectedRev`, `reason`) |
 | `swarm.command.get` | `swarm_command_get` | Inspect status/result of a submitted control command |
 
