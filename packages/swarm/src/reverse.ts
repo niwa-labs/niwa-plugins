@@ -77,7 +77,7 @@ export function buildReverseAlertBody(params: {
 }): string {
   const { memberName, requestId, question } = params;
   const lines: string[] = [
-    `@coordinator worker reverse request from @${memberName}`,
+    `@coordinator worker reverse request from \`@${memberName}\``,
     `requestId: ${requestId}`,
     `kind: ${question.kind}`,
     `title: ${boundedSafeText(question.title, FIELD_CAPS.title)}`,

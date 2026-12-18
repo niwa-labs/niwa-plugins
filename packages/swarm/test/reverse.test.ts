@@ -24,6 +24,7 @@ import {
   swarmInboxTable,
   swarmLaunch,
   swarmMembersTable,
+  parseBoardTokens,
   swarmProjectionTable,
   swarmRead,
   swarmReverseAnswer,
@@ -176,7 +177,7 @@ describe("Swarm worker session.reverse routing and coordinator answers", () => {
     });
     expect(body.length).toBeLessThanOrEqual(1200);
     expect(body).toContain("@coordinator");
-    expect(body).toContain("@alice");
+    expect(body).toContain("`@alice`");
     expect(body).toContain("requestId: req-abc123");
     expect(body).toContain("kind: permission");
     expect(body).not.toContain("@bob");
@@ -184,6 +185,14 @@ describe("Swarm worker session.reverse routing and coordinator answers", () => {
     expect(body).toContain("\uFF20bob");
     expect(body).toContain("allow_once=Allow \uFF20bob");
     expect(body).toContain("deny_once=Deny");
+    expect(
+      parseBoardTokens(
+        body,
+        new Set(["coordinator", "alice"]),
+        new Set(),
+        new Set(["main"]),
+      ).members,
+    ).toEqual(["coordinator"]);
   });
 
   test("alerts and wakes the coordinator once, neutralizes injected mentions, answers via coordinator, and dedups replay after restart", async () => {
@@ -223,7 +232,7 @@ describe("Swarm worker session.reverse routing and coordinator answers", () => {
       expect(alert.addresses.members).toEqual(["coordinator"]);
       expect(alert.recipientCount).toBe(1);
       expect(alert.body).toContain("@coordinator");
-      expect(alert.body).toContain("@alice");
+      expect(alert.body).toContain("`@alice`");
       expect(alert.body).toContain(`requestId: ${requestId}`);
       expect(alert.body).toContain("kind: permission");
       expect(alert.body).toContain("title: Read \uFF20bob secret? \uFF20all \uFF0377");
