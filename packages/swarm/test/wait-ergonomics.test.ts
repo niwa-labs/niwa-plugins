@@ -15,7 +15,7 @@ import {
   sessionEnd,
   sessionStart,
 } from "@niwa-labs/niwa/sessions/records";
-import { FAKE_HARNESS, baseStack, connect, connectAsOwner, createNiwa, fakeHarness, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import { FAKE_HARNESS, baseStack, connect, connectAsOwner, createNiwa, fakeHarness, openBoxes, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { z } from "zod";
 import {
   MAX_WAIT_TIMEOUT_MS,
@@ -181,7 +181,7 @@ describe("swarm.wait long CLI timeouts and mission attention/event wakeups", () 
       }
       return res;
     }) as typeof fake.control.start;
-    const stack = baseStack({ harnesses: [fake.binding] });
+    const stack = baseStack({ harnesses: [fake.binding], sandbox: openBoxes() });
     const host = createNiwa({ home: home.path, clock: testClock(START) });
     host.use(...stack.plugins);
     host.use(
@@ -357,7 +357,7 @@ describe("swarm.wait long CLI timeouts and mission attention/event wakeups", () 
   test("wakes on unexpected member SessionEnded, failed turns, watch.stuck, and monitor stall incidents, and enforces ACL revocation on wake", async () => {
     const home = await tempHome();
     const clock = testClock(START);
-    const stack = baseStack();
+    const stack = baseStack({ sandbox: openBoxes() });
     const host = createNiwa({ home: home.path, clock });
     host.use(...stack.plugins);
     host.use(watchRecordStub());
