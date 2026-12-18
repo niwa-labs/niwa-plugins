@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { providerWrote } from "@niwa-labs/niwa/core";
 import type { StoredRecord } from "@niwa-labs/niwa/core";
+import { RequestCreated } from "@niwa-labs/niwa/requests/records";
 import { SessionMarked, SessionStarted, SessionTurnStarted } from "@niwa-labs/niwa/sessions/records";
 import { RunFinished, RunPaused, RunPauseRequested, RunSuperseded } from "@niwa-labs/niwa/workflow/records";
 import type { PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
@@ -34,6 +35,10 @@ import {
   SwarmRollup,
   SwarmTelemetry,
 } from "./records.ts";
+import {
+  markReverseRequestResolvedInTx,
+  recordReverseAlertInTx,
+} from "./reverse.ts";
 
 /** Emit a compact `SwarmRollup` for Continuity anchor upsert and Studio overview (Section 3.5 & 3.8). */
 export function emitMissionRollupInTx(params: {
@@ -197,6 +202,16 @@ export class SwarmProjector {
           case "request.cancelled":
           case "request.expired":
             this.handleRequestOutcome(tx, rec.type, rec.data as Record<string, unknown>, at);
+            break;
+          case RequestCreated.name:
+            recordReverseAlertInTx({
+              tx,
+              artifacts: this.artifacts,
+              journal: this.api.journal?.(),
+              sessionIndex: this.sessionIndex,
+              rec,
+              at,
+            });
             break;
           case RunPaused.name: {
             // Interrupted session.start is explicitly non-repeatable. The workflow engine parks
@@ -1327,6 +1342,12 @@ export class SwarmProjector {
   ): void {
     const reqId = typeof data.id === "string" ? data.id : undefined;
     if (reqId === undefined) return;
+    markReverseRequestResolvedInTx(
+      tx,
+      reqId,
+      type === "request.answered" ? "answered" : type === "request.cancelled" ? "cancelled" : "expired",
+      at,
+    );
     const dec = tx
       .select()
       .from(swarmDecisionsTable)

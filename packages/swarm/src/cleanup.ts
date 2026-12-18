@@ -14,6 +14,7 @@ import {
   swarmGenerationsTable,
   swarmMembersTable,
   swarmMissionsTable,
+  swarmReverseRequestsTable,
   swarmWorkspacesTable,
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
@@ -130,6 +131,10 @@ export async function runMissionCleanup(params: {
       );
     }
     cancelPendingCommandsInTx(tx, missionId);
+    tx.update(swarmReverseRequestsTable)
+      .set({ state: "closed", resolved: now(), resolution: "mission-closed" })
+      .where(and(eq(swarmReverseRequestsTable.m, missionId), eq(swarmReverseRequestsTable.state, "open")))
+      .run();
   });
 
   const debt: string[] = [];
@@ -375,6 +380,11 @@ export async function runMissionCleanup(params: {
           inArray(swarmMembersTable.state, ["provisioning", "waiting", "queued", "working", "operation-wait", "blocked", "switching"]),
         ),
       )
+      .run();
+
+    tx.update(swarmReverseRequestsTable)
+      .set({ state: "closed", resolved: at, resolution: "mission-closed" })
+      .where(and(eq(swarmReverseRequestsTable.m, missionId), eq(swarmReverseRequestsTable.state, "open")))
       .run();
 
     const receiptArt = artifacts.storeTextInTx(tx, {

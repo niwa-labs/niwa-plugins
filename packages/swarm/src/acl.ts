@@ -77,6 +77,7 @@ export type SwarmVerb =
   | "work.report"
   | "build"
   | "decision"
+  | "reverse.answer"
   | "edit"
   | "capture"
   | "finish"
@@ -367,6 +368,8 @@ function isMemberRoleAllowed(role: MemberRole, verb: SwarmVerb): boolean {
     case "title":
     case "plan.patch":
     case "finish":
+      return role === "coordinator";
+    case "reverse.answer":
       return role === "coordinator";
     case "add":
     case "model":

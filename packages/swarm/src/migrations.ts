@@ -487,4 +487,27 @@ CREATE INDEX IF NOT EXISTS swarm_launch_keys_shutdown_idx ON swarm_launch_keys (
 CREATE INDEX IF NOT EXISTS swarm_launch_keys_state_idx ON swarm_launch_keys (state, m);
 `,
   },
+  {
+    version: 3,
+    name: "swarm_reverse_request_alert_tracking",
+    sql: `
+CREATE TABLE IF NOT EXISTS swarm_reverse_requests (
+  request    TEXT PRIMARY KEY,
+  m          TEXT NOT NULL REFERENCES swarm_missions(id) ON DELETE RESTRICT,
+  member     TEXT NOT NULL,
+  session    TEXT,
+  reverse_id TEXT,
+  kind       TEXT NOT NULL,
+  title      TEXT NOT NULL,
+  state      TEXT NOT NULL CHECK (state IN ('open', 'answered', 'cancelled', 'expired', 'closed')),
+  alert_seq  INTEGER,
+  created    INTEGER NOT NULL,
+  resolved   INTEGER,
+  resolution TEXT
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS swarm_reverse_requests_mission_state_idx
+  ON swarm_reverse_requests (m, state);
+`,
+  },
 ];

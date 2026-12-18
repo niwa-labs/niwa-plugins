@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { actionRef } from "@niwa-labs/niwa/core";
+import { AnswerSchema, actionRef } from "@niwa-labs/niwa/core";
 import { WorktreeCleanupPolicy } from "@niwa-labs/niwa/git/records";
 import {
   AckSchema,
@@ -607,6 +607,22 @@ export const swarmDecision = actionRef("swarm.decision", {
   }),
 });
 
+export const swarmReverseAnswer = actionRef("swarm.reverse.answer", {
+  description:
+    "Least-privilege coordinator/owner answer for one worker session.reverse request belonging to an active non-coordinator member of the same mission.",
+  input: z.strictObject({
+    mission: MissionIdSchema.optional(),
+    requestId: z.string().min(1).max(128),
+    answer: AnswerSchema,
+  }),
+  output: z.strictObject({
+    mission: MissionIdSchema,
+    requestId: z.string().min(1).max(128),
+    accepted: z.boolean(),
+    reason: z.enum(["cancelled", "expired"]).optional(),
+  }),
+});
+
 export const swarmEdit = actionRef("swarm.edit", {
   description: "Apply a 3A restricted file edit verified by active ownership claim fence and expected file digest.",
   input: z
@@ -954,6 +970,7 @@ export const SWARM_ACTION_REFS = [
   swarmWorkReport,
   swarmBuild,
   swarmDecision,
+  swarmReverseAnswer,
   swarmEdit,
   swarmCapture,
   swarmFinish,

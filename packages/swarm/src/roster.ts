@@ -215,6 +215,7 @@ const COORDINATOR_EXTRA_ACTIONS: readonly string[] = [
   "swarm.kill",
   "swarm.plan.patch",
   "swarm.build",
+  "swarm.reverse.answer",
   "swarm.land",
   "swarm.finish",
 ];

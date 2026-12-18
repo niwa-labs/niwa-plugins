@@ -34,9 +34,8 @@ export const SWARM_BASE_SYSTEM_RULES = [
 
 export const SWARM_COORDINATOR_ADDENDUM = [
   "Coordinator:",
-  "- Land or integrate work before killing a worker (kill deletes isolated workspaces); never use kill as a pause.",
-  "- Prefer `swarm.model` switches over kill+add when reassigning.",
-  "- Keep verification independent from authorship.",
+  "- `swarm.reverse.answer`: deny unnecessary out-of-workspace reads/permissions, answer spec/plan questions, tell spamming workers to stay inside owned paths; use `swarm.decision` only for genuine owner approval.",
+  "- Land/integrate work before kill; never use kill as a pause. Prefer `swarm.model` over kill+add. Keep verification independent from authorship.",
 ].join("\n");
 
 export const SWARM_COORDINATOR_SYSTEM_RULES = `${SWARM_BASE_SYSTEM_RULES}\n\n${SWARM_COORDINATOR_ADDENDUM}`;
@@ -49,7 +48,11 @@ function isSwarmActionList(actions: readonly string[] | undefined): boolean {
 }
 
 function hasCoordinatorAction(actions: readonly string[] | undefined): boolean {
-  return actions !== undefined && (actions.includes("swarm.add") || actions.includes("swarm.finish"));
+  return actions !== undefined && (
+    actions.includes("swarm.add") ||
+    actions.includes("swarm.finish") ||
+    actions.includes("swarm.reverse.answer")
+  );
 }
 
 /**

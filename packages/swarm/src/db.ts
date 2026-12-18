@@ -478,6 +478,27 @@ export const swarmDecisionsTable = sqliteTable(
   (t) => [primaryKey({ columns: [t.m, t.id] })],
 );
 
+export const swarmReverseRequestsTable = sqliteTable(
+  "swarm_reverse_requests",
+  {
+    request: text("request").primaryKey(),
+    m: text("m")
+      .notNull()
+      .references(() => swarmMissionsTable.id),
+    member: text("member").notNull(),
+    session: text("session"),
+    reverseId: text("reverse_id"),
+    kind: text("kind").notNull(),
+    title: text("title").notNull(),
+    state: text("state").notNull(),
+    alertSeq: integer("alert_seq"),
+    created: integer("created").notNull(),
+    resolved: integer("resolved"),
+    resolution: text("resolution"),
+  },
+  (t) => [index("swarm_reverse_requests_mission_state_idx").on(t.m, t.state)],
+);
+
 export const swarmCapturesTable = sqliteTable(
   "swarm_captures",
   {

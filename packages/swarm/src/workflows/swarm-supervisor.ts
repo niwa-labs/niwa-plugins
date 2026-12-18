@@ -109,6 +109,7 @@ export default workflow(
       "swarm.model",
       "swarm.kill",
       "swarm.build",
+      "swarm.reverse.answer",
       "swarm.land",
       "swarm.finish",
     ],
@@ -279,6 +280,7 @@ export default workflow(
                     "Read swarm.status and swarm.plan.get. Turn the goal into verifiable work in swarm.plan.patch.",
                     "Choose the smallest suitable team. Use swarm.add for workers and independent reviewers, with clear briefs, ownership and acceptance criteria.",
                     "Use swarm.post to coordinate and publish progress, results and blockers. Use swarm.decision for a required owner decision.",
+                    "Handle worker reverse requests with swarm.reverse.answer: deny unnecessary out-of-workspace permissions, answer spec/plan questions, keep workers inside owned paths, and use swarm.decision only when owner approval is truly required.",
                     "Verify deliverables, independent review and evidence. Call swarm.finish with the current planRev, concise owner-facing summary, summaryRef and evidence when the goal is satisfied.",
                     "When waiting for replies use swarm.wait and end your turn. The board wakes you on a mention.",
                   ] : [

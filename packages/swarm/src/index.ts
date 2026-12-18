@@ -58,6 +58,7 @@ import {
   swarmRead,
   swarmReel,
   swarmResume,
+  swarmReverseAnswer,
   swarmSnapshot,
   swarmStatus,
   swarmSteer,
@@ -154,6 +155,7 @@ import {
 } from "./mission-list.ts";
 import { runDeterministicMonitorTickInTx } from "./monitor.ts";
 import { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
+import { answerReverseRequest } from "./reverse.ts";
 import {
   SWARM_TYPES,
   SwarmBound,
@@ -2013,6 +2015,27 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 command: cmd.command,
                 request: null,
               };
+            });
+          },
+        }),
+
+        // 26b. swarm.reverse.answer (least-privilege coordinator/owner worker reverse routing)
+        action(swarmReverseAnswer, {
+          effect: "record",
+          recovery: "repeat",
+          async run(input, ctx) {
+            const { db, actor, missionId } = resolveAndAuthorize(ctx, "reverse.answer", {
+              mission: input.mission,
+            });
+            return answerReverseRequest({
+              api,
+              db,
+              actor,
+              missionId,
+              requestId: input.requestId,
+              answer: input.answer,
+              sessionIndex,
+              now: now(),
             });
           },
         }),
