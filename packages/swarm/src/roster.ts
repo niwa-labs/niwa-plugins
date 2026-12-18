@@ -90,9 +90,13 @@ export function resolveApprovedModel(
   catalog: readonly CatalogModel[] | undefined,
   requested: ModelSpec,
 ): ModelSpec {
-  const entry = (catalog ?? []).find(
+  const matches = (catalog ?? []).filter(
     (c) => c.harness === requested.harness && c.model === requested.model,
   );
+  const entry =
+    requested.sessionProfile !== undefined
+      ? (matches.find((c) => c.sessionProfile === requested.sessionProfile) ?? matches[0])
+      : matches[0];
   if (entry === undefined) {
     throw new SwarmDomainError({
       status: "invalid",

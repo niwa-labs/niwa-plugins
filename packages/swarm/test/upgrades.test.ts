@@ -106,6 +106,38 @@ describe("unified approved catalog gate", () => {
     ).toThrow(/not approved/);
   });
 
+  test("same harness and model can disambiguate multiple approved catalog profiles by sessionProfile", () => {
+    const dualCatalog: CatalogModel[] = [
+      entry({
+        harness: "ncode",
+        model: "big",
+        vendor: "acme",
+        sessionProfile: "build",
+        options: { ncode: { mode: "build" } },
+      }),
+      entry({
+        harness: "ncode",
+        model: "big",
+        vendor: "acme",
+        sessionProfile: "fast",
+        options: { ncode: { mode: "fast", ptc: true } },
+      }),
+    ];
+    expect(resolveApprovedModel(dualCatalog, { harness: "ncode", model: "big" }).sessionProfile).toBe("build");
+    expect(
+      resolveApprovedModel(dualCatalog, { harness: "ncode", model: "big", sessionProfile: "fast" }),
+    ).toEqual({
+      harness: "ncode",
+      model: "big",
+      sessionProfile: "fast",
+      vendor: "acme",
+      options: { ncode: { mode: "fast", ptc: true } },
+    });
+    expect(() =>
+      resolveApprovedModel(dualCatalog, { harness: "ncode", model: "big", sessionProfile: "unknown" }),
+    ).toThrow(/sessionProfile/);
+  });
+
   test("allowedModels policy matches bare model or harness:model", () => {
     expect(modelAllowedByPolicy(undefined, { harness: "pi", model: "small" })).toBe(true);
     expect(modelAllowedByPolicy(["pi:small"], { harness: "pi", model: "small" })).toBe(true);

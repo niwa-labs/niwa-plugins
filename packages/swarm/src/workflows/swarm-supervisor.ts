@@ -218,11 +218,13 @@ export default workflow(
                 }
 
                 // Idle-open persistent isolated session (prompt: "", context: "isolated", persistent: true)
-                // `session.start` forbids combining `profile` with `model` or `effort`; use `profile`
-                // whenever the catalog specifies one and no explicit effort override is requested.
+                // `session.start` forbids combining `profile` with `model`, `effort`, or harness option
+                // blocks; use `profile` only when the catalog specifies one without explicit effort or
+                // harness options.
                 // Boxed Swarm sessions default to `mode: "full"` when supported by the harness while
                 // keeping the host OS sandbox strictly active (never disabling `box`).
-                const useProfile = p.model.sessionProfile !== undefined && p.model.effort === undefined;
+                const hasOptions = p.model.options !== undefined && Object.keys(p.model.options).length > 0;
+                const useProfile = p.model.sessionProfile !== undefined && p.model.effort === undefined && !hasOptions;
                 const mode = await resolveStartMode(p.model, `${baseKey}-mode`);
                 const started = (await niwa.call(
                   "session.start",
