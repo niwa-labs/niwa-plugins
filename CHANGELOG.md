@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.2 — 2026-12-18
+
+- Upgrade `@niwa-labs/niwa-swarm` coordination and surfaces: route worker
+  `session.reverse` requests to mission coordinators via `swarm.reverse.answer`,
+  inject Swarm operating rules via a Swarm-only `SESSION_ENVIRONMENT_CONTEXT`
+  provider, expose mission `run`, active member `session` links, compact
+  `badge` labels, elapsed time, and live worker progress/calls on
+  `swarm.missions`, and align `EvidenceEntrySchema.note` (1000 characters) and
+  derived view strings with input limits.
+- Harden `@niwa-labs/niwa-swarm` execution and projection: auto-wake waiting
+  members with coalesced wakes on qualifying board posts, track host operation
+  IDs and `session.turn-started` in `SwarmProjector`, enable sandboxed `full`
+  mode for supported harnesses without mixing `sessionProfile` and option
+  blocks on `session.start`, and recover evicted zero-turn worker sessions
+  while codifying isolated-branch git review rules.
+- Fix `@niwa-labs/niwa-continuity` source capture, canonical Git root scoping,
+  subagent-to-ancestor workstream stitching, and durable observer self-session
+  identities across restarts; add structured observer distillation (`fact`,
+  `artifact`, `condition`) with configurable `observerEffort`, event-driven
+  lifecycle synchronization, and deterministic and hybrid timeline suites.
+- Harden `@niwa-labs/niwa-dev` admission to fall back cleanly when
+  `swarm.preflight` fails and forward `title`/`badge` goals to `swarm.launch`,
+  and fix `@niwa-labs/niwa-triage` diagnoses screens to query `triage.list`
+  instead of calling `triage.get` with session or run IDs.
+- Require `@niwa-labs/niwa` `^0.10.8` across all sixteen workspace plugins.
+
 ## 0.7.1 — 2026-12-17
 
 - Update `niwa-swarm` and `niwa-dev` companion skills (and `dev.start`

@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-forge",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "GitLab and GitHub pull request, pipeline, and review plugin for Niwa",
   "license": "MIT",
   "type": "module",
@@ -35,7 +35,7 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@niwa-labs/niwa": "^0.10.6",
+    "@niwa-labs/niwa": "^0.10.8",
     "drizzle-orm": "^0.45.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -49,7 +49,7 @@
     }
   },
   "devDependencies": {
-    "@niwa-labs/niwa": "^0.10.6",
+    "@niwa-labs/niwa": "^0.10.8",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "drizzle-orm": "^0.45.4",
