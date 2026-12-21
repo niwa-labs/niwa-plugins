@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
 import {
   SessionEnded,
   SessionMcpStatus,
@@ -149,8 +148,8 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
           host.db.client
             .select()
             .from(swarmGenerationsTable)
-            .where(and(eq(swarmGenerationsTable.m, mission.id), eq(swarmGenerationsTable.status, "bound")))
-            .all().length >= 1,
+            .all()
+            .filter((g) => g.m === mission.id && g.status === "bound").length >= 1,
         45_000,
         "Coordinator did not bind via real supervisor",
       );
@@ -171,29 +170,26 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
           host.db.client
             .select()
             .from(swarmGenerationsTable)
-            .where(and(eq(swarmGenerationsTable.m, mission.id), eq(swarmGenerationsTable.status, "bound")))
-            .all().length >= 4,
+            .all()
+            .filter((g) => g.m === mission.id && g.status === "bound").length >= 4,
         60_000,
         "Workers did not bind via real supervisor",
       );
 
-      const getGen = (name: string) => {
-        const m = host.db.client
+      const getMember = (name: string) =>
+        host.db.client
           .select()
           .from(swarmMembersTable)
-          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, name)))
-          .get()!;
+          .all()
+          .find((m) => m.m === mission.id && m.name === name);
+
+      const getGen = (name: string) => {
+        const m = getMember(name)!;
         return host.db.client
           .select()
           .from(swarmGenerationsTable)
-          .where(
-            and(
-              eq(swarmGenerationsTable.m, mission.id),
-              eq(swarmGenerationsTable.member, m.id),
-              eq(swarmGenerationsTable.isCurrent, 1),
-            ),
-          )
-          .get()!;
+          .all()
+          .find((g) => g.m === mission.id && g.member === m.id && g.isCurrent === 1)!;
       };
 
       const mcpGen = getGen("chaos-mcp");
@@ -223,21 +219,9 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
 
       await eventually(
         () => {
-          const mcpM = host.db.client
-            .select()
-            .from(swarmMembersTable)
-            .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-mcp")))
-            .get();
-          const turnM = host.db.client
-            .select()
-            .from(swarmMembersTable)
-            .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-turn")))
-            .get();
-          const stopM = host.db.client
-            .select()
-            .from(swarmMembersTable)
-            .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-stop")))
-            .get();
+          const mcpM = getMember("chaos-mcp");
+          const turnM = getMember("chaos-turn");
+          const stopM = getMember("chaos-stop");
           return (
             mcpM?.state === "blocked" &&
             turnM?.state === "blocked" &&
@@ -280,11 +264,7 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
         key: "owner-mention-chaos-stop",
         body: "@chaos-stop resume please when ready",
       });
-      const stopAfterMention = host.db.client
-        .select()
-        .from(swarmMembersTable)
-        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-stop")))
-        .get()!;
+      const stopAfterMention = getMember("chaos-stop")!;
       expect(stopAfterMention.state).toBe("stopped");
       expect(stopAfterMention.stoppedByUser).toBe(1);
       expect(stopAfterMention.gen).toBe(1);
@@ -295,14 +275,13 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
       const stopIncidents = host.db.client
         .select()
         .from(swarmIncidentsTable)
-        .where(
-          and(
-            eq(swarmIncidentsTable.m, mission.id),
-            eq(swarmIncidentsTable.kind, "unanswered-mention"),
-          ),
-        )
         .all()
-        .filter((i) => i.key.includes(":chaos-stop:"));
+        .filter(
+          (i) =>
+            i.m === mission.id &&
+            i.kind === "unanswered-mention" &&
+            i.key.includes(":chaos-stop:"),
+        );
       expect(stopIncidents).toHaveLength(0);
 
       // Explicit owner resume clears stoppedByUser, provisions gen 2 via real supervisor, and delivers the queued mention!
@@ -326,11 +305,7 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
 
       await eventually(
         () => {
-          const m = host.db.client
-            .select()
-            .from(swarmMembersTable)
-            .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-stop")))
-            .get();
+          const m = getMember("chaos-stop");
           return (
             m?.gen === 2 &&
             m.stoppedByUser === 0 &&
@@ -353,19 +328,23 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
         "Revived worker gen 2 did not receive queued mention after owner resume",
       );
 
-      const mcpAfter = host.db.client
-        .select()
-        .from(swarmMembersTable)
-        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-mcp")))
-        .get()!;
+      const mcpAfter = getMember("chaos-mcp")!;
       expect(mcpAfter.reason).toContain("mcp-failed:failed");
 
-      const turnAfter = host.db.client
-        .select()
-        .from(swarmMembersTable)
-        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-turn")))
-        .get()!;
+      const turnAfter = getMember("chaos-turn")!;
       expect(turnAfter.reason).toContain("zero-token");
+
+      // Failure alert persists even if session.read is unavailable on a session/host
+      await eventually(
+        () =>
+          host.db.client
+            .select()
+            .from(swarmIncidentsTable)
+            .all()
+            .some((i) => i.m === mission.id && i.kind === "worker-turn-failure"),
+        15_000,
+        "worker-turn-failure incident did not persist",
+      );
 
       const finalSt = await owner.call(swarmStatus, { mission: mission.id });
       await owner.call(swarmCancel, {

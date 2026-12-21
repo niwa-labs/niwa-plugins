@@ -404,6 +404,60 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
     expect(evidenceArts.length).toBeGreaterThanOrEqual(3);
   });
 
+  test("worker failure alert and artifact still persist when session.read is unavailable", async () => {
+    const home = await tempHome();
+    homes.push(home);
+    const repo = initGitRepo(join(home.path, "repo"));
+    const host = createNiwa({ home: home.path });
+    hosts.push(host);
+    host.use(
+      plugin("decl-no-read", (api) => {
+        api.declare(SessionTurnSettled);
+      }),
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({ id: pin.id, rev: pin.rev, label: "repo", local: repo, base: "main" }),
+      }),
+    );
+    await host.serve();
+
+    const { mission } = await host.call(swarmLaunch, {
+      rootPin: { id: "repo", rev: 1 },
+      profile: "standard",
+      goal: "Alert persists without session.read",
+      key: "launch-no-read",
+    });
+    await host.call(swarmAdd, { mission, key: "add-nr1", name: "nr1", brief: "Work" });
+    bindMemberSession(host, mission, "coordinator", "fake coord-nr", "waiting");
+    bindMemberSession(host, mission, "nr1", "fake nr1-sess", "working");
+
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake nr1-sess"),
+      operation: "op-nr1",
+      result: { status: "ended", how: "failed", failure: { kind: "provider" }, diagnostic: "boom" },
+    });
+
+    await eventually(
+      () =>
+        host.db.client
+          .select()
+          .from(swarmPostsTable)
+          .where(and(eq(swarmPostsTable.m, mission), eq(swarmPostsTable.kind, "alert")))
+          .all()
+          .some((a) => a.inlineBody?.includes("[worker-failure]") && a.inlineBody?.includes("failure.kind=provider")),
+      10_000,
+      "Worker failure alert did not persist without session.read",
+    );
+    expect(
+      host.db.client
+        .select()
+        .from(swarmArtifactsTable)
+        .where(and(eq(swarmArtifactsTable.m, mission), eq(swarmArtifactsTable.purpose, "evidence")))
+        .all().length,
+    ).toBeGreaterThanOrEqual(1);
+  });
+
   test("session.mcp-status immediately blocks mcp-failed:<status> for failed/needs-auth Swarm MCP, dedupes repeats, ignores other MCPs, and resolves on reconnect", async () => {
     const home = await tempHome();
     homes.push(home);
