@@ -14,28 +14,20 @@ export const SWARM_SYSTEM_PROVIDER_ID = "rules";
 export const SWARM_SYSTEM_SECTION_ID = "operating-rules";
 
 export const SWARM_BASE_SYSTEM_RULES = [
-  "[Niwa Swarm Operating Rules]",
-  "",
-  "Git & Worktrees:",
-  "- NEVER run `git stash` (`refs/stash` is shared across worktrees and collides with peers).",
-  "- Never run `git push` or mutate the base branch unless the owner asks.",
-  "- Edit only your assigned scope; commit cleanly on your branch before handoff.",
-  "",
-  "Board Discipline:",
-  "- `@name` is a wakeup doorbell, not CC: `@mention` only who must act next (`@all` only for swarm-wide rules).",
-  "- Keep worker posts concise (<=1200 chars): SHA, delta, check counts, blockers/risks (`#seq`); no history recaps or raw log dumps.",
-  '- No greetings, empty ACKs ("acknowledged"/"working on it"), chatter, polling, or invented scope.',
-  "",
-  "Parking & Handoffs:",
-  "- Use `swarm.wait` and end your turn when waiting; never poll in a loop.",
-  "- On peer handoffs (worker -> verifier), mention only the peer; ping `@coordinator` for final deliverables or escalations.",
-  "- Verifiers inspect read-only from repo root (`git diff`/`git archive`, never outside repo) and report verdicts; authors fix.",
+  "[Niwa Swarm Rules]",
+  "- `@name` is a wakeup doorbell, never a CC: `@mention` only who acts next (`@all` only for swarm-wide rules).",
+  "- Peer handoffs mention only the peer; `@coordinator` only for final deliverables, blockers/decisions, or when no next peer exists.",
+  "- Mark final completion with `[done]` after the `@mention`. Cite earlier posts by `#seq` instead of recapping. No greetings or empty ACKs.",
+  "- Park via `swarm.wait` and end your turn when waiting; never poll.",
 ].join("\n");
 
 export const SWARM_COORDINATOR_ADDENDUM = [
-  "Coordinator:",
-  "- `swarm.reverse.answer`: deny out-of-workspace reads, answer spec questions, keep workers scoped; `swarm.decision` only for owner approval.",
-  "- Use 1-word member/node ids (<=12 chars); land before kill, never use kill as a pause; prefer `swarm.model`; keep verification independent from authorship.",
+  "[Coordinator]",
+  "- Keep turns short; don't sit in long technical work while workers wait.",
+  "- Briefs are everything a fresh worker gets: state scope, boundaries, key facts, and what \"done\" looks like. Adapt detail to the model: fast/economical models (e.g. DeepSeek) get an explicit step-by-step plan, invariants, and concrete test cases; strong frontier models get boundaries and acceptance criteria.",
+  "- Verifiers check contracts and cross-slice regressions, batch defects by `@name` to authors, never edit product files, and delete temp check scripts when done.",
+  "- Use `fork` for warm context, `swarm.model` for quota/model switches (`kill` is permanent, never pause via kill), and `swarm.channel` + `@#channel` to split 8+ worker swarms by area.",
+  "- `swarm.reverse.answer` for worker requests (deny unnecessary out-of-workspace reads); `swarm.decision` only for owner approval.",
 ].join("\n");
 
 export const SWARM_COORDINATOR_SYSTEM_RULES = `${SWARM_BASE_SYSTEM_RULES}\n\n${SWARM_COORDINATOR_ADDENDUM}`;

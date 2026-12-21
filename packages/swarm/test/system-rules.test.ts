@@ -176,25 +176,32 @@ describe("Swarm SESSION_ENVIRONMENT_CONTEXT provider", () => {
     expect(section.tier).toBe("constant");
     expect(section.text).toBe(SWARM_BASE_SYSTEM_RULES);
 
-    // Compact length budget (~800-1400 chars, well under 8_192)
-    expect(section.text.length).toBeGreaterThanOrEqual(800);
-    expect(section.text.length).toBeLessThanOrEqual(1400);
+    // Thin decorator budget: stripped environment bans and artificial 1200-char cap
+    expect(section.text.length).toBeLessThanOrEqual(600);
 
-    // Key operating rules
-    expect(section.text).toContain("git stash");
-    expect(section.text).toContain("refs/stash");
-    expect(section.text).toContain("git push");
-    expect(section.text).toContain("@mention");
+    // Essential Swarm mechanics
+    expect(section.text).toContain("[Niwa Swarm Rules]");
     expect(section.text).toContain("wakeup doorbell");
+    expect(section.text).toContain("@mention");
+    expect(section.text).toContain("@coordinator");
+    expect(section.text).toContain("[done]");
     expect(section.text).toContain("#seq");
     expect(section.text).toContain("empty ACKs");
     expect(section.text).toContain("swarm.wait");
-    expect(section.text).toContain("git diff");
-    expect(section.text).toContain("git archive");
+    expect(section.text).toContain("never poll");
+
+    // Must NOT repeat environment-owned bans or artificial post-length caps
+    expect(section.text).not.toContain("git stash");
+    expect(section.text).not.toContain("refs/stash");
+    expect(section.text).not.toContain("git push");
+    expect(section.text).not.toContain("base branch");
+    expect(section.text).not.toContain("git diff");
+    expect(section.text).not.toContain("git archive");
+    expect(section.text).not.toContain("1200");
 
     // Must not include coordinator addendum
     expect(section.text).not.toContain(SWARM_COORDINATOR_ADDENDUM);
-    expect(section.text).not.toContain("never use kill as a pause");
+    expect(section.text).not.toContain("never pause via kill");
   });
 
   test("includes coordinator addendum when swarm.add or swarm.finish is allowed", async () => {
@@ -219,13 +226,23 @@ describe("Swarm SESSION_ENVIRONMENT_CONTEXT provider", () => {
       expect(section.fallbackToTurn).toBe(true);
       expect(section.tier).toBe("constant");
       expect(section.text).toBe(SWARM_COORDINATOR_SYSTEM_RULES);
-      expect(section.text.length).toBeGreaterThanOrEqual(800);
       expect(section.text.length).toBeLessThanOrEqual(1400);
-      expect(section.text).toContain("git stash");
       expect(section.text).toContain(SWARM_COORDINATOR_ADDENDUM);
-      expect(section.text).toContain("never use kill as a pause");
+      expect(section.text).toContain("Keep turns short");
+      expect(section.text).toContain("DeepSeek");
+      expect(section.text).toContain("frontier models");
+      expect(section.text).toContain("never edit product files");
+      expect(section.text).toContain("fork");
       expect(section.text).toContain("swarm.model");
-      expect(section.text).toContain("independent from authorship");
+      expect(section.text).toContain("never pause via kill");
+      expect(section.text).toContain("swarm.channel");
+      expect(section.text).toContain("@#channel");
+      expect(section.text).toContain("swarm.reverse.answer");
+      expect(section.text).toContain("out-of-workspace");
+      expect(section.text).toContain("swarm.decision");
+      expect(section.text).not.toContain("git stash");
+      expect(section.text).not.toContain("git push");
+      expect(section.text).not.toContain("1200");
     }
   });
 
@@ -275,7 +292,7 @@ describe("Swarm SESSION_ENVIRONMENT_CONTEXT provider", () => {
       });
       expect(nativeHarness.launches).toHaveLength(1);
       expect(nativeHarness.launches[0]!.systemAppend).toBeUndefined();
-      expect(nativeHarness.launches[0]!.startPrompt).not.toContain("Niwa Swarm Operating Rules");
+      expect(nativeHarness.launches[0]!.startPrompt).not.toContain("Niwa Swarm Rules");
 
       // 2. Launch an isolated-branches Swarm mission with coordinator, worker, verifier, and turn-only fallback worker.
       const launched = await host.call(swarmLaunch, {
@@ -329,18 +346,18 @@ describe("Swarm SESSION_ENVIRONMENT_CONTEXT provider", () => {
       expect(verifierLaunch).toBeDefined();
       expect(fallbackLaunch).toBeDefined();
 
-      // Coordinator gets base + coordinator addendum via native systemAppend.
+      // Coordinator gets base + coordinator addendum via native systemAppend without duplicating rules in kickoff.
       expect(coordLaunch!.systemAppend).toBe(SWARM_COORDINATOR_SYSTEM_RULES);
-      expect(coordLaunch!.messages[0]).toContain("never git push or git stash");
+      expect(coordLaunch!.messages[0]).not.toContain("[Niwa Swarm Rules]");
       expect(coordLaunch!.messages[0]).not.toContain("[Niwa Swarm Operating Rules]");
 
-      // Worker & verifier get base rules only via native systemAppend, plus git stash belt-and-suspenders in memberPrompt.
+      // Worker & verifier get base rules only via native systemAppend without duplicating rules in kickoff.
       expect(workerLaunch!.systemAppend).toBe(SWARM_BASE_SYSTEM_RULES);
-      expect(workerLaunch!.messages[0]).toContain("NEVER run `git stash`");
+      expect(workerLaunch!.messages[0]).not.toContain("[Niwa Swarm Rules]");
       expect(workerLaunch!.messages[0]).not.toContain("[Niwa Swarm Operating Rules]");
 
       expect(verifierLaunch!.systemAppend).toBe(SWARM_BASE_SYSTEM_RULES);
-      expect(verifierLaunch!.messages[0]).toContain("never run `git stash`");
+      expect(verifierLaunch!.messages[0]).not.toContain("[Niwa Swarm Rules]");
       expect(verifierLaunch!.messages[0]).not.toContain("[Niwa Swarm Operating Rules]");
 
       // Harness without native systemAppend falls back cleanly to turnContext on the first turn.
