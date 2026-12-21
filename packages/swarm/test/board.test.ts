@@ -834,4 +834,43 @@ describe("Swarm board untrusted previews and post recipients", () => {
     }
   });
 
+  test("safe internal-journal swarm actions declare world: niwa and destructive: false", () => {
+    const registered = new Map<string, { effect: string; world?: string; destructive?: boolean }>();
+    const fakeApi = {
+      db: { migrate: () => undefined, open: false },
+      action(act: { name: string; effect: string; world?: string; destructive?: boolean }) {
+        registered.set(act.name, act);
+      },
+      declare: () => undefined,
+      offer: () => undefined,
+      service: () => undefined,
+      summarize: () => undefined,
+    };
+    swarm({ registerBuiltinWorkflow: false, autoStartSupervisor: false }).setup(fakeApi as never);
+
+    for (const name of [
+      "swarm.title",
+      "swarm.channel",
+      "swarm.post",
+      "swarm.plan.patch",
+      "swarm.work.report",
+      "swarm.decision",
+      "swarm.reverse.answer",
+      "swarm.capture",
+      "swarm.bind",
+      "swarm.bind-session",
+      "swarm.drain",
+      "swarm.ack",
+      "swarm.checkpoint",
+      "swarm.tick",
+    ]) {
+      expect(registered.get(name)).toMatchObject({
+        effect: "record",
+        world: "niwa",
+        destructive: false,
+      });
+    }
+    expect(registered.get("swarm.kill")).toMatchObject({ destructive: true });
+    expect(registered.get("swarm.cancel")).toMatchObject({ destructive: true });
+  });
 });

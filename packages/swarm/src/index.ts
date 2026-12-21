@@ -2692,6 +2692,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 12. swarm.title
         action(swarmTitle, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat-with-key",
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "title", { mission: input.mission });
@@ -2876,6 +2878,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 18. swarm.channel
         action(swarmChannel, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat-with-key",
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "channel", { mission: input.mission });
@@ -2895,6 +2899,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 19. swarm.post
         action(swarmPost, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat-with-key",
           run(input, ctx) {
             const channel = input.channel ?? "main";
@@ -3041,6 +3047,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 23. swarm.plan.patch
         action(swarmPlanPatch, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat-with-key",
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "plan.patch", {
@@ -3067,6 +3075,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 24. swarm.work.report
         action(swarmWorkReport, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat-with-key",
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "work.report", {
@@ -3197,6 +3207,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 26. swarm.decision
         action(swarmDecision, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat-with-key",
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "decision", {
@@ -3293,6 +3305,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 26b. swarm.reverse.answer (least-privilege coordinator/owner worker reverse routing)
         action(swarmReverseAnswer, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat",
           async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "reverse.answer", {
@@ -3335,6 +3349,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 28. swarm.capture
         action(swarmCapture, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat-with-key",
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "capture", {
@@ -4044,6 +4060,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 40. swarm.bind
         action(swarmBind, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat",
           run(input, ctx) {
             const caller = callerRun(ctx.caller);
@@ -4123,6 +4141,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
 
         action(swarmBindSession, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat",
           run(input, ctx) {
             const { db, actor } = resolveAndAuthorize(ctx, "bind-session", { mission: input.mission });
@@ -4525,6 +4545,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 41. swarm.drain
         action(swarmDrain, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat",
           run(input, ctx) {
             const { db, missionId } = resolveAndAuthorize(ctx, "drain", { mission: input.mission });
@@ -4610,6 +4632,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 42. swarm.ack
         action(swarmAck, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat",
           async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "ack", { mission: input.mission });
@@ -4936,6 +4960,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 43. swarm.checkpoint
         action(swarmCheckpoint, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat",
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "checkpoint", {
@@ -5023,6 +5049,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         // 44. swarm.tick
         action(swarmTick, {
           effect: "record",
+          world: "niwa",
+          destructive: false,
           recovery: "repeat",
           async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "tick", {
