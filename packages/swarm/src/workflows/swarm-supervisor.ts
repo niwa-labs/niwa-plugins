@@ -97,6 +97,7 @@ export default workflow(
       "swarm.post",
       "swarm.wait",
       "swarm.thread",
+      "swarm.channel",
       "swarm.models",
       "swarm.plan.get",
       "swarm.plan.patch",
@@ -148,6 +149,112 @@ export default workflow(
       }
     };
 
+    const loadWarmContext = async (
+      bundleRef: string | null | undefined,
+      key: string,
+    ): Promise<string> => {
+      if (!bundleRef) return "";
+      try {
+        const chunk = (await niwa.call(
+          "swarm.artifact.read",
+          { mission, ref: bundleRef, maxBytes: 24 * 1024 },
+          { key },
+        )) as { text?: string; nextOffset?: number };
+        if (typeof chunk.text !== "string" || chunk.text.trim().length === 0) return "";
+        let parsed: Record<string, unknown> | undefined;
+        try {
+          const raw = JSON.parse(chunk.text) as unknown;
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+            parsed = raw as Record<string, unknown>;
+          }
+        } catch {
+          // Plain-text or truncated payload fallback below.
+        }
+        if (!parsed) {
+          return `[Warm Context Handoff] ref=${bundleRef}\n${chunk.text.slice(0, 2000).trim()}`;
+        }
+
+        const lines: string[] = [];
+        const srcMember = typeof parsed.sourceMember === "string" ? parsed.sourceMember : "unknown";
+        const srcGen = typeof parsed.sourceGeneration === "number" ? ` g${parsed.sourceGeneration}` : "";
+        const srcRole = typeof parsed.sourceRole === "string" ? ` (${parsed.sourceRole})` : "";
+        const srcModelObj = parsed.sourceModel as { harness?: unknown; model?: unknown } | undefined;
+        const srcModel =
+          srcModelObj && typeof srcModelObj.harness === "string" && typeof srcModelObj.model === "string"
+            ? ` model=${srcModelObj.harness}/${srcModelObj.model}`
+            : "";
+        const mode = parsed.forFork === true ? "fork" : "model-switch";
+        lines.push(`[Warm Context Handoff] (${mode}) from @${srcMember}${srcGen}${srcRole}${srcModel} ref=${bundleRef}`);
+
+        const ownedPaths = Array.isArray(parsed.ownedPaths)
+          ? parsed.ownedPaths.filter((x): x is string => typeof x === "string")
+          : [];
+        if (ownedPaths.length > 0) {
+          lines.push(`Owned paths: ${ownedPaths.slice(0, 16).join(", ")}`);
+        }
+
+        const assignedNodes = Array.isArray(parsed.assignedNodes)
+          ? (parsed.assignedNodes as Array<{ id?: string; title?: string; state?: string }>)
+          : [];
+        if (assignedNodes.length > 0) {
+          lines.push(
+            `Assigned nodes: ${assignedNodes
+              .slice(0, 12)
+              .map((n) => `${n.id ?? "?"} [${n.state ?? "?"}] ${(n.title ?? "").slice(0, 80)}`)
+              .join("; ")}`,
+          );
+        }
+
+        const workSummary = Array.isArray(parsed.workSummary)
+          ? (parsed.workSummary as Array<{ id?: string; state?: string; owner?: string | null }>)
+          : [];
+        if (workSummary.length > 0) {
+          lines.push(
+            `Work state: ${workSummary
+              .slice(0, 12)
+              .map((n) => `${n.id ?? "?"}=${n.state ?? "?"}${n.owner ? `(@${n.owner})` : ""}`)
+              .join(", ")}`,
+          );
+        }
+
+        const decisions = Array.isArray(parsed.decisions)
+          ? (parsed.decisions as Array<{ id?: string; state?: string; question?: string; answer?: string }>)
+          : [];
+        if (decisions.length > 0) {
+          lines.push(
+            `Decisions: ${decisions
+              .slice(0, 8)
+              .map(
+                (d) =>
+                  `${d.id ?? "?"} [${d.state ?? "?"}] ${(d.question ?? "").slice(0, 80)}${
+                    d.answer ? ` -> ${d.answer.slice(0, 60)}` : ""
+                  }`,
+              )
+              .join("; ")}`,
+          );
+        }
+
+        const history = Array.isArray(parsed.visibleHistory)
+          ? (parsed.visibleHistory as Array<{ seq?: number; channel?: string; author?: string; preview?: string }>)
+          : [];
+        if (history.length > 0) {
+          lines.push("Recent board posts:");
+          for (const h of history.slice(-12)) {
+            const ch = h.channel && h.channel !== "main" ? `#${h.channel} ` : "";
+            const preview = (h.preview ?? "").replace(/\s+/g, " ").slice(0, 140);
+            lines.push(`- #${h.seq ?? "?"} ${ch}${h.author ?? "?"}: ${preview}`);
+          }
+        }
+
+        if (chunk.nextOffset !== undefined) {
+          lines.push(`(truncated; use swarm.artifact.read ref=${bundleRef} offset=${chunk.nextOffset})`);
+        }
+        return lines.join("\n").slice(0, 4000);
+      } catch {
+        return "";
+      }
+    };
+
     for (let iter = 0; ; iter += 1) {
       const batch = (await niwa.call(
         "swarm.drain",
@@ -161,6 +268,7 @@ export default workflow(
           batch.commands.map((cmd) => async () => {
             const baseKey = `cmd-${cmd.id}-f${cmd.fence}`;
             let unboundSession: string | undefined;
+            let alreadyAcked = false;
             try {
               let result: Record<string, unknown> = {};
 
@@ -178,6 +286,7 @@ export default workflow(
                   oldSession?: string;
                   oldSessionReason?: string;
                   recovered?: boolean;
+                  bundleRef?: string | null;
                   cwd?: string;
                   visibleActions?: string[];
                   holder?: string;
@@ -259,54 +368,16 @@ export default workflow(
                 }, { key: `${baseKey}-bind-session` });
                 unboundSession = undefined;
 
-                const isBranchMission = p.workspaceMode === "branch" || p.missionWorkspaceMode === "branch";
-                const branchRules =
-                  !isBranchMission
-                    ? []
-                    : p.role === "coordinator"
-                      ? [
-                          "Isolated-branch workflow: each worker edits in a dedicated local Git worktree branch and must make a local git commit (never git push or git stash) before review; verifiers inspect submitted branches from this root checkout via git diff, git show, or git archive without reading outside the repository.",
-                        ]
-                      : p.role === "verifier"
-                        ? [
-                            "Isolated-branch review rule: inspect worker commits strictly inside this repository using `git diff <base>..<commit>`, `git show <commit>`, or `git archive <commit>` (into a temporary directory inside the repo if needed, and remove it afterward), and never run `git stash`. Do not probe paths outside the repository such as `~/.niwa/worktrees/*`; workers commit locally on their branches before submitting for review.",
-                          ]
-                        : p.workspaceMode === "branch"
-                          ? [
-                              "Isolated-branch commit rule: you work in a dedicated local Git worktree branch. NEVER run `git stash` (`refs/stash` is shared across all worktrees). Before submitting for review or posting final results, create a local `git commit` on your branch (NEVER `git push` or publish) so verifiers can inspect your commit from the root checkout, and report your branch name, commit SHA, base commit, and diff digest.",
-                            ]
-                          : [];
-
+                const warmContext = await loadWarmContext(p.bundleRef, `${baseKey}-bundle`);
+                const recoveryNote = p.recovered
+                  ? p.role === "coordinator"
+                    ? "RECOVERY MODE: Resumed from checkpoint. Check swarm.status, swarm.plan.get, and swarm.read before acting; mention stopped workers to revive them."
+                    : "RECOVERY MODE: Resumed in the same workspace. Check git status/log and swarm.read before acting; do not redo committed work."
+                  : "";
                 const memberPrompt = [
                   `[Niwa Swarm] mission=${mission} member=@${p.memberName} role=${p.role}${cwd ? ` cwd=${cwd}` : ""}`,
-                  ...(p.role === "coordinator"
-                    ? p.recovered
-                      ? [
-                          "RECOVERY MODE: This mission was resumed from an earlier checkpoint. Do NOT restart from scratch or duplicate existing workers or branches.",
-                          "First read swarm.status, swarm.plan.get, and swarm.read to inspect accepted nodes, board history, and surviving stopped workers with retained worktrees.",
-                          "Mention any stopped worker (@name) via swarm.post to automatically revive them in their existing worktree; add new workers only if genuinely needed.",
-                          "Handle worker reverse requests with swarm.reverse.answer, verify deliverables and independent review, and call swarm.finish when all required goals are satisfied.",
-                          "When waiting for replies use swarm.wait and end your turn. The board wakes you on a mention.",
-                        ]
-                      : [
-                          "You are the mission coordinator. Start now. Do not wait for the owner to join or select a team.",
-                          "Read swarm.status and swarm.plan.get. Turn the goal into verifiable work in swarm.plan.patch.",
-                          "Choose the smallest suitable team. Use swarm.add for workers and independent reviewers, with clear briefs, ownership and acceptance criteria.",
-                          "Use swarm.post to coordinate and publish progress, results and blockers. Use swarm.decision for a required owner decision.",
-                          "Handle worker reverse requests with swarm.reverse.answer: deny unnecessary out-of-workspace permissions, answer spec/plan questions, keep workers inside owned paths, and use swarm.decision only when owner approval is truly required.",
-                          "Verify deliverables, independent review and evidence. Call swarm.finish with the current planRev, concise owner-facing summary, summaryRef and evidence when the goal is satisfied.",
-                          "When waiting for replies use swarm.wait and end your turn. The board wakes you on a mention.",
-                        ]
-                    : [
-                        ...(p.recovered
-                          ? [
-                              "RECOVERY MODE: Your previous session stopped and you are continuing in the same workspace. Inspect git status / git log and read swarm.read before acting; do not redo already committed or accepted work.",
-                            ]
-                          : []),
-                        `Use Niwa MCP \`swarm.post\` (mission="${mission}", unique key, body starting with "@coordinator") to report progress, blockers, and final results (branch name, commit SHA, checks run).`,
-                        "Read board updates via swarm.read and park via swarm.wait if waiting on others.",
-                      ]),
-                  ...branchRules,
+                  ...(recoveryNote ? [recoveryNote] : []),
+                  ...(warmContext ? ["", warmContext] : []),
                   "",
                   p.briefText,
                 ].join("\n");
@@ -395,11 +466,14 @@ export default workflow(
                 result = { request: created.id };
               } else if (cmd.kind === "switch-model") {
                 const p = cmd.payload as {
+                  memberName?: string;
+                  toGen?: number;
                   oldSession?: string;
                   to: ModelSpecPayload;
                   startKey: string;
                   cwd?: string;
                   visibleActions?: string[];
+                  bundleRef?: string | null;
                 };
                 const useProfile = p.to.sessionProfile !== undefined && p.to.effort === undefined;
                 const mode = await resolveStartMode(p.to, `${baseKey}-mode`);
@@ -441,21 +515,62 @@ export default workflow(
                   ...(started.ref ? { ref: started.ref } : {}),
                   ...(started.mark ? { mark: started.mark } : {}),
                 };
+                // Acknowledge BEFORE submitting the warm-context handoff turn so
+                // `commitGenerationSwitchInTx` binds the new session to `toGen` first.
+                await niwa.call(
+                  "swarm.ack",
+                  {
+                    mission,
+                    epoch,
+                    id: cmd.id,
+                    fence: cmd.fence,
+                    status: "acknowledged",
+                    result,
+                  },
+                  { key: `${baseKey}-ack` },
+                );
+                alreadyAcked = true;
+                if (p.bundleRef) {
+                  try {
+                    const warmContext = await loadWarmContext(p.bundleRef, `${baseKey}-bundle`);
+                    if (warmContext) {
+                      const handoffMessage = [
+                        `[Niwa Swarm] mission=${mission}${p.memberName ? ` member=@${p.memberName}` : ""}${p.toGen ? ` gen=${p.toGen}` : ""} model-switch complete.`,
+                        "",
+                        warmContext,
+                      ].join("\n");
+                      await niwa.call(
+                        "session.turn-submit",
+                        {
+                          session: started.session,
+                          operation: `${cmd.operationKey}:handoff`,
+                          message: handoffMessage,
+                        },
+                        { key: `${baseKey}-handoff-submit` },
+                      );
+                    }
+                  } catch {
+                    // Best-effort warm-context delivery must not fail an already-committed generation switch.
+                  }
+                }
               }
 
-              await niwa.call(
-                "swarm.ack",
-                {
-                  mission,
-                  epoch,
-                  id: cmd.id,
-                  fence: cmd.fence,
-                  status: "acknowledged",
-                  result,
-                },
-                { key: `${baseKey}-ack` },
-              );
+              if (!alreadyAcked) {
+                await niwa.call(
+                  "swarm.ack",
+                  {
+                    mission,
+                    epoch,
+                    id: cmd.id,
+                    fence: cmd.fence,
+                    status: "acknowledged",
+                    result,
+                  },
+                  { key: `${baseKey}-ack` },
+                );
+              }
             } catch (err) {
+              if (alreadyAcked) return;
               let message = err instanceof Error ? err.message : String(err);
               if (unboundSession) {
                 try {

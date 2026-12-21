@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { WorktreeCleanupPolicy } from "@niwa-labs/niwa/git/records";
 import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import type { SwarmActor } from "./acl.ts";
@@ -26,7 +26,9 @@ import type {
 } from "./contracts.ts";
 import {
   swarmChannelsTable,
+  swarmCommandsTable,
   swarmCursorsTable,
+  swarmDecisionsTable,
   swarmGenerationsTable,
   swarmGroupsTable,
   swarmMembersTable,
@@ -867,9 +869,26 @@ export function requestModelSwitchInTx(params: {
       });
     }
   }
+  // Check idempotent retry BEFORE rejecting member.state === "switching".
+  const existingCmd = tx
+    .select({
+      kind: swarmCommandsTable.kind,
+      payloadJson: swarmCommandsTable.payloadJson,
+    })
+    .from(swarmCommandsTable)
+    .where(
+      and(
+        eq(swarmCommandsTable.m, missionId),
+        eq(swarmCommandsTable.actor, actor.principalId),
+        eq(swarmCommandsTable.key, key),
+      ),
+    )
+    .get();
+
   // Reject switches while unresolved operations exist (including operation-wait / queued)
   const state = member.state as MemberState;
-  if (state === "killed" || state === "retiring" || state === "switching") {
+  const isRetry = existingCmd?.kind === "switch-model";
+  if (!isRetry && (state === "killed" || state === "retiring" || state === "switching")) {
     throw new SwarmDomainError({
       status: "conflict",
       code: "member-not-switchable",
@@ -877,7 +896,7 @@ export function requestModelSwitchInTx(params: {
       currentRev: mission.rev,
     });
   }
-  if (state === "operation-wait" || state === "queued") {
+  if (!isRetry && (state === "operation-wait" || state === "queued")) {
     throw new SwarmDomainError({
       status: "blocked",
       code: "operation-unresolved",
@@ -890,7 +909,7 @@ export function requestModelSwitchInTx(params: {
 
   const isSelfWorking =
     actor.kind === "member" && actor.memberName === member.name && state === "working";
-  if (state === "working" && !isSelfWorking) {
+  if (!isRetry && state === "working" && !isSelfWorking) {
     throw new SwarmDomainError({
       status: "conflict",
       code: "member-busy",
@@ -921,6 +940,35 @@ export function requestModelSwitchInTx(params: {
   const nextGen = member.gen + 1;
   const nextStartKey = `${missionId}:${member.id}:g${nextGen}`;
 
+  // Reuse existing bundleRef on idempotent retry so canonicalDigest matches cleanly.
+  let bundleRef: string | null = null;
+  let deferredUntilIdle = isSelfWorking;
+  if (existingCmd !== undefined) {
+    try {
+      const prevPayload = JSON.parse(existingCmd.payloadJson) as {
+        bundleRef?: unknown;
+        deferredUntilIdle?: unknown;
+      };
+      if (typeof prevPayload.bundleRef === "string") bundleRef = prevPayload.bundleRef;
+      if (typeof prevPayload.deferredUntilIdle === "boolean") {
+        deferredUntilIdle = prevPayload.deferredUntilIdle;
+      }
+    } catch {
+      // Fall through to build a bundle if historical payload is unreadable.
+    }
+  } else {
+    bundleRef = buildSanitizedHandoffBundleInTx({
+      tx,
+      artifacts,
+      missionId,
+      member,
+      ownerPrincipal: actor.principalId,
+      rootId: mission.rootId,
+      now,
+      forFork: false,
+    }).ref;
+  }
+
   const cmd = enqueueCommandInTx({
     tx,
     artifacts,
@@ -944,7 +992,8 @@ export function requestModelSwitchInTx(params: {
       visibleActions: visibleActionsForRole(member.role as MemberRole),
       to,
       allowLossy: allowLossy === true,
-      deferredUntilIdle: isSelfWorking,
+      deferredUntilIdle,
+      bundleRef,
     },
     now,
     sections: ["roster"],
@@ -1139,50 +1188,121 @@ export function buildSanitizedHandoffBundleInTx(params: {
   forFork: boolean;
 }): { ref: string; digest: string } {
   const { tx, artifacts, missionId, member, ownerPrincipal, rootId, now, forFork } = params;
+  const maxBundleBytes = 18 * 1024;
   const recentPosts = tx
     .select()
     .from(swarmPostsTable)
     .where(eq(swarmPostsTable.m, missionId))
-    .orderBy(asc(swarmPostsTable.seq))
+    .orderBy(desc(swarmPostsTable.seq))
+    .limit(24)
     .all()
-    .slice(-32)
+    .reverse()
     .map((p) => ({
       seq: p.seq,
       channel: p.channel,
       author: p.author,
       kind: p.kind,
-      preview: p.preview,
+      preview: p.preview.slice(0, 160),
       bodyRef: p.bodyRef,
     }));
 
-  const assignedNodes = tx
+  const allNodes = tx
     .select()
     .from(swarmNodesTable)
-    .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.owner, member.name)))
+    .where(eq(swarmNodesTable.m, missionId))
     .all()
-    .filter((n) => n.kind !== "coordination")
-    .map((n) => ({ id: n.id, title: n.title, state: n.state, digest: n.digest }));
+    .filter((n) => n.kind !== "coordination");
+
+  const assignedNodes = allNodes
+    .filter((n) => n.owner === member.name)
+    .slice(0, 16)
+    .map((n) => ({ id: n.id, title: n.title.slice(0, 120), state: n.state, digest: n.digest }));
+
+  const workSummary = allNodes
+    .slice(0, 16)
+    .map((n) => ({
+      id: n.id,
+      title: n.title.slice(0, 100),
+      state: n.state,
+      owner: n.owner,
+      required: n.required === 1,
+    }));
+
+  const decisions = tx
+    .select({
+      id: swarmDecisionsTable.id,
+      state: swarmDecisionsTable.state,
+      question: swarmDecisionsTable.question,
+      answerJson: swarmDecisionsTable.answerJson,
+    })
+    .from(swarmDecisionsTable)
+    .where(eq(swarmDecisionsTable.m, missionId))
+    .orderBy(desc(swarmDecisionsTable.created))
+    .limit(12)
+    .all()
+    .reverse()
+    .map((d) => ({
+      id: d.id,
+      state: d.state,
+      question: d.question.slice(0, 180),
+      ...(d.answerJson ? { answer: d.answerJson.slice(0, 120) } : {}),
+    }));
+
+  let sourceModel: { harness: string; model: string; effort?: string } | undefined;
+  try {
+    const parsedModel = JSON.parse(member.model) as Partial<ModelSpec>;
+    if (typeof parsedModel.harness === "string" && typeof parsedModel.model === "string") {
+      sourceModel = {
+        harness: parsedModel.harness,
+        model: parsedModel.model,
+        ...(typeof parsedModel.effort === "string" ? { effort: parsedModel.effort } : {}),
+      };
+    }
+  } catch {
+    // Omit malformed historical model spec
+  }
 
   const policy = JSON.parse(member.policy) as { ownedPaths?: string[] };
   const payload = {
     v: 1,
     mission: missionId,
     sourceMember: member.name,
+    sourceRole: member.role,
+    sourceState: member.state,
+    ...(sourceModel ? { sourceModel } : {}),
     sourceGeneration: member.gen,
     forFork,
     // Fork NEVER transfers ownership claims or write rights (Section 3.5 step 4)
-    ownedPaths: forFork ? [] : (policy.ownedPaths ?? []),
+    ownedPaths: forFork ? [] : (policy.ownedPaths ?? []).slice(0, 32),
     assignedNodes: forFork ? [] : assignedNodes,
+    workSummary,
+    decisions,
     visibleHistory: recentPosts,
     createdAt: now,
   };
+
+  // Guarantee bundle fits inside a single 24 KiB artifact chunk read.
+  const encoder = new TextEncoder();
+  let text = JSON.stringify(payload, null, 2);
+  while (encoder.encode(text).byteLength > maxBundleBytes && payload.visibleHistory.length > 0) {
+    payload.visibleHistory.shift();
+    text = JSON.stringify(payload, null, 2);
+  }
+  while (encoder.encode(text).byteLength > maxBundleBytes && payload.decisions.length > 0) {
+    payload.decisions.shift();
+    text = JSON.stringify(payload, null, 2);
+  }
+  while (encoder.encode(text).byteLength > maxBundleBytes && payload.workSummary.length > 0) {
+    payload.workSummary.pop();
+    text = JSON.stringify(payload, null, 2);
+  }
 
   return artifacts.storeTextInTx(tx, {
     mission: missionId,
     owner: ownerPrincipal,
     rootId,
     purpose: "handoff",
-    text: JSON.stringify(payload, null, 2),
+    text,
     mime: "application/json",
     now,
   });

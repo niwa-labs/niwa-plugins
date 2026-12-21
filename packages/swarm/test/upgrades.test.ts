@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
+import { SessionRefSchema, SessionTurnSettled } from "@niwa-labs/niwa/sessions/records";
 import { workflowList } from "@niwa-labs/niwa/workflow/records";
 import {
   baseStack,
@@ -29,9 +30,15 @@ import {
   swarm,
   swarmAdd,
   swarmCommandsTable,
+  swarmDecision,
+  swarmGenerationsTable,
   swarmLaunch,
+  swarmMembersTable,
   swarmModel,
   swarmModels,
+  swarmPlanGet,
+  swarmPlanPatch,
+  swarmPost,
   swarmPreflight,
   swarmStatus,
 } from "../src/index.ts";
@@ -546,20 +553,275 @@ describe("swarm.launch / add / model / models with the approved catalog and budg
       const workerPrompt = fake.control.sent.find((s) => s.includes("member=@impl")) ?? "";
       const verifierPrompt = fake.control.sent.find((s) => s.includes("member=@review")) ?? "";
 
-      expect(coordPrompt).toContain("Isolated-branch workflow");
-      expect(coordPrompt).toContain("never git push");
+      expect(coordPrompt).toContain(`[Niwa Swarm] mission=${launched.mission} member=@coordinator role=coordinator`);
+      expect(coordPrompt).toContain("Ship isolated branch changes with local verification");
+      expect(coordPrompt).not.toContain("Isolated-branch");
+      expect(coordPrompt).not.toContain("You are the mission coordinator");
+      expect(coordPrompt).not.toContain('body starting with "@coordinator"');
 
-      expect(workerPrompt).toContain("Isolated-branch commit rule");
-      expect(workerPrompt).toContain("local `git commit`");
-      expect(workerPrompt).toContain("NEVER `git push`");
+      expect(workerPrompt).toContain(`[Niwa Swarm] mission=${launched.mission} member=@impl role=worker`);
+      expect(workerPrompt).toContain("Implement parser change");
+      expect(workerPrompt).not.toContain("Isolated-branch");
+      expect(workerPrompt).not.toContain('body starting with "@coordinator"');
 
-      expect(verifierPrompt).toContain("Isolated-branch review rule");
-      expect(verifierPrompt).toContain("git diff <base>..<commit>");
-      expect(verifierPrompt).toContain("git archive <commit>");
-      expect(verifierPrompt).toContain("Do not probe paths outside the repository");
+      expect(verifierPrompt).toContain(`[Niwa Swarm] mission=${launched.mission} member=@review role=verifier`);
+      expect(verifierPrompt).toContain("Review parser change");
+      expect(verifierPrompt).not.toContain("Isolated-branch");
+      expect(verifierPrompt).not.toContain('body starting with "@coordinator"');
     } finally {
       await host.close();
       await home.cleanup();
     }
   }, 120_000);
+
+  test("fork and switch-model deliver bounded warm-context bundles via supervisor artifact reads", async () => {
+    const home = await tempHome();
+    const repo = join(home.path, "repo-warm");
+    mkdirSync(repo, { recursive: true });
+    const runGit = (args: string[]) => {
+      const proc = Bun.spawnSync(["git", ...args], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test Author",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test Author",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+    };
+    runGit(["init", "-b", "main"]);
+    writeFileSync(join(repo, "README.md"), "hello\n");
+    runGit(["add", "README.md"]);
+    runGit(["commit", "-m", "Initial commit"]);
+
+    const host = createNiwa({ home: home.path });
+    const stack = baseStack();
+    const fake = fakeHarness({ id: "fake" });
+    const fakeB = fakeHarness({ id: "fake-b" });
+    const origSend = fake.control.send.bind(fake.control);
+    const origSendB = fakeB.control.send.bind(fakeB.control);
+    let switchBoundBeforeDelivery = false;
+    fakeB.control.send = async (id, message) => {
+      if (message.includes("member=@src gen=2 model-switch complete.")) {
+        const gen2 = host.db.client
+          .select()
+          .from(swarmGenerationsTable)
+          .all()
+          .find((g) => g.gen === 2 && g.isCurrent === 1);
+        switchBoundBeforeDelivery = gen2?.status === "bound" && gen2.session !== null;
+      }
+      return origSendB(id, message);
+    };
+    fake.control.send = origSend;
+    const catalog: CatalogModel[] = [
+      entry({ harness: "fake", model: "default" }),
+      entry({ harness: "fake-b", model: "default" }),
+    ];
+
+    host.use(
+      ...stack.plugins.filter((p) => p.name !== "sessions"),
+      sessions({
+        harnesses: [fake.binding, fakeB.binding],
+        sandbox: openBoxes(),
+        niwaMcp: { command: "echo", args: [] },
+      }),
+      git({ cleanup: false }),
+      swarm({
+        catalog,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "warm-repo",
+          local: repo,
+          base: "main",
+        }),
+      }),
+      workflow({ scheduledPrompts: false }),
+    );
+    await host.serve();
+    try {
+      await eventually(async () => {
+        const { items } = await host.call(workflowList, {});
+        return items.some((i) => i.builtin?.plugin === "swarm");
+      }, 45_000);
+
+      const launched = await host.call(swarmLaunch, {
+        rootPin: { id: "root_warm", rev: 1 },
+        profile: "standard",
+        goal: "Verify warm handoff bundles",
+        autoStartCoordinator: true,
+        key: "launch-warm",
+      });
+      const settleMember = async (memberName: string) => {
+        await eventually(() => {
+          const cmd = host.db.client
+            .select()
+            .from(swarmCommandsTable)
+            .where(
+              and(
+                eq(swarmCommandsTable.m, launched.mission),
+                eq(swarmCommandsTable.member, memberName),
+                eq(swarmCommandsTable.kind, "provision"),
+              ),
+            )
+            .get();
+          return cmd?.state === "acknowledged";
+        }, 45_000);
+        const member = host.db.client
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, launched.mission), eq(swarmMembersTable.name, memberName)))
+          .get()!;
+        const gen = host.db.client
+          .select()
+          .from(swarmGenerationsTable)
+          .where(
+            and(
+              eq(swarmGenerationsTable.m, launched.mission),
+              eq(swarmGenerationsTable.member, member.id),
+              eq(swarmGenerationsTable.isCurrent, 1),
+            ),
+          )
+          .get()!;
+        if (member.state !== "waiting" && gen.session) {
+          await host.emit(SessionTurnSettled, {
+            session: SessionRefSchema.parse(gen.session),
+            operation: `op-settle-${memberName}-g${gen.gen}`,
+            result: { status: "completed", value: { done: true } },
+          });
+        }
+        await eventually(() => {
+          const m = host.db.client
+            .select()
+            .from(swarmMembersTable)
+            .where(and(eq(swarmMembersTable.m, launched.mission), eq(swarmMembersTable.name, memberName)))
+            .get();
+          return m?.state === "waiting";
+        }, 45_000);
+      };
+
+      const plan0 = await host.call(swarmPlanGet, { mission: launched.mission });
+      await host.call(swarmPlanPatch, {
+        mission: launched.mission,
+        key: "plan-warm",
+        baseRev: plan0.planRev,
+        reason: "Add node for warm handoff check",
+        ops: [
+          {
+            op: "phase",
+            id: "p1",
+            title: "Phase 1",
+            ordinal: 1,
+          },
+          {
+            op: "thread",
+            id: "t1",
+            phase: "p1",
+            ordinal: 1,
+            title: "Thread 1",
+            goal: "Build parser",
+          },
+          {
+            op: "addNode",
+            id: "node-parser",
+            thread: "t1",
+            title: "Build warm parser",
+            required: true,
+          },
+        ],
+      });
+      await host.call(swarmDecision, {
+        mission: launched.mission,
+        key: "dec-warm",
+        question: "Keep strict JSON schema?",
+        choices: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      });
+      await host.call(swarmPost, {
+        mission: launched.mission,
+        key: "post-warm",
+        body: "Context checkpoint ready for fork and switch-model",
+      });
+
+      await host.call(swarmAdd, {
+        mission: launched.mission,
+        key: "add-src",
+        name: "src",
+        brief: "Original worker brief",
+        ownedPaths: ["src/"],
+        model: { harness: "fake", model: "default" },
+      });
+
+      await settleMember("src");
+
+      // Fork from settled `src` -> must deliver `[Warm Context Handoff] (fork)` without inheriting ownedPaths.
+      await host.call(swarmAdd, {
+        mission: launched.mission,
+        key: "add-fork",
+        name: "forked",
+        fork: "src",
+        brief: "Continue in forked branch",
+        model: { harness: "fake", model: "default" },
+      });
+
+      await settleMember("forked");
+
+      const forkPrompt = fake.control.sent.find((s) => s.includes("member=@forked")) ?? "";
+      expect(forkPrompt).toContain("[Warm Context Handoff] (fork) from @src g1 (worker) model=fake/default");
+      expect(forkPrompt).toContain("node-parser=");
+      expect(forkPrompt).toContain("Keep strict JSON schema?");
+      expect(forkPrompt).toContain("Context checkpoint ready for fork and switch-model");
+      expect(forkPrompt).not.toContain("Owned paths:");
+      expect(forkPrompt).toContain("Continue in forked branch");
+
+      // Idempotent switch-model retry with the same key reuses bundleRef cleanly.
+      const stBeforeSwitch = await host.call(swarmStatus, { mission: launched.mission });
+      const swReq = {
+        mission: launched.mission,
+        key: "sw-warm-1",
+        expectedRev: stBeforeSwitch.rev,
+        member: "src",
+        expectedGen: 1,
+        to: { harness: "fake-b", model: "default" },
+      };
+      const sw1 = await host.call(swarmModel, swReq);
+      const sw2 = await host.call(swarmModel, swReq);
+      expect(sw2.command).toBe(sw1.command);
+
+      await eventually(() => {
+        const sent = fakeB.control.sent.some(
+          (s) => s.includes("member=@src gen=2 model-switch complete.") && s.includes("[Warm Context Handoff] (model-switch)"),
+        );
+        const gen2 = host.db.client
+          .select()
+          .from(swarmGenerationsTable)
+          .where(
+            and(
+              eq(swarmGenerationsTable.m, launched.mission),
+              eq(swarmGenerationsTable.gen, 2),
+              eq(swarmGenerationsTable.isCurrent, 1),
+            ),
+          )
+          .get();
+        return sent && gen2?.status === "bound";
+      }, 45_000);
+
+      const switchPrompts = fakeB.control.sent.filter((s) => s.includes("member=@src gen=2 model-switch complete."));
+      expect(switchPrompts).toHaveLength(1);
+      expect(switchBoundBeforeDelivery).toBe(true);
+      expect(switchPrompts[0]).toContain("[Warm Context Handoff] (model-switch) from @src g1 (worker) model=fake/default");
+      expect(switchPrompts[0]).toContain("Owned paths: src");
+      expect(switchPrompts[0]).toContain("Keep strict JSON schema?");
+      expect(switchPrompts[0]).toContain("Context checkpoint ready for fork and switch-model");
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  }, 150_000);
 });

@@ -27,6 +27,7 @@ const WORKER_VISIBLE_ACTIONS: readonly string[] = [
   "swarm.post",
   "swarm.wait",
   "swarm.thread",
+  "swarm.channel",
   "swarm.models",
   "swarm.plan.get",
   "swarm.work.report",

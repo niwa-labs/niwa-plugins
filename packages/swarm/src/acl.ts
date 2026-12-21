@@ -286,8 +286,14 @@ export function authorizeVerb(
     throw new SwarmDeniedError("internal-only", "Access denied");
   }
 
-  // Supervisor has ONLY internal actions
+  // Supervisor has ONLY internal actions (plus mission-scoped handoff artifact reads)
   if (actor.kind === "supervisor") {
+    if (verb === "artifact.read") {
+      if (opts.mission !== undefined && opts.mission !== actor.mission) {
+        throw new SwarmDeniedError("supervisor-mission-mismatch", "Access denied");
+      }
+      return actor.mission;
+    }
     throw new SwarmDeniedError("supervisor-denied", "Access denied");
   }
 

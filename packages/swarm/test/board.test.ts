@@ -19,6 +19,7 @@ import {
   swarmStatus,
   swarmWait,
 } from "../src/index.ts";
+import { visibleActionsForRole } from "../src/recovery.ts";
 
 const START = 1_800_000_000_000;
 
@@ -181,6 +182,87 @@ describe("Swarm board parser, channels, cursors, and member end-turn wait", () =
           member: "bob",
         }),
       ).rejects.toThrow(/archived/);
+    } finally {
+      await ctx.host.close();
+      await ctx.home.cleanup();
+    }
+  });
+
+  test("swarm.channel is visible to all roles and enforces ACLs for bound workers and coordinator", async () => {
+    for (const role of ["coordinator", "worker", "verifier"] as const) {
+      expect(visibleActionsForRole(role)).toContain("swarm.channel");
+    }
+
+    const ctx = await setupMission();
+    try {
+      await ctx.host.call(swarmAdd, {
+        mission: ctx.mission,
+        key: "add-w1",
+        name: "alice",
+        brief: "Work on backend",
+      });
+      await ctx.host.call(swarmAdd, {
+        mission: ctx.mission,
+        key: "add-w2",
+        name: "bob",
+        brief: "Work on frontend",
+      });
+
+      const bindMember = (name: string, mark: string, session: string) => {
+        const row = ctx.host.db.client
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, ctx.mission), eq(swarmMembersTable.name, name)))
+          .get()!;
+        ctx.host.db.client
+          .update(swarmGenerationsTable)
+          .set({ mark, session, status: "bound" })
+          .where(eq(swarmGenerationsTable.member, row.id))
+          .run();
+      };
+      bindMember("alice", "mark-alice-ch", "s-alice-ch");
+      bindMember("bob", "mark-bob-ch", "s-bob-ch");
+
+      const aliceClient = await openMemberClient(ctx.host, ctx.home.path, "mark-alice-ch");
+      const bobClient = await openMemberClient(ctx.host, ctx.home.path, "mark-bob-ch");
+      try {
+        const created = await aliceClient.call(swarmChannel, {
+          op: "create",
+          name: "backend",
+        });
+        expect(created.channel?.name).toBe("backend");
+
+        const listed = await bobClient.call(swarmChannel, { op: "list" });
+        expect(listed.items?.map((c) => c.name)).toContain("backend");
+
+        await bobClient.call(swarmChannel, { op: "subscribe", name: "backend" });
+
+        // Worker cannot subscribe another member or archive a channel.
+        await expect(
+          aliceClient.call(swarmChannel, { op: "subscribe", name: "backend", member: "bob" }),
+        ).rejects.toThrow(/own subscriptions/);
+        await expect(
+          aliceClient.call(swarmChannel, { op: "archive", name: "backend" }),
+        ).rejects.toThrow(/coordinator/);
+
+        const ping = await aliceClient.call(swarmPost, {
+          key: "ch-ping",
+          channel: "main",
+          body: "@#backend API contract ready",
+        });
+        expect(ping.recipientCount).toBe(1);
+
+        await bobClient.call(swarmChannel, { op: "unsubscribe", name: "backend" });
+        const afterUnsub = await aliceClient.call(swarmPost, {
+          key: "ch-ping-2",
+          channel: "main",
+          body: "@#backend Follow-up",
+        });
+        expect(afterUnsub.recipientCount).toBe(0);
+      } finally {
+        await aliceClient.close();
+        await bobClient.close();
+      }
     } finally {
       await ctx.host.close();
       await ctx.home.cleanup();

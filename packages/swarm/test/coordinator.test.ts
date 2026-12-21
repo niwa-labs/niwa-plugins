@@ -140,9 +140,11 @@ describe("Swarm coordinator bootstrap", () => {
     expect(fake.control.starts).toBe(1);
     expect(fake.control.started).toEqual([""]);
     expect(fake.control.sent).toHaveLength(1);
-    expect(fake.control.sent[0]).toContain("You are the mission coordinator");
+    expect(fake.control.sent[0]).toContain(`[Niwa Swarm] mission=${a.mission} member=@coordinator role=coordinator`);
     expect(fake.control.sent[0]).toContain(launch.goal);
     expect(fake.control.sent[0]).not.toContain('body starting with "@coordinator"');
+    expect(fake.control.sent[0]).not.toContain("You are the mission coordinator");
+    expect(fake.control.sent[0]).not.toContain("Isolated-branch");
     await eventually(async () => (await host.records.read()).some((e) => e.type === "session.turn.settled"), 15_000);
     const events = await host.records.read();
     const bound = events.findIndex((e) => e.type === "swarm.generation-bound");
