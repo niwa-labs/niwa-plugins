@@ -16,7 +16,7 @@
     "dev:unlink": "bun scripts/dev-link.ts unlink"
   },
   "devDependencies": {
-    "@niwa-labs/niwa": "^0.10.8",
+    "@niwa-labs/niwa": "^0.10.9",
     "@types/bun": "^1.4.4",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

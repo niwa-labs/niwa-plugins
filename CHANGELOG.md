@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.7.3 — 2026-12-21
+
+- Upgrade `@niwa-labs/niwa-swarm` landing, review, and mission safety: add
+  real host Git landing (fast-forward or strictly path-disjoint three-way
+  merge) with pinned target branches, durable write-ahead land intents and
+  fenced `swarm.land-exec` recovery, triple-dot merge-base scope checks on
+  submit/accept/land, HEAD-bound commit digests, and host-verified
+  clean-rebase waiver chains across `build`, `survey`, and `artifact`
+  mission kinds.
+- Harden `@niwa-labs/niwa-swarm` execution, forensics, and isolation: add
+  fenced `swarm.provision-session` worktree verification and `PrefixCacheGate`
+  with defensive `session.fork` and sanitized warm-context handoff fallbacks,
+  read-only tool/sandbox controls for verifier, monitor, narrator, and audit
+  roles, turn forensics with private-text/secret redaction, wake circuit
+  breakers, sticky user-stop and blocked-member flags, owner worker resume,
+  and explicit `world: "niwa"` / `destructive: false` annotations on
+  non-destructive record actions.
+- Fix `@niwa-labs/niwa-swarm` monitor, recovery, and reporting: allow
+  `swarm.resume` on failed missions with coordinator-loss auto-pause, fix
+  in-place monitor incident reconciliation, flip-flop suppression, silent
+  stall and whole-swarm-idle detection, and `mcp-failed`/channel PK and
+  idempotency conflicts; wire `swarm.channel`, slim model-aware operating
+  rules, rank primary lanes by active work state, floor credited rounds,
+  and tighten mission progress attribution and badge fallbacks.
+- Harden `@niwa-labs/niwa-triage` diagnostics: replace global asker hijacking
+  with a session-bound diagnostic proxy that starts idle and fails closed on
+  unsupported harnesses, enforce strict call budgets (counting invalid
+  dispatches) and normalized repeat rejection, and harden control-tag
+  escaping.
+- Upgrade `@niwa-labs/niwa-watch` monitoring and Cockpit refresh: detect
+  cycles, reverse waits, and child stalls, preserve parent silence flags
+  through downtime, bubble orphan stalls to the nearest live ancestor, prune
+  ended parent links, and refresh Cockpit on reverse question events.
+- Clean up goal/badge sanitization in `@niwa-labs/niwa-dev` (matching
+  `swarm.launch` bounds and short-title preservation) and extend the real
+  `cass` indexing test timeout in `@niwa-labs/niwa-cass` to 20s.
+- Require `@niwa-labs/niwa` `^0.10.9` across all sixteen workspace plugins.
+
 ## 0.7.2 — 2026-12-18
 
 - Upgrade `@niwa-labs/niwa-swarm` coordination and surfaces: route worker

@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa-delegate",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Delegated policy decisions plugin for Niwa",
   "license": "MIT",
   "type": "module",
@@ -34,7 +34,7 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@niwa-labs/niwa": "^0.10.8",
+    "@niwa-labs/niwa": "^0.10.9",
     "drizzle-orm": "^0.45.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -48,7 +48,7 @@
     }
   },
   "devDependencies": {
-    "@niwa-labs/niwa": "^0.10.8",
+    "@niwa-labs/niwa": "^0.10.9",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "drizzle-orm": "^0.45.4",

@@ -6,7 +6,7 @@ actions, journal records and, where applicable, Cockpit module. The package
 guides describe who can call each action and which records a workflow can read
 or wait for.
 
-Version 0.7.2 is the current release. The [changelog](CHANGELOG.md) lists every
+Version 0.7.3 is the current release. The [changelog](CHANGELOG.md) lists every
 version from the first.
 
 | Package | What it adds |
