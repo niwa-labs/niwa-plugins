@@ -883,6 +883,8 @@ export const swarmProvisionSession = actionRef("swarm.provision-session", {
     epoch: z.number().int().positive(),
     id: z.string().min(1).max(128),
     fence: z.number().int().positive(),
+    treeId: z.string().min(1).max(256).optional(),
+    cwd: z.string().min(1).max(4096).optional(),
   }),
   output: z.strictObject({
     mode: z.enum(["native", "replayed"]),

@@ -65,7 +65,7 @@ const SWARM_COMMAND_KINDS = [
   "finish",
 ] as const;
 
-type SwarmCommandKind = (typeof SWARM_COMMAND_KINDS)[number];
+export type SwarmCommandKind = (typeof SWARM_COMMAND_KINDS)[number];
 
 const SWARM_COMMAND_KIND_RECORD: Record<SwarmCommandKind, true> = {
   provision: true,
@@ -389,7 +389,13 @@ export default workflow(
                   try {
                     const forkRes = (await niwa.call(
                       "swarm.provision-session",
-                      { mission, epoch, id: cmd.id, fence: cmd.fence },
+                      {
+                        mission,
+                        epoch,
+                        id: cmd.id,
+                        fence: cmd.fence,
+                        ...(treeId ? { treeId, cwd } : cwd ? { cwd } : {}),
+                      },
                       { key: `${baseKey}-fork` },
                     )) as {
                       mode: "native" | "replayed";

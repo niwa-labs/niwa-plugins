@@ -8,8 +8,10 @@ import { action, actionRef } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import { createNiwa, testClock } from "@niwa-labs/niwa/testing";
 import { z } from "zod";
+import { WorktreeCreated, WorktreeId, WorktreePinned } from "@niwa-labs/niwa/git/records";
 import { reportWorkInTx } from "../src/graph.ts";
 import { SWARM_ACTION_REFS } from "../src/actions.ts";
+import type { SwarmCommandKind as SupervisorCommandKind } from "../src/workflows/swarm-supervisor.ts";
 import {
   PREFIX_CACHE_GATE_TIMEOUT_MS,
   PrefixCacheGate,
@@ -151,6 +153,14 @@ async function makeTestHost(repoDir: string, opts?: { missionKind?: "build" | "s
 
 describe("SwarmCommandKind exhaustiveness and supervisor parity", () => {
   test("supervisor stays standalone and covers every SWARM_COMMAND_KINDS with exhaustive never guard", () => {
+    // Bidirectional compile-time equality between contracts.ts and standalone swarm-supervisor.ts.
+    // Adding or removing a kind on either side fails `tsc --noEmit`.
+    type AssertNever<T extends never> = T;
+    type _MissingInSupervisor = AssertNever<Exclude<SwarmCommandKind, SupervisorCommandKind>>;
+    type _ExtraInSupervisor = AssertNever<Exclude<SupervisorCommandKind, SwarmCommandKind>>;
+    const _eqCheck: [_MissingInSupervisor, _ExtraInSupervisor] | null = null;
+    expect(_eqCheck).toBeNull();
+
     const src = readFileSync(new URL("../src/workflows/swarm-supervisor.ts", import.meta.url), "utf8");
     // Niwa copies builtin workflow scripts into an isolated temp dir before typechecking,
     // so relative imports (even `import type`) fail TS2307.
@@ -1228,6 +1238,204 @@ describe("PrefixCacheGate and defensive native session.fork fallback", () => {
       host.close();
       rmSync(homeDir, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("fresh branch workspace native fork refuses root/unestablished paths and uses verified worktree cwd", async () => {
+    const repo = makeTempDir("swarm-bfork-repo");
+    const wt = makeTempDir("swarm-bfork-wt");
+    const homeDir = makeTempDir("swarm-bfork-home");
+    const forkCalls: Array<{ session: string; operation?: string; cwd?: string }> = [];
+    const fakeForkRef = actionRef("session.fork", {
+      description: "Test native fork",
+      input: z.strictObject({
+        session: z.string(),
+        operation: z.string().optional(),
+        cwd: z.string().optional(),
+        visible: z.strictObject({ actions: z.array(z.string()) }).optional(),
+      }),
+      output: z.strictObject({ session: z.string(), mark: z.string().optional() }),
+    });
+
+    const host = createNiwa({ home: homeDir, clock: testClock(START) });
+    host.use(
+      plugin("test-bfork", (api) => {
+        api.declare(WorktreeCreated, WorktreePinned);
+        api.action(
+          action(fakeForkRef, {
+            effect: "write",
+            recovery: "repeat-with-key",
+            run(input) {
+              forkCalls.push(input);
+              return { session: `s-bfork-${forkCalls.length}`, mark: `m-bfork-${forkCalls.length}` };
+            },
+          }),
+        );
+        api.action(
+          action(
+            actionRef("test.emit-wt", {
+              description: "Emit worktree created and pinned records",
+              input: z.strictObject({ id: z.string(), path: z.string(), repo: z.string(), holder: z.string(), baseSha: z.string() }),
+              output: z.strictObject({ ok: z.literal(true) }),
+            }),
+            {
+              effect: "record",
+              recovery: "repeat",
+              run(input) {
+                api.db.transaction((tx) => {
+                  const wtId = WorktreeId.parse(input.id);
+                  tx.emit(WorktreeCreated, {
+                    id: wtId,
+                    description: "branch wt",
+                    repo: input.repo,
+                    path: input.path,
+                    branch: input.id,
+                    base: "main",
+                    baseSha: input.baseSha,
+                  });
+                  tx.emit(WorktreePinned, {
+                    id: wtId,
+                    holder: input.holder,
+                    owner: "swarm",
+                  });
+                });
+                return { ok: true as const };
+              },
+            },
+          ),
+        );
+      }),
+    );
+    host.use(
+      swarm({
+        autoStartSupervisor: false,
+        registerBuiltinWorkflow: false,
+        catalog: [
+          {
+            harness: "claude",
+            model: "sonnet-test",
+            displayName: "Sonnet Test",
+            efforts: ["low"],
+            supportsMcp: true,
+            supportsResume: true,
+            supportsLiveSteer: false,
+            recommendedRoles: ["coordinator", "worker", "verifier"],
+            vendor: "vendor-a",
+          },
+        ],
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "bfork-repo",
+          local: repo,
+          base: git(repo, "rev-parse", "HEAD"),
+        }),
+        presets: [
+          {
+            id: "bfork-preset",
+            title: "Branch Fork Test",
+            description: "Branch fork test",
+            workspaceMode: "branch",
+            requireIndependentReview: true,
+            maxLiveMembers: 8,
+            maxDepth: 2,
+            coordinatorModel: { harness: "claude", model: "sonnet-test" },
+            policy: { defaultWorkspaceMode: "branch", requireIndependentReview: true },
+          },
+        ],
+      }),
+    );
+    try {
+      const { baseSha } = initRepo(repo);
+      addWorktree(repo, wt, "wt-bf01ab");
+      await host.serve();
+      const launched = await host.call(swarmLaunch, {
+        rootPin: { id: "root_bfork", rev: 1 },
+        profile: "bfork-preset",
+        goal: "Fresh branch fork test",
+        key: "launch-bfork",
+      });
+      const mission = launched.mission;
+      await host.call(swarmAdd, { mission, key: "add-parent", name: "parent", brief: "Parent worker" });
+      const db = host.db;
+      const parentRow = db.client
+        .select()
+        .from(swarmMembersTable)
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "parent")))
+        .get()!;
+      db.client.update(swarmMembersTable).set({ state: "waiting" }).where(eq(swarmMembersTable.id, parentRow.id)).run();
+      db.client
+        .update(swarmGenerationsTable)
+        .set({ session: "s-bparent", mark: "m-bparent", status: "bound" })
+        .where(eq(swarmGenerationsTable.member, parentRow.id))
+        .run();
+
+      // Add two branch children forked from parent
+      await host.call(swarmAdd, { mission, key: "add-b1", name: "b1", brief: "Child 1", fork: "parent", workspace: "branch" });
+      await host.call(swarmAdd, { mission, key: "add-b2", name: "b2", brief: "Child 2", fork: "parent", workspace: "branch" });
+      await host.call(swarmAdd, { mission, key: "add-b3", name: "b3", brief: "Child 3", fork: "parent", workspace: "branch" });
+      const drained = await host.call(swarmDrain, { mission, epoch: 1, limit: 16 });
+      const cmdB1 = drained.commands.find((c) => c.member === "b1")!;
+      const cmdB2 = drained.commands.find((c) => c.member === "b2")!;
+      const cmdB3 = drained.commands.find((c) => c.member === "b3")!;
+
+      // 1. Missing treeId/cwd (stale root pathRef) -> falls back cleanly, zero session.fork call
+      const r1 = await host.call(swarmProvisionSession, { mission, epoch: 1, id: cmdB1.id, fence: cmdB1.fence });
+      expect(r1.mode).toBe("replayed");
+      expect(r1.fallbackReason).toBe("worktree-not-established");
+      expect(forkCalls).toHaveLength(0);
+
+      // 2. Worktree cwd pointing at root checkout -> falls back cleanly, zero session.fork call
+      const r2 = await host.call(swarmProvisionSession, {
+        mission,
+        epoch: 1,
+        id: cmdB2.id,
+        fence: cmdB2.fence,
+        treeId: "wt-root-spoof",
+        cwd: repo,
+      });
+      expect(r2.mode).toBe("replayed");
+      expect(r2.fallbackReason).toBe("worktree-matches-root");
+      expect(forkCalls).toHaveLength(0);
+
+      // 3. Verified fresh branch worktree matching workspace holder -> calls session.fork with NEW wt cwd
+      const b3Member = db.client
+        .select()
+        .from(swarmMembersTable)
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "b3")))
+        .get()!;
+      const b3Ws = db.client
+        .select()
+        .from(swarmWorkspacesTable)
+        .where(and(eq(swarmWorkspacesTable.m, mission), eq(swarmWorkspacesTable.id, b3Member.workspace)))
+        .get()!;
+      await host.call(
+        actionRef("test.emit-wt", {
+          description: "Emit worktree created and pinned records",
+          input: z.strictObject({ id: z.string(), path: z.string(), repo: z.string(), holder: z.string(), baseSha: z.string() }),
+          output: z.strictObject({ ok: z.literal(true) }),
+        }),
+        { id: "wt-bf01ab", path: wt, repo, holder: b3Ws.holder!, baseSha },
+      );
+
+      const r3 = await host.call(swarmProvisionSession, {
+        mission,
+        epoch: 1,
+        id: cmdB3.id,
+        fence: cmdB3.fence,
+        treeId: "wt-bf01ab",
+        cwd: wt,
+      });
+      expect(r3.mode).toBe("native");
+      expect(r3.session).toBe("s-bfork-1");
+      expect(forkCalls).toHaveLength(1);
+      expect(forkCalls[0]!.cwd).toBe(wt);
+      expect(forkCalls[0]!.operation).toBe(`${mission}:${cmdB3.id}:f${cmdB3.fence}:fork`);
+    } finally {
+      host.close();
+      rmSync(homeDir, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(wt, { recursive: true, force: true });
     }
   });
 });

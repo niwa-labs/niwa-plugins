@@ -2,8 +2,13 @@ import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { action } from "@niwa-labs/niwa/core";
-import type { Action, ActionContext, Caller, StoredRecord } from "@niwa-labs/niwa/core";
-import { gitRootResolve } from "@niwa-labs/niwa/git/records";
+import type { Action, ActionContext, Caller, OperationId, StoredRecord } from "@niwa-labs/niwa/core";
+import {
+  WorktreeCreated,
+  WorktreePinned,
+  WorktreeUnpinned,
+  gitRootResolve,
+} from "@niwa-labs/niwa/git/records";
 import { BUILTIN_WORKFLOW, SCRIPT_PACKAGE, offerKey, plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin, PluginApi, PluginDb } from "@niwa-labs/niwa/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
@@ -3494,6 +3499,10 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               forkSourceSession: string | null;
               bundleRef: string | null;
               cwd?: string;
+              treeId?: string;
+              workspaceMode: WorkspaceMode;
+              workspaceHolder: string | null;
+              rootPath: string | null;
               role: MemberRole;
             } => {
               const mission = tx
@@ -3564,6 +3573,28 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 throw new SwarmDeniedError("session-binding-denied", "Inactive Swarm generation");
               }
 
+              const wsRow = tx
+                .select({
+                  mode: swarmWorkspacesTable.mode,
+                  treeId: swarmWorkspacesTable.treeId,
+                  pathRef: swarmWorkspacesTable.pathRef,
+                  holder: swarmWorkspacesTable.holder,
+                })
+                .from(swarmWorkspacesTable)
+                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, member.workspace)))
+                .get();
+              const rootWsRow = tx
+                .select({ pathRef: swarmWorkspacesTable.pathRef })
+                .from(swarmWorkspacesTable)
+                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, "ws_root")))
+                .get();
+              const workspaceMode = (wsRow?.mode ?? "inherit") as WorkspaceMode;
+              const resolvedTreeId = input.treeId ?? wsRow?.treeId ?? undefined;
+              const resolvedCwd =
+                workspaceMode === "inherit"
+                  ? (wsRow?.pathRef ?? payload.cwd)
+                  : (input.cwd ?? (wsRow?.treeId ? wsRow.pathRef : undefined));
+
               // Per-command idempotency: return cached fork outcome or already-bound session without re-forking.
               if (cmd.resultJson) {
                 try {
@@ -3577,6 +3608,9 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                       gen: cmd.gen,
                       forkSourceSession: payload.forkSourceSession ?? null,
                       bundleRef: payload.bundleRef ?? genRow.bundleRef ?? null,
+                      workspaceMode,
+                      workspaceHolder: wsRow?.holder ?? null,
+                      rootPath: rootWsRow?.pathRef ?? null,
                       role: member.role as MemberRole,
                     };
                   }
@@ -3598,15 +3632,12 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   gen: cmd.gen,
                   forkSourceSession: payload.forkSourceSession ?? null,
                   bundleRef: payload.bundleRef ?? genRow.bundleRef ?? null,
+                  workspaceMode,
+                  workspaceHolder: wsRow?.holder ?? null,
+                  rootPath: rootWsRow?.pathRef ?? null,
                   role: member.role as MemberRole,
                 };
               }
-
-              const wsRow = tx
-                .select({ pathRef: swarmWorkspacesTable.pathRef })
-                .from(swarmWorkspacesTable)
-                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, member.workspace)))
-                .get();
 
               return {
                 cmdId: cmd.id,
@@ -3615,7 +3646,11 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 gen: cmd.gen,
                 forkSourceSession: payload.forkSourceSession ?? null,
                 bundleRef: payload.bundleRef ?? genRow.bundleRef ?? null,
-                cwd: wsRow?.pathRef ?? payload.cwd,
+                cwd: resolvedCwd,
+                treeId: resolvedTreeId,
+                workspaceMode,
+                workspaceHolder: wsRow?.holder ?? null,
+                rootPath: rootWsRow?.pathRef ?? null,
                 role: member.role as MemberRole,
               };
             });
@@ -3624,33 +3659,115 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               return prep.cached;
             }
 
+            // For fresh `branch` / `share` workspaces, verify the child worktree is established and
+            // distinct from the root checkout (and matches holder/path when journal records exist)
+            // before attempting native fork. Otherwise fail closed to sanitized warm-bundle fallback.
+            let isolatedWorkspaceFallbackReason: string | undefined;
+            if (prep.workspaceMode !== "inherit") {
+              if (!prep.treeId || !prep.cwd) {
+                isolatedWorkspaceFallbackReason = "worktree-not-established";
+              } else if (!existsSync(prep.cwd)) {
+                isolatedWorkspaceFallbackReason = "worktree-path-missing";
+              } else {
+                const realCwd = realpathSync(prep.cwd);
+                const realRoot =
+                  prep.rootPath && existsSync(prep.rootPath) ? realpathSync(prep.rootPath) : null;
+                if (realRoot !== null && realCwd === realRoot) {
+                  isolatedWorkspaceFallbackReason = "worktree-matches-root";
+                } else {
+                  const journal = api.journal?.();
+                  if (journal) {
+                    const created = journal
+                      .find({ type: WorktreeCreated.name, field: "id", equals: prep.treeId })
+                      .at(-1);
+                    if (created !== undefined) {
+                      const data = created.data as { path?: unknown; repo?: unknown } | undefined;
+                      const createdPath =
+                        typeof data?.path === "string" && existsSync(data.path)
+                          ? realpathSync(data.path)
+                          : null;
+                      if (createdPath !== null && createdPath !== realCwd) {
+                        isolatedWorkspaceFallbackReason = "worktree-path-mismatch";
+                      }
+                      const createdRepo =
+                        typeof data?.repo === "string" && existsSync(data.repo)
+                          ? realpathSync(data.repo)
+                          : null;
+                      if (
+                        !isolatedWorkspaceFallbackReason &&
+                        realRoot !== null &&
+                        createdRepo !== null &&
+                        createdRepo !== realRoot
+                      ) {
+                        isolatedWorkspaceFallbackReason = "worktree-repo-mismatch";
+                      }
+                    } else if (prep.workspaceHolder) {
+                      // When journal is live, require a recorded worktree creation matching treeId.
+                      isolatedWorkspaceFallbackReason = "worktree-unverified";
+                    }
+                    if (!isolatedWorkspaceFallbackReason && prep.workspaceHolder) {
+                      const pins = journal.find({
+                        type: WorktreePinned.name,
+                        field: "id",
+                        equals: prep.treeId,
+                      });
+                      const unpins = journal.find({
+                        type: WorktreeUnpinned.name,
+                        field: "id",
+                        equals: prep.treeId,
+                      });
+                      let holderPinned = false;
+                      for (const rec of [...pins, ...unpins].sort((a, b) => a.seq - b.seq)) {
+                        const d = rec.data as { holder?: unknown } | undefined;
+                        if (d?.holder !== prep.workspaceHolder) continue;
+                        holderPinned = rec.type === WorktreePinned.name;
+                      }
+                      if (pins.length > 0 && !holderPinned) {
+                        isolatedWorkspaceFallbackReason = "worktree-holder-mismatch";
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
             const childActions = visibleActionsForRole(prep.role);
             const forkMeta = api.actionMeta("session.fork");
-            const attempt = await tryNativeSessionForkOrFallback({
-              sourceSession: prep.forkSourceSession,
-              sourceSettled: true,
-              hasNativeForkAction: forkMeta !== undefined,
-              callNativeFork:
-                forkMeta === undefined
-                  ? undefined
-                  : async (srcSession) => {
-                      const res = (await api.call(
-                        "session.fork" as never,
-                        {
-                          session: srcSession,
-                          operation: `${missionId}:${prep.cmdId}:f${prep.fence}:fork`,
-                          ...(prep.cwd ? { cwd: prep.cwd } : {}),
-                          visible: { actions: childActions },
-                        } as never,
-                      )) as { session?: string; mark?: string; ref?: string } | undefined;
-                      // Enforce distinct child identity: never accept the parent session id back as a fork.
-                      if (!res || typeof res.session !== "string" || res.session.trim() === srcSession) {
-                        return null;
-                      }
-                      return res;
-                    },
-              buildFallbackBundle: () => prep.bundleRef ?? "",
-            });
+            const attempt =
+              isolatedWorkspaceFallbackReason !== undefined
+                ? {
+                    mode: "replayed" as const,
+                    session: null,
+                    bundleRef: prep.bundleRef ?? "",
+                    fallbackReason: isolatedWorkspaceFallbackReason,
+                  }
+                : await tryNativeSessionForkOrFallback({
+                    sourceSession: prep.forkSourceSession,
+                    sourceSettled: true,
+                    hasNativeForkAction: forkMeta !== undefined,
+                    callNativeFork:
+                      forkMeta === undefined
+                        ? undefined
+                        : async (srcSession) => {
+                            const opKey = `${missionId}:${prep.cmdId}:f${prep.fence}:fork`;
+                            const res = (await api.call(
+                              "session.fork" as never,
+                              {
+                                session: srcSession,
+                                operation: opKey,
+                                ...(prep.cwd ? { cwd: prep.cwd } : {}),
+                                visible: { actions: childActions },
+                              } as never,
+                              { operationId: opKey as OperationId },
+                            )) as { session?: string; mark?: string; ref?: string } | undefined;
+                            // Enforce distinct child identity: never accept the parent session id back as a fork.
+                            if (!res || typeof res.session !== "string" || res.session.trim() === srcSession) {
+                              return null;
+                            }
+                            return res;
+                          },
+                    buildFallbackBundle: () => prep.bundleRef ?? "",
+                  });
 
             const outcome: CachedForkOutcome =
               attempt.mode === "native"
