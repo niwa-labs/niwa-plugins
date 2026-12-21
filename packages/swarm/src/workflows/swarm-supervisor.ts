@@ -101,6 +101,7 @@ interface DrainBatch {
   summaryRef?: string | null;
   rotate: boolean;
   more: boolean;
+  missionKind?: "build" | "survey" | "artifact";
   asOf?: number;
   nextDue?: number | null;
   requests: string[];

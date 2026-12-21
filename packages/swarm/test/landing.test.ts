@@ -1168,6 +1168,7 @@ describe("PrefixCacheGate and defensive native session.fork fallback", () => {
 
       // 5. Claim commands via swarm.drain and call fenced swarm.provision-session
       const drained = await host.call(swarmDrain, { mission, epoch: 1, limit: 16 });
+      expect(drained.missionKind).toBe("build");
       const kidCmds = drained.commands.filter((c) => c.member === "kid-1" || c.member === "kid-2");
       expect(kidCmds).toHaveLength(2);
 

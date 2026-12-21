@@ -912,6 +912,7 @@ export const swarmDrain = actionRef("swarm.drain", {
     summaryRef: z.string().min(1).max(256).nullable().optional(),
     rotate: z.boolean(),
     more: z.boolean(),
+    missionKind: MissionKindSchema.optional(),
     asOf: z.number().int().nonnegative().optional(),
     nextDue: z.number().int().nonnegative().nullable().optional(),
     requests: z.array(z.string()),

@@ -3789,6 +3789,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 summaryRef: refreshed.summaryRef,
                 rotate,
                 more,
+                missionKind: missionKindOf(refreshed),
                 asOf: at,
                 nextDue: refreshed.nextTick,
                 requests: openReqs,
