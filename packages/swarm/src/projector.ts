@@ -37,6 +37,7 @@ import {
   SwarmTelemetry,
 } from "./records.ts";
 import {
+  boundedSafeText,
   markReverseRequestResolvedInTx,
   recordReverseAlertInTx,
 } from "./reverse.ts";
@@ -74,6 +75,14 @@ export function emitMissionRollupInTx(params: {
     }
   }
 
+  const title =
+    Array.from(goal.title).length > 160
+      ? `${Array.from(goal.title).slice(0, 159).join("")}…`
+      : goal.title || "Swarm mission";
+  const goalText =
+    boundedSafeText(goal.line ?? goal.details ?? goal.title, 1000) ||
+    boundedSafeText(title, 1000);
+
   tx.emit(SwarmRollup, {
     v: 1,
     mission: missionId,
@@ -84,8 +93,8 @@ export function emitMissionRollupInTx(params: {
     anchor: `swarm:${missionId}`,
     rootId: mission.rootId,
     rootLabel: mission.rootLabel,
-    title: goal.title,
-    goal: goal.line ?? goal.details ?? goal.title,
+    title,
+    goal: goalText,
     attentionCount: attention.length,
     ...(parentRef === undefined ? {} : { parentRef }),
     ...(mission.summaryRef === null ? {} : { summaryRef: mission.summaryRef }),

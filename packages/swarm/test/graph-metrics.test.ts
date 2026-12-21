@@ -26,6 +26,7 @@ import {
   swarmPlanGet,
   swarmPlanPatch,
   swarmSegmentsTable,
+  SwarmRollup,
   swarmStatus,
   swarmThread,
   swarmWorkReport,
@@ -1007,6 +1008,52 @@ describe("Work graph DAG, independent cross-review gates, and exact Kimi-style C
       expect(stStarted.roster.items[0]?.generation).toBe(1);
       expect(stStarted.roster.items[0]?.state).toBe("blocked");
       expect(stStarted.roster.items[0]?.reason).toContain("Quota exhausted");
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("SwarmRollup bounds long details to 1000 chars while keeping an explicit concise goal line", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "rollup-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const longDetails = "D".repeat(2000);
+      const bounded = await host.call(swarmLaunch, {
+        rootPin: { id: "root_rollup_a", rev: 1 },
+        profile: "standard",
+        goal: { title: "Bound rollup details", details: longDetails },
+        key: "launch-rollup-bounded",
+      });
+      const explicitLine = await host.call(swarmLaunch, {
+        rootPin: { id: "root_rollup_b", rev: 1 },
+        profile: "standard",
+        goal: { title: "Keep direct line", line: "Short direct line", details: longDetails },
+        key: "launch-rollup-line",
+      });
+      const rolls = (await host.records.read({ types: [SwarmRollup] }))
+        .map((rec) => SwarmRollup.schema.parse(rec.data))
+        .filter((roll) => roll.mission === bounded.mission || roll.mission === explicitLine.mission);
+      const boundedRoll = rolls.find((roll) => roll.mission === bounded.mission)!;
+      expect(boundedRoll.goal.length).toBeLessThanOrEqual(1000);
+      expect(boundedRoll.goal.startsWith("D")).toBe(true);
+      const lineRoll = rolls.find((roll) => roll.mission === explicitLine.mission)!;
+      expect(lineRoll.goal).toBe("Short direct line");
     } finally {
       await host.close();
       await home.cleanup();

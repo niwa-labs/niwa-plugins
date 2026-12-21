@@ -106,6 +106,134 @@ function startedSessionOf(api: PluginApi, ref: string): string | undefined {
   return row && providerWrote(row, "dev") ? SessionStarted.schema.parse(row.data).session : undefined;
 }
 
+const GOAL_BADGE_MAX = 18;
+const GOAL_LINE_MAX = 240;
+const GOAL_TEXT_ANSI_RE =
+  /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+const GOAL_TEXT_UNSAFE_RE =
+  /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const GOAL_BADGE_EDGE_PUNCT_RE = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
+const GOAL_BADGE_TRAILING_PUNCT_RE = /[.,:;!?…\-–—_/]+$/u;
+const GOAL_BADGE_LEADING_FILLER = new Set([
+  "a",
+  "add",
+  "adjust",
+  "allow",
+  "an",
+  "attribute",
+  "avoid",
+  "bound",
+  "build",
+  "change",
+  "clean",
+  "cleanup",
+  "create",
+  "deliver",
+  "derive",
+  "disable",
+  "document",
+  "enable",
+  "ensure",
+  "expose",
+  "extend",
+  "fix",
+  "forward",
+  "handle",
+  "harden",
+  "implement",
+  "improve",
+  "install",
+  "introduce",
+  "investigate",
+  "make",
+  "migrate",
+  "move",
+  "polish",
+  "prevent",
+  "propagate",
+  "preserve",
+  "rebuild",
+  "reduce",
+  "refactor",
+  "remove",
+  "rename",
+  "repair",
+  "replace",
+  "resolve",
+  "restore",
+  "review",
+  "rework",
+  "ship",
+  "simplify",
+  "split",
+  "start",
+  "stop",
+  "support",
+  "the",
+  "tidy",
+  "unify",
+  "update",
+  "upgrade",
+  "use",
+  "verify",
+  "wire",
+  "write",
+]);
+
+function cleanGoalText(raw: string, max: number): string {
+  const cleaned = raw
+    .replace(GOAL_TEXT_ANSI_RE, "")
+    .replace(GOAL_TEXT_UNSAFE_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = Array.from(cleaned);
+  if (chars.length <= max) return cleaned;
+  if (max <= 1) return chars.slice(0, Math.max(0, max)).join("");
+  return `${chars.slice(0, max - 1).join("").trimEnd()}…`;
+}
+
+function cleanBadgeWord(word: string, max: number): string {
+  const chars = Array.from(word);
+  if (chars.length <= max) return word;
+  return chars
+    .slice(0, max)
+    .join("")
+    .replace(GOAL_BADGE_TRAILING_PUNCT_RE, "")
+    .trim();
+}
+
+/** Derive a clean 1-2 word mission badge (<=18 chars) from a title when none was given. */
+function fallbackMissionBadge(title: string): string | undefined {
+  const cleaned = cleanGoalText(title, GOAL_LINE_MAX);
+  if (cleaned.length === 0) return undefined;
+  const words = cleaned
+    .split(" ")
+    .map((word) => word.replace(GOAL_BADGE_EDGE_PUNCT_RE, ""))
+    .filter((word) => word.length > 0);
+  if (words.length === 0) return undefined;
+  let start = 0;
+  while (start < words.length - 1 && GOAL_BADGE_LEADING_FILLER.has(words[start]!.toLowerCase())) {
+    start += 1;
+  }
+  const picked: string[] = [];
+  for (let index = start; index < words.length && picked.length < 2; index += 1) {
+    const word = words[index]!;
+    if (picked.length === 0) {
+      picked.push(cleanBadgeWord(word, GOAL_BADGE_MAX));
+      if (Array.from(picked[0]!).length >= GOAL_BADGE_MAX) break;
+      continue;
+    }
+    if (Array.from(`${picked[0]} ${word}`).length <= GOAL_BADGE_MAX) picked.push(word);
+    break;
+  }
+  const badge = picked
+    .join(" ")
+    .replace(GOAL_BADGE_TRAILING_PUNCT_RE, "")
+    .trim();
+  if (badge.length === 0) return undefined;
+  return cleanBadgeWord(badge, GOAL_BADGE_MAX);
+}
+
 export function registerSteps(api: PluginApi, options: DevOptions, projects: Map<string, DevProject>) {
   api.declare(SupplyStarted, SessionStarted, StepDone);
   const resolve = (caller: Caller, ref: string) => admitted(api, caller, ref, projects, options.authorize);
@@ -183,13 +311,19 @@ export function registerSteps(api: PluginApi, options: DevOptions, projects: Map
         const check = z.object({ blocking: z.array(nonempty) }).parse(await api.call(actionName("swarm.preflight"), spec));
         if (check.blocking.length) return { blocked: check.blocking.join("\n") };
         const brief = briefText(task);
-        const goal = task.title || task.badge
-          ? {
-              title: (task.title ?? task.badge!).slice(0, 160),
-              ...(task.badge === undefined ? {} : { badge: task.badge.slice(0, 18) }),
-              details: brief.slice(0, 8192),
-            }
-          : brief;
+        const firstLine = (task.request.split(/\r?\n/, 1)[0] ?? task.request).trim();
+        const title = cleanGoalText(task.title ?? task.badge ?? firstLine, 160) || "Swarm mission";
+        const badge =
+          task.badge !== undefined
+            ? task.badge
+            : fallbackMissionBadge(task.title ?? firstLine);
+        const line = cleanGoalText(task.request, GOAL_LINE_MAX) || title;
+        const goal = {
+          title,
+          ...(badge === undefined ? {} : { badge }),
+          line,
+          details: brief.slice(0, 8192),
+        };
         const started = z.object({ mission: nonempty, open_board: nonempty, state: nonempty.optional() })
           .parse(await api.call(actionName("swarm.launch"), { ...spec, goal, key: req.ref }));
         if (started.state === "manual") return { blocked: "Autonomous supervisor unavailable" };

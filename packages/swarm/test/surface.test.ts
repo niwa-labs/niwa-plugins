@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { recordId, recordTypeName } from "@niwa-labs/niwa/core";
 import type { Caller, ClientId, Principal, PrincipalId, StoredRecord } from "@niwa-labs/niwa/core";
 import { plugin, type PluginDb } from "@niwa-labs/niwa/plugin";
@@ -1077,6 +1077,228 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
       expect(liveApi.state).toBe("active");
       expect(liveApi.toolCalls).toBe(37);
       expect(liveItem.measures.some((m) => m.kind === "time" && m.meaning === "since" && m.at === rowLive.created)).toBe(true);
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("swarm.missions attributes __coord worker work once, preserves direct node work, and derives clean fallback badges", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "coord-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const missionId = (
+        await host.call(swarmLaunch, {
+          rootPin: { id: "root_coord", rev: 1 },
+          profile: "standard",
+          goal: { title: "Implement Replay extensions for progress" },
+          key: "launch-coord",
+        })
+      ).mission;
+      await host.call(swarmAdd, { mission: missionId, key: "w-a", name: "writer-a", brief: "Implement API" });
+      await host.call(swarmAdd, { mission: missionId, key: "w-b", name: "writer-b", brief: "Implement UI" });
+      await host.call(swarmPlanPatch, {
+        mission: missionId,
+        key: "p-coord",
+        baseRev: 0,
+        reason: "Attribution graph",
+        ops: [
+          { op: "phase", id: "build", ordinal: 0, title: "Build" },
+          { op: "thread", id: "t-build", phase: "build", ordinal: 0, title: "Core", goal: "Build core" },
+          { op: "addNode", id: "n-api", thread: "t-build", title: "API", estimate: 5, owner: "writer-a" },
+          { op: "addNode", id: "n-ui", thread: "t-build", title: "UI", estimate: 3, owner: "writer-b" },
+          { op: "addNode", id: "n-integrate", thread: "t-build", title: "Integrate", estimate: 2, owner: "coordinator" },
+        ],
+      });
+      const db = host.db as unknown as PluginDb;
+      db.client
+        .update(swarmNodesTable)
+        .set({ state: "running" })
+        .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.id, "n-api")))
+        .run();
+      db.client
+        .update(swarmNodesTable)
+        .set({ state: "running" })
+        .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.id, "n-integrate")))
+        .run();
+      db.client
+        .update(swarmMembersTable)
+        .set({ state: "working" })
+        .where(and(eq(swarmMembersTable.m, missionId), inArray(swarmMembersTable.name, ["writer-a", "writer-b", "coordinator"])))
+        .run();
+      db.client
+        .insert(swarmSegmentsTable)
+        .values([
+          {
+            m: missionId,
+            id: "seg-a-coord",
+            node: "__coord:writer-a",
+            op: "op-a-coord",
+            attempt: 1,
+            member: "writer-a",
+            gen: 1,
+            predecessors: JSON.stringify([]),
+            started: START,
+            ended: null,
+            rounds: 12,
+            calls: 60,
+            turns: 4,
+            coverage: "exact",
+          },
+          {
+            m: missionId,
+            id: "seg-a-api",
+            node: "n-api",
+            op: "op-a-api",
+            attempt: 1,
+            member: "writer-a",
+            gen: 1,
+            predecessors: JSON.stringify(["seg-a-coord"]),
+            started: START + 100,
+            ended: null,
+            rounds: 3,
+            calls: 9,
+            turns: 1,
+            coverage: "exact",
+          },
+          {
+            m: missionId,
+            id: "seg-b-coord",
+            node: "__coord:writer-b",
+            op: "op-b-coord",
+            attempt: 1,
+            member: "writer-b",
+            gen: 1,
+            predecessors: JSON.stringify([]),
+            started: START,
+            ended: null,
+            rounds: 4,
+            calls: 20,
+            turns: 2,
+            coverage: "exact",
+          },
+          {
+            m: missionId,
+            id: "seg-coord",
+            node: "__coord:coordinator",
+            op: "op-coord",
+            attempt: 1,
+            member: "coordinator",
+            gen: 1,
+            predecessors: JSON.stringify([]),
+            started: START,
+            ended: null,
+            rounds: 20,
+            calls: 100,
+            turns: 6,
+            coverage: "exact",
+          },
+        ])
+        .run();
+      db.client
+        .insert(swarmFactsTable)
+        .values([
+          {
+            m: missionId,
+            op: "op-a-coord",
+            attempt: 1,
+            kind: "tool-call",
+            sourceKey: "call-coord-1",
+            segment: "seg-a-coord",
+            payload: JSON.stringify({ tool: "read_file", status: "done", started: START + 10, ended: START + 20 }),
+          },
+          {
+            m: missionId,
+            op: "op-a-api",
+            attempt: 1,
+            kind: "tool-call",
+            sourceKey: "call-api-1",
+            segment: "seg-a-api",
+            payload: JSON.stringify({ tool: "edit_file", status: "done", started: START + 110, ended: START + 120 }),
+          },
+        ])
+        .run();
+
+      const surface = createSwarmSurface({ db, now: () => clock.now() });
+      const ownerAuth = makeReadContext({ isOwner: true, audience: "owner" });
+      const missionsSlice = surface.slices.find((s) => s.id === "swarm.missions")!;
+      const snapshotAt = async (seq: number) => {
+        const snap = await surface.missionsSource.snapshot("default", { seq, at: clock.now() });
+        const row = snap.rows.find((r) => r.mission === missionId)!;
+        return {
+          row,
+          item: missionsSlice.project(
+            surface.missionsSource.visible(ownerAuth, row)!,
+            makeSliceContext(ownerAuth, clock.now()),
+          )!,
+        };
+      };
+
+      const first = await snapshotAt(30);
+      expect(first.item.badge).toBe("Replay extensions");
+      expect(first.item.badge!.length).toBeLessThanOrEqual(18);
+      expect(first.item.badge!.startsWith("Implement")).toBe(false);
+      const firstChildren = first.item.progress!.tree[0]!.children!;
+      const apiNode = firstChildren.find((n) => n.id === "n-api")!;
+      const uiNode = firstChildren.find((n) => n.id === "n-ui")!;
+      const integrateNode = firstChildren.find((n) => n.id === "n-integrate")!;
+      expect(apiNode.state).toBe("active");
+      expect(apiNode.rounds).toBe(15); // 3 direct + 12 pre-binding
+      expect(apiNode.toolCalls).toBe(69); // 9 direct + 60 pre-binding
+      expect(uiNode.state).toBe("active");
+      expect(uiNode.rounds).toBe(4);
+      expect(uiNode.toolCalls).toBe(20);
+      expect(integrateNode.state).toBe("active");
+      expect(integrateNode.rounds).toBe(20);
+      expect(integrateNode.toolCalls).toBe(100);
+      expect(first.item.progress!.toolCalls).toBe(189); // 69 + 20 + 100, no double count
+
+      // CPM/metrics stay scoped to directly node-bound work: only seg-a-api contributes (3 rounds).
+      const metrics = computeMetricsSnapshot(db, missionId, clock.now());
+      expect(metrics.totalWork).toBe(3);
+      expect(metrics.criticalSteps).toBe(3);
+      expect(first.item.progress!.totalWork).toBe(3);
+      expect(first.item.progress!.criticalSteps).toBe(3);
+
+      // Moving the pre-binding segment through __unassigned keeps node and mission totals monotonic.
+      db.client
+        .update(swarmSegmentsTable)
+        .set({ node: "__unassigned" })
+        .where(and(eq(swarmSegmentsTable.m, missionId), eq(swarmSegmentsTable.id, "seg-a-coord")))
+        .run();
+      const unassigned = await snapshotAt(31);
+      const unassignedApi = unassigned.item.progress!.tree[0]!.children!.find((n) => n.id === "n-api")!;
+      expect(unassignedApi.rounds).toBe(15);
+      expect(unassignedApi.toolCalls).toBe(69);
+      expect(unassigned.item.progress!.toolCalls).toBe(189);
+
+      // Once the segment is directly bound to n-api, direct attribution takes over without double counting.
+      db.client
+        .update(swarmSegmentsTable)
+        .set({ node: "n-api" })
+        .where(and(eq(swarmSegmentsTable.m, missionId), eq(swarmSegmentsTable.id, "seg-a-coord")))
+        .run();
+      const direct = await snapshotAt(32);
+      const directApi = direct.item.progress!.tree[0]!.children!.find((n) => n.id === "n-api")!;
+      expect(directApi.rounds).toBe(15);
+      expect(directApi.toolCalls).toBe(69);
+      expect(direct.item.progress!.toolCalls).toBe(189);
+      expect(direct.item.progress!.totalWork).toBe(15);
     } finally {
       await host.close();
       await home.cleanup();

@@ -147,6 +147,138 @@ function parseMissionTitle(goalJson: string): string {
   }
 }
 
+const MISSION_BADGE_MAX = 18;
+const BADGE_ANSI_RE =
+  /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+const BADGE_UNSAFE_RE =
+  /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const BADGE_EDGE_PUNCT_RE = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
+const BADGE_TRAILING_PUNCT_RE = /[.,:;!?…\-–—_/]+$/u;
+const BADGE_LEADING_FILLER = new Set([
+  "a",
+  "add",
+  "adjust",
+  "allow",
+  "an",
+  "attribute",
+  "avoid",
+  "bound",
+  "build",
+  "change",
+  "clean",
+  "cleanup",
+  "create",
+  "deliver",
+  "derive",
+  "disable",
+  "document",
+  "enable",
+  "ensure",
+  "expose",
+  "extend",
+  "fix",
+  "forward",
+  "handle",
+  "harden",
+  "implement",
+  "improve",
+  "install",
+  "introduce",
+  "investigate",
+  "make",
+  "migrate",
+  "move",
+  "polish",
+  "prevent",
+  "propagate",
+  "preserve",
+  "rebuild",
+  "reduce",
+  "refactor",
+  "remove",
+  "rename",
+  "repair",
+  "replace",
+  "resolve",
+  "restore",
+  "review",
+  "rework",
+  "ship",
+  "simplify",
+  "split",
+  "start",
+  "stop",
+  "support",
+  "the",
+  "tidy",
+  "unify",
+  "update",
+  "upgrade",
+  "use",
+  "verify",
+  "wire",
+  "write",
+]);
+
+function cleanMissionBadgeText(raw: string): string {
+  return raw
+    .replace(BADGE_ANSI_RE, "")
+    .replace(BADGE_UNSAFE_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function truncateBadgeWord(word: string, max: number): string {
+  const chars = Array.from(word);
+  if (chars.length <= max) return word;
+  return chars
+    .slice(0, max)
+    .join("")
+    .replace(BADGE_TRAILING_PUNCT_RE, "")
+    .trim();
+}
+
+/** Derive a clean 1-2 word mission badge (<=18 chars) from a title when none was given. */
+function fallbackMissionBadge(title: string): string | undefined {
+  const cleaned = cleanMissionBadgeText(title);
+  if (cleaned.length === 0) return undefined;
+  const words = cleaned
+    .split(" ")
+    .map((word) => word.replace(BADGE_EDGE_PUNCT_RE, ""))
+    .filter((word) => word.length > 0);
+  if (words.length === 0) return undefined;
+  let start = 0;
+  while (start < words.length - 1 && BADGE_LEADING_FILLER.has(words[start]!.toLowerCase())) {
+    start += 1;
+  }
+  const picked: string[] = [];
+  for (let index = start; index < words.length && picked.length < 2; index += 1) {
+    const word = words[index]!;
+    if (picked.length === 0) {
+      picked.push(truncateBadgeWord(word, MISSION_BADGE_MAX));
+      if (Array.from(picked[0]!).length >= MISSION_BADGE_MAX) break;
+      continue;
+    }
+    const candidate = `${picked[0]} ${word}`;
+    if (Array.from(candidate).length <= MISSION_BADGE_MAX) {
+      picked.push(word);
+    }
+    break;
+  }
+  const badge = picked
+    .join(" ")
+    .replace(BADGE_TRAILING_PUNCT_RE, "")
+    .trim();
+  if (badge.length === 0) return undefined;
+  const chars = Array.from(badge);
+  if (chars.length <= MISSION_BADGE_MAX) return badge;
+  return chars
+    .slice(0, MISSION_BADGE_MAX)
+    .join("")
+    .replace(BADGE_TRAILING_PUNCT_RE, "")
+    .trim();
+}
+
 function nextDeadlineChangeAt(deadline: number | null, now: number): number | undefined {
   if (deadline === null) return undefined;
   const urgentAt = deadline - URGENT_DEADLINE_WINDOW_MS;
@@ -448,6 +580,11 @@ function nodeStateToProgressState(state: string | undefined, waiting = false): P
   }
 }
 
+/** Segments recorded before a member binds a plan node (`__coord:<member>` or `__unassigned`). */
+function isUnattributedSegmentNode(node: string): boolean {
+  return node === "__unassigned" || node.startsWith("__coord:");
+}
+
 function memberStateToProgressState(state: string): ProgressNodeState {
   switch (state) {
     case "working":
@@ -525,14 +662,17 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
   const latestPendingAt = new Map<string, number>();
   const memberByName = new Map(members.map((m) => [m.name, m]));
   const factCallsByNode = new Map<string, number>();
-  const unassignedFactCallsByMember = new Map<string, number>();
+  const unattributedFactCallsByMember = new Map<string, number>();
 
   for (const f of toolFacts) {
     const seg = segById.get(f.segment);
     if (seg === undefined) continue;
     factCallsByNode.set(seg.node, (factCallsByNode.get(seg.node) ?? 0) + 1);
-    if (seg.node === "__unassigned") {
-      unassignedFactCallsByMember.set(seg.member, (unassignedFactCallsByMember.get(seg.member) ?? 0) + 1);
+    if (isUnattributedSegmentNode(seg.node)) {
+      unattributedFactCallsByMember.set(
+        seg.member,
+        (unattributedFactCallsByMember.get(seg.member) ?? 0) + 1,
+      );
     }
     let parsed: { tool?: string; status?: string; started?: number; ended?: number | null };
     try {
@@ -559,15 +699,31 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
   const callsByNode = new Map<string, number>();
   const roundsByMember = new Map<string, number>();
   const callsByMember = new Map<string, number>();
-  const unassignedRoundsByMember = new Map<string, number>();
-  const unassignedCallsByMember = new Map<string, number>();
+  const unattributedRoundsByMember = new Map<string, number>();
+  const unattributedTurnsByMember = new Map<string, number>();
+  const unattributedCallsByMember = new Map<string, number>();
+  let segmentedCallsTotal = 0;
 
   for (const s of rawSegments) {
-    roundsByMember.set(s.member, (roundsByMember.get(s.member) ?? 0) + Math.max(0, s.rounds));
-    callsByMember.set(s.member, (callsByMember.get(s.member) ?? 0) + Math.max(0, s.calls));
-    if (s.node === "__unassigned") {
-      unassignedRoundsByMember.set(s.member, (unassignedRoundsByMember.get(s.member) ?? 0) + Math.max(0, s.rounds));
-      unassignedCallsByMember.set(s.member, (unassignedCallsByMember.get(s.member) ?? 0) + Math.max(0, s.calls));
+    const segRounds = Math.max(0, s.rounds);
+    const segTurns = Math.max(0, s.turns);
+    const segCalls = Math.max(0, s.calls);
+    roundsByMember.set(s.member, (roundsByMember.get(s.member) ?? 0) + segRounds);
+    callsByMember.set(s.member, (callsByMember.get(s.member) ?? 0) + segCalls);
+    segmentedCallsTotal += segCalls;
+    if (isUnattributedSegmentNode(s.node)) {
+      unattributedRoundsByMember.set(
+        s.member,
+        (unattributedRoundsByMember.get(s.member) ?? 0) + segRounds,
+      );
+      unattributedTurnsByMember.set(
+        s.member,
+        (unattributedTurnsByMember.get(s.member) ?? 0) + segTurns,
+      );
+      unattributedCallsByMember.set(
+        s.member,
+        (unattributedCallsByMember.get(s.member) ?? 0) + segCalls,
+      );
     }
     if (s.node.startsWith("__coord:") || s.node === "__unassigned") continue;
 
@@ -655,7 +811,7 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
     parallelism = null;
   }
 
-  const totalToolCalls = Math.max(metrics.toolCalls, realizedCpm.toolCalls);
+  const totalToolCalls = Math.max(metrics.toolCalls, realizedCpm.toolCalls, segmentedCallsTotal);
   const topBn = metrics.bottlenecks[0];
   const bottleneck: ProgressBottleneck | undefined =
     topBn !== undefined
@@ -666,9 +822,28 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
         }
       : fallbackBottleneck;
 
-  // Attribute live member working state and unassigned member calls/rounds to each
+  // Attribute live member working state and unattributed member calls/rounds to each
   // member's primary open assigned plan node when workers have not bound currentNodeId.
-  const primaryOpenNodeByMember = new Map<string, string>();
+  // Segments created before assignment bind are recorded under `__coord:<member>` or
+  // `__unassigned`; direct node-scoped work always remains attributed to its own node.
+  const currentNodeByMember = new Map<string, string>();
+  for (const m of members) {
+    try {
+      const parsed = JSON.parse(m.policy) as { currentNodeId?: unknown };
+      if (typeof parsed.currentNodeId === "string" && parsed.currentNodeId.length > 0) {
+        currentNodeByMember.set(m.name, parsed.currentNodeId);
+      }
+    } catch {
+      // ignore malformed member policy
+    }
+  }
+  interface PrimaryLane {
+    readonly nodeId: string;
+    readonly explicit: boolean;
+    readonly running: boolean;
+  }
+  const primaryOpenByMember = new Map<string, PrimaryLane>();
+  const openOwnedLaneCount = new Map<string, number>();
   for (const lane of metrics.lanes) {
     const owner = lane.member ?? undefined;
     if (owner === undefined) continue;
@@ -678,36 +853,58 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
       lane.state === "superseded" ||
       lane.state === "dropped"
     ) continue;
-    if (lane.state === "running" || !primaryOpenNodeByMember.has(owner)) {
-      primaryOpenNodeByMember.set(owner, lane.nodeId);
+    openOwnedLaneCount.set(owner, (openOwnedLaneCount.get(owner) ?? 0) + 1);
+    const explicit = currentNodeByMember.get(owner) === lane.nodeId;
+    const candidate: PrimaryLane = { nodeId: lane.nodeId, explicit, running: lane.state === "running" };
+    const existing = primaryOpenByMember.get(owner);
+    if (
+      existing === undefined ||
+      (candidate.explicit && !existing.explicit) ||
+      (!existing.explicit && !candidate.explicit && candidate.running && !existing.running)
+    ) {
+      primaryOpenByMember.set(owner, candidate);
     }
   }
 
   const laneToNode = (lane: (typeof metrics.lanes)[number]): ProgressNode => {
     const owner = lane.member ?? undefined;
     const member = owner !== undefined ? memberByName.get(owner) : undefined;
-    const isPrimaryForMember = owner !== undefined && primaryOpenNodeByMember.get(owner) === lane.nodeId;
+    const primary = owner !== undefined ? primaryOpenByMember.get(owner) : undefined;
+    const isPrimaryForMember = owner !== undefined && primary?.nodeId === lane.nodeId;
+    const explicitPrimary = isPrimaryForMember && primary?.explicit === true;
+    const isCoordinator = member?.role === "coordinator";
+    const coordinatorPrimaryAllowed =
+      !isCoordinator ||
+      explicitPrimary ||
+      lane.state === "running" ||
+      lane.state === "claimed" ||
+      lane.state === "submitted" ||
+      (owner !== undefined && (openOwnedLaneCount.get(owner) ?? 0) === 1);
+    const fallbackAllowed = isPrimaryForMember && coordinatorPrimaryAllowed;
     const baseState = nodeStateToProgressState(lane.state, lane.waiting);
     const state: ProgressNodeState =
-      baseState === "waiting" && isPrimaryForMember && member?.state === "working" ? "active" : baseState;
+      baseState === "waiting" && fallbackAllowed && member?.state === "working" ? "active" : baseState;
     const nodeRow = nodeById.get(lane.nodeId);
     const baseRounds =
       unit === "turns"
         ? (turnsByNode.get(lane.nodeId) ?? 0)
         : Math.max(roundsByNode.get(lane.nodeId) ?? 0, nodeRow?.creditedRounds ?? 0);
-    const rawNodeRounds =
-      baseRounds > 0
-        ? baseRounds
-        : isPrimaryForMember && owner !== undefined
-          ? (unassignedRoundsByMember.get(owner) ?? 0)
-          : 0;
+    const fallbackRounds =
+      fallbackAllowed && owner !== undefined
+        ? unit === "turns"
+          ? (unattributedTurnsByMember.get(owner) ?? 0)
+          : (unattributedRoundsByMember.get(owner) ?? 0)
+        : 0;
+    const rawNodeRounds = baseRounds + fallbackRounds;
     const baseCalls = Math.max(callsByNode.get(lane.nodeId) ?? 0, factCallsByNode.get(lane.nodeId) ?? 0);
-    const nodeCalls =
-      baseCalls > 0
-        ? baseCalls
-        : isPrimaryForMember && owner !== undefined
-          ? Math.max(unassignedCallsByMember.get(owner) ?? 0, unassignedFactCallsByMember.get(owner) ?? 0)
-          : 0;
+    const fallbackCalls =
+      fallbackAllowed && owner !== undefined
+        ? Math.max(
+            unattributedCallsByMember.get(owner) ?? 0,
+            unattributedFactCallsByMember.get(owner) ?? 0,
+          )
+        : 0;
+    const nodeCalls = baseCalls + fallbackCalls;
     const activeTool = state === "active" && owner !== undefined ? activeToolByMember.get(owner) : undefined;
     const estRounds =
       nodeRow?.estimate !== null && nodeRow?.estimate !== undefined && nodeRow.estimate > 0
@@ -871,8 +1068,14 @@ function buildSwarmMissionSurfaceRow(
         ];
       })()
     : [];
+  const baseRow = buildMissionRow(db, mission, now);
+  const badge =
+    baseRow.badge !== undefined && baseRow.badge.trim().length > 0
+      ? baseRow.badge
+      : fallbackMissionBadge(baseRow.title);
   return {
-    ...buildMissionRow(db, mission, now),
+    ...baseRow,
+    ...(badge === undefined ? {} : { badge }),
     surfaceProgress: buildSwarmProgressSummary(db, mission.id, now),
     ...(latestRun === undefined ? {} : { run: latestRun.run }),
     memberSessions,
