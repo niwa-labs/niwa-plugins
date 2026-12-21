@@ -6,9 +6,21 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { action, actionRef } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
-import { createNiwa, testClock } from "@niwa-labs/niwa/testing";
+import {
+  baseStack,
+  createNiwa,
+  eventually,
+  fakeHarness,
+  git as gitPlugin,
+  openBoxes,
+  sessions,
+  testClock,
+  workflow,
+} from "@niwa-labs/niwa/testing";
+import { workflowList } from "@niwa-labs/niwa/workflow/records";
 import { z } from "zod";
 import { WorktreeCreated, WorktreeId, WorktreePinned } from "@niwa-labs/niwa/git/records";
+import { canonicalDigest } from "../src/external.ts";
 import { reportWorkInTx } from "../src/graph.ts";
 import { SWARM_ACTION_REFS } from "../src/actions.ts";
 import type { SwarmCommandKind as SupervisorCommandKind } from "../src/workflows/swarm-supervisor.ts";
@@ -33,6 +45,7 @@ import {
   swarmInboxTable,
   swarmJobsTable,
   swarmLand,
+  swarmLandExec,
   swarmLaunch,
   swarmMembersTable,
   swarmMissionsTable,
@@ -224,6 +237,7 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
         repoPath: repo,
         worktreePath: wt,
         baseRef: baseSha,
+        targetRef: "main",
         expectedBase: baseSha,
         expectedDigest: sourceSha,
         ownedPaths: ["src/alpha.ts"],
@@ -267,6 +281,7 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
         repoPath: repo,
         worktreePath: wt,
         baseRef: baseSha,
+        targetRef: "main",
         expectedDigest: sourceSha,
         ownedPaths: ["src/alpha.ts"],
       });
@@ -278,6 +293,14 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
       expect(res.baseDeltaFiles).toEqual(["src/beta.ts"]);
       expect(readFileSync(join(repo, "src", "alpha.ts"), "utf8")).toContain("2");
       expect(readFileSync(join(repo, "src", "beta.ts"), "utf8")).toContain("99");
+      // Confirm git diff vs moved target contains only candidate file, and vs pinned base contains both disjoint slices.
+      expect(git(repo, "diff", "--name-only", `${movedBase}..${res.toSha}`).split("\n").sort()).toEqual([
+        "src/alpha.ts",
+      ]);
+      expect(git(repo, "diff", "--name-only", `${baseSha}..${res.toSha}`).split("\n").sort()).toEqual([
+        "src/alpha.ts",
+        "src/beta.ts",
+      ]);
     } finally {
       rmSync(repo, { recursive: true, force: true });
       rmSync(wt, { recursive: true, force: true });
@@ -306,6 +329,7 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
           repoPath: repo,
           worktreePath: wt,
           baseRef: baseSha,
+          targetRef: "main",
           ownedPaths: ["src/alpha.ts"],
         }),
       ).toThrow(/overlaps candidate paths/i);
@@ -327,7 +351,7 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
       writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 5;\n");
 
       expect(() =>
-        executeRealGitLand({ repoPath: repo, worktreePath: wt, baseRef: baseSha }),
+        executeRealGitLand({ repoPath: repo, worktreePath: wt, baseRef: baseSha, targetRef: "main" }),
       ).toThrow(/uncommitted/i);
 
       git(wt, "add", "src/alpha.ts");
@@ -335,7 +359,7 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
       writeFileSync(join(repo, "src", "beta.ts"), "export const beta = 5;\n");
 
       expect(() =>
-        executeRealGitLand({ repoPath: repo, worktreePath: wt, baseRef: baseSha }),
+        executeRealGitLand({ repoPath: repo, worktreePath: wt, baseRef: baseSha, targetRef: "main" }),
       ).toThrow(/uncommitted/i);
     } finally {
       rmSync(repo, { recursive: true, force: true });
@@ -1053,6 +1077,15 @@ describe("Chaos gates: unread mentions, running jobs/subagents, out-of-scope, mi
           expectedDigest: shaB,
         }),
       ).toThrow(/expected branch "main"/i);
+      // SHA-only baseRef with NO explicit targetRef MUST fail closed even on a branch sharing baseSha!
+      expect(() =>
+        executeRealGitLand({
+          repoPath: repo,
+          worktreePath: wt,
+          baseRef: baseSha,
+          expectedDigest: shaB,
+        }),
+      ).toThrow(/explicit pinned target branch/i);
       expect(git(repo, "rev-parse", "HEAD")).toBe(otherSha);
       git(repo, "checkout", "main");
 
@@ -1160,6 +1193,7 @@ describe("Chaos gates: unread mentions, running jobs/subagents, out-of-scope, mi
           repoPath: repo,
           worktreePath: wt,
           baseRef: baseSha,
+          targetRef: "main",
           recoveryExpectedTargetSha: preMergeHead,
           expectedDigest: sourceSha,
         }),
@@ -1175,6 +1209,7 @@ describe("Chaos gates: unread mentions, running jobs/subagents, out-of-scope, mi
         repoPath: repo,
         worktreePath: wt,
         baseRef: baseSha,
+        targetRef: "main",
         recoveryExpectedTargetSha: preMergeHead,
         expectedDigest: sourceSha,
         ownedPaths: ["src/alpha.ts"],
@@ -1191,6 +1226,7 @@ describe("Chaos gates: unread mentions, running jobs/subagents, out-of-scope, mi
         repoPath: repo,
         worktreePath: wt,
         baseRef: baseSha,
+        targetRef: "main",
         recoveryExpectedTargetSha: preMergeHead,
         expectedDigest: sourceSha,
       });
@@ -1749,6 +1785,7 @@ describe("Exhaustive registered swarm.* visibility/category invariant", () => {
         "swarm.bind": "internal",
         "swarm.bind-session": "internal",
         "swarm.provision-session": "internal",
+        "swarm.land-exec": "internal",
         "swarm.drain": "internal",
         "swarm.ack": "internal",
         "swarm.checkpoint": "internal",
@@ -1844,4 +1881,247 @@ describe("Exhaustive registered swarm.* visibility/category invariant", () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+});
+
+describe("Unmocked real swarm-supervisor pending land intent recovery", () => {
+  test("real supervisor drains pending land intent, recovers interrupted MERGE_HEAD, and lands on pinned branch", async () => {
+    const repo = makeTempDir("swarm-sup-land-repo");
+    const wt = makeTempDir("swarm-sup-land-wt");
+    const homeDir = makeTempDir("swarm-sup-land-home");
+    const fake = fakeHarness();
+    const stack = baseStack();
+    const host = createNiwa({ home: homeDir, clock: testClock(START) });
+    host.use(
+      ...stack.plugins.filter((p) => p.name !== "sessions"),
+      sessions({
+        harnesses: [fake.binding],
+        sandbox: openBoxes(),
+        niwaMcp: { command: "echo", args: [] },
+      }),
+      gitPlugin({ cleanup: false }),
+      swarm({
+        registerBuiltinWorkflow: true,
+        autoStartSupervisor: true,
+        catalog: [
+          {
+            harness: String(fake.instance.id),
+            model: "default",
+            displayName: "Fake Harness",
+            efforts: [],
+            supportsMcp: true,
+            supportsResume: true,
+            supportsLiveSteer: false,
+            recommendedRoles: ["coordinator", "worker", "verifier"],
+            vendor: "fake",
+          },
+        ],
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "sup-land-repo",
+          local: repo,
+          base: "main",
+        }),
+        presets: [
+          {
+            id: "sup-land-preset",
+            title: "Supervisor Land Preset",
+            description: "Tests real supervisor land-exec",
+            workspaceMode: "inherit",
+            requireIndependentReview: true,
+            maxLiveMembers: 4,
+            maxDepth: 2,
+            coordinatorModel: { harness: String(fake.instance.id), model: "default" },
+            policy: {
+              defaultWorkspaceMode: "inherit",
+              requireIndependentReview: true,
+            },
+          },
+        ],
+      }),
+      workflow({ scheduledPrompts: false }),
+    );
+    try {
+      const { baseSha } = initRepo(repo);
+      addWorktree(repo, wt, "feat-sup-land");
+      writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 321;\n");
+      git(wt, "add", "src/alpha.ts");
+      git(wt, "commit", "-m", "Alpha 321");
+      const sourceSha = git(wt, "rev-parse", "HEAD");
+
+      // Advance main on disjoint src/beta.ts
+      writeFileSync(join(repo, "src", "beta.ts"), "export const beta = 654;\n");
+      git(repo, "add", "src/beta.ts");
+      git(repo, "commit", "-m", "Beta 654 on main");
+      const preMergeHead = git(repo, "rev-parse", "HEAD");
+
+      // Leave an interrupted 3-way merge BEFORE commit for THIS exact sourceSha!
+      git(repo, "merge", "--no-commit", "--no-ff", sourceSha);
+      expect(git(repo, "rev-parse", "MERGE_HEAD")).toBe(sourceSha);
+
+      await host.serve();
+      await eventually(async () => {
+        const { items } = await host.call(workflowList, {});
+        return items.some((i) => i.builtin?.plugin === "swarm");
+      }, 60_000, "Swarm supervisor was not registered");
+
+      const launched = await host.call(swarmLaunch, {
+        rootPin: { id: "root_sup_land", rev: 1 },
+        profile: "sup-land-preset",
+        goal: "Recover pending land via real supervisor",
+        key: "launch-sup-land",
+      });
+      const mission = launched.mission;
+
+      // Wait for supervisor to bind to mission
+      await eventually(
+        () => {
+          const row = host.db.client
+            .select({ run: swarmMissionsTable.run })
+            .from(swarmMissionsTable)
+            .where(eq(swarmMissionsTable.id, mission))
+            .get();
+          return Boolean(row?.run);
+        },
+        20_000,
+        "Supervisor did not bind to mission",
+      );
+
+      // Register branch workspace and insert a durable pending `land` intent (simulating host crash
+      // after Phase 1 committed intent and mid-3-way-merge before commit).
+      const db = host.db;
+      db.client
+        .insert(swarmWorkspacesTable)
+        .values({
+          m: mission,
+          id: "ws_sup_feat",
+          physicalKey: `${repo}:ws_sup_feat`,
+          mode: "branch",
+          rootPin: JSON.stringify({ id: "root_sup_land", rev: 1 }),
+          base: baseSha,
+          treeId: "wt-sup1ab",
+          pathRef: wt,
+          cacheId: null,
+          holder: null,
+          initialManifest: "{}",
+          state: "active",
+          landedRef: null,
+        })
+        .run();
+
+      const intentPayload = {
+        workspace: "ws_sup_feat",
+        base: baseSha,
+        digest: sourceSha,
+        approval: "owner-sup-ok",
+      };
+      const intentDigest = canonicalDigest({
+        kind: "land",
+        member: null,
+        gen: null,
+        payload: intentPayload,
+      });
+      db.client
+        .insert(swarmCommandsTable)
+        .values({
+          m: mission,
+          id: "cmd_pending_land_1",
+          actor: "owner",
+          key: "sup-land-key-1",
+          digest: intentDigest,
+          kind: "land",
+          payloadRef: "art_intent_placeholder",
+          payloadJson: JSON.stringify(intentPayload),
+          member: null,
+          gen: null,
+          expectedRev: null,
+          state: "pending",
+          epoch: 1,
+          fence: 0,
+          claimBatch: null,
+          due: START,
+          resultRef: null,
+          resultJson: JSON.stringify({
+            phase: "intent",
+            intentTargetSha: preMergeHead,
+            pinnedTargetRef: "main",
+          }),
+          reason: null,
+        })
+        .run();
+
+      // Wake supervisor via an actionable board post / plan patch so it drains `cmd_pending_land_1`.
+      await host.call(swarmPost, {
+        mission,
+        key: "wake-sup-for-land",
+        channel: "main",
+        body: "Trigger supervisor drain for pending land recovery",
+      });
+
+      // Real supervisor must invoke `swarm.land-exec`, abort partial MERGE_HEAD, apply clean 3-way
+      // merge onto `main`, ack command, and mark workspace `landed`.
+      await eventually(
+        () => {
+          const cmdRow = db.client
+            .select({ state: swarmCommandsTable.state, resultJson: swarmCommandsTable.resultJson })
+            .from(swarmCommandsTable)
+            .where(and(eq(swarmCommandsTable.m, mission), eq(swarmCommandsTable.id, "cmd_pending_land_1")))
+            .get();
+          return cmdRow?.state === "acknowledged";
+        },
+        30_000,
+        "Real supervisor did not drain and acknowledge pending land intent",
+      );
+
+      const finalCmd = db.client
+        .select({
+          state: swarmCommandsTable.state,
+          fence: swarmCommandsTable.fence,
+          resultJson: swarmCommandsTable.resultJson,
+        })
+        .from(swarmCommandsTable)
+        .where(and(eq(swarmCommandsTable.m, mission), eq(swarmCommandsTable.id, "cmd_pending_land_1")))
+        .get()!;
+      expect(finalCmd.state).toBe("acknowledged");
+      const receipt = JSON.parse(finalCmd.resultJson ?? "{}") as {
+        mode?: string;
+        applied?: boolean;
+        toSha?: string;
+        landed?: boolean;
+      };
+      expect(receipt.mode).toBe("3-way");
+      expect(receipt.applied).toBe(true);
+      expect(receipt.landed).toBe(true);
+
+      const landedHead = git(repo, "rev-parse", "HEAD");
+      expect(landedHead).not.toBe(preMergeHead);
+      expect(receipt.toSha).toBe(landedHead);
+      expect(readFileSync(join(repo, "src", "alpha.ts"), "utf8")).toContain("321");
+      expect(readFileSync(join(repo, "src", "beta.ts"), "utf8")).toContain("654");
+      expect(git(repo, "status", "--porcelain")).toBe("");
+
+      const finalWs = db.client
+        .select({ state: swarmWorkspacesTable.state, landedRef: swarmWorkspacesTable.landedRef })
+        .from(swarmWorkspacesTable)
+        .where(and(eq(swarmWorkspacesTable.m, mission), eq(swarmWorkspacesTable.id, "ws_sup_feat")))
+        .get()!;
+      expect(finalWs.state).toBe("landed");
+      expect(finalWs.landedRef).toBe(landedHead);
+
+      // Re-invoking fenced `swarm.land-exec` after ack is rejected (zero double writes).
+      await expect(
+        host.call(swarmLandExec, {
+          mission,
+          epoch: 1,
+          id: "cmd_pending_land_1",
+          fence: finalCmd.fence,
+        }),
+      ).rejects.toThrow(/Inactive Swarm land command/i);
+    } finally {
+      host.close();
+      rmSync(homeDir, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(wt, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

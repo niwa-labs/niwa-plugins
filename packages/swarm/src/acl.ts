@@ -94,6 +94,7 @@ export type SwarmVerb =
   | "bind"
   | "bind-session"
   | "provision-session"
+  | "land-exec"
   | "drain"
   | "ack"
   | "checkpoint"
@@ -103,6 +104,7 @@ const INTERNAL_VERBS = new Set<SwarmVerb>([
   "bind",
   "bind-session",
   "provision-session",
+  "land-exec",
   "drain",
   "ack",
   "checkpoint",

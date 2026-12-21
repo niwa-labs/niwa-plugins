@@ -479,11 +479,20 @@ export function executeRealGitLand(params: ExecuteLandParams): ExecuteLandResult
   const currentBranch = readGitCurrentBranch(repoPath);
 
   // Enforce that `repoPath` is checked out on the intended target branch/ref (never merge onto arbitrary HEAD).
+  // For a SHA-only baseRef with no explicit `targetRef`, fail closed for mutating landings so an unrelated
+  // branch that happens to share `baseSha` as an ancestor can never be mutated silently.
   const isBaseBranch =
     runGit(repoPath, ["show-ref", "--verify", "--quiet", `refs/heads/${baseRef}`], {
       allowFailure: true,
     }).exit === 0;
   const requiredBranch = targetRef ?? (isBaseBranch ? baseRef : undefined);
+  if (requiredBranch === undefined && missionKind !== "survey") {
+    throw new SwarmDomainError({
+      status: "conflict",
+      code: "target-branch-required",
+      message: `Landing against commit SHA base "${baseRef.slice(0, 12)}" requires an explicit pinned target branch`,
+    });
+  }
   if (requiredBranch !== undefined && currentBranch !== requiredBranch) {
     throw new SwarmDomainError({
       status: "conflict",

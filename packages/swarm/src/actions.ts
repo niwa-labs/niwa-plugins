@@ -896,6 +896,32 @@ export const swarmProvisionSession = actionRef("swarm.provision-session", {
   }),
 });
 
+export const swarmLandExec = actionRef("swarm.land-exec", {
+  internal: true,
+  description: "Fenced idempotent execution and crash recovery of a durable pending Swarm land intent.",
+  input: z.strictObject({
+    mission: MissionIdSchema,
+    epoch: z.number().int().positive(),
+    id: z.string().min(1).max(128),
+    fence: z.number().int().positive(),
+  }),
+  output: z.strictObject({
+    landed: z.literal(true),
+    workspace: z.string().min(1).max(128),
+    base: z.string().min(1).max(128),
+    mode: z.enum(["ff-only", "3-way"]),
+    applied: z.boolean(),
+    recovered: z.boolean(),
+    fromSha: z.string().min(1).max(128),
+    toSha: z.string().min(1).max(128),
+    files: z.array(z.string()),
+    baseDeltaFiles: z.array(z.string()),
+    patchId: z.string().min(1).max(128).nullable(),
+    waivedRebase: z.boolean(),
+    landedRef: z.string().min(1).max(128),
+  }),
+});
+
 export const swarmDrain = actionRef("swarm.drain", {
   description: "Internal supervisor command drain folding due ticks and claiming bounded commands.",
   input: z.strictObject({
@@ -1017,6 +1043,7 @@ export const SWARM_ACTION_REFS = [
   swarmBind,
   swarmBindSession,
   swarmProvisionSession,
+  swarmLandExec,
   swarmDrain,
   swarmAck,
   swarmCheckpoint,

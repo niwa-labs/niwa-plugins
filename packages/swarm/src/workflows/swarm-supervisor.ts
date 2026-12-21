@@ -138,6 +138,7 @@ export default workflow(
       "swarm.bind",
       "swarm.bind-session",
       "swarm.provision-session",
+      "swarm.land-exec",
       "swarm.drain",
       "swarm.ack",
       "swarm.checkpoint",
@@ -667,37 +668,12 @@ export default workflow(
                 break;
               }
               case "land": {
-                const p = cmd.payload as {
-                  workspace?: string;
-                  base?: string;
-                  digest?: string;
-                  approval?: string;
-                  executedByHost?: boolean;
-                  landedRef?: string;
-                  mode?: string;
-                  applied?: boolean;
-                  fromSha?: string;
-                  toSha?: string;
-                  files?: string[];
-                  patchId?: string | null;
-                  waivedRebase?: boolean;
-                };
-                if (p.executedByHost !== true || typeof p.landedRef !== "string" || p.landedRef.length === 0) {
-                  throw new Error("land command missing verified host landing receipt");
-                }
-                result = {
-                  landed: true,
-                  workspace: p.workspace ?? null,
-                  base: p.base ?? null,
-                  mode: p.mode ?? null,
-                  applied: p.applied === true,
-                  fromSha: p.fromSha ?? null,
-                  toSha: p.toSha ?? null,
-                  files: Array.isArray(p.files) ? p.files : [],
-                  patchId: p.patchId ?? null,
-                  waivedRebase: p.waivedRebase === true,
-                  landedRef: p.landedRef,
-                };
+                const landRes = (await niwa.call(
+                  "swarm.land-exec",
+                  { mission, epoch, id: cmd.id, fence: cmd.fence },
+                  { key: `${baseKey}-land-exec` },
+                )) as Record<string, unknown>;
+                result = landRes;
                 break;
               }
               case "pause":
