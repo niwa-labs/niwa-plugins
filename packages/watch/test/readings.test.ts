@@ -207,6 +207,39 @@ describe("sessions", () => {
     expect(read(model, me, 9 * MINUTE)).toMatchObject({ state: "working" });
   });
 
+  test("hyphenated reverse events wait for a person and release on answer or cancel", () => {
+    const named = { harness: "claude", native: "abc" };
+    const model = modelOf([...turn(0), row("session.reverse-asked", { id: "rev-1", session: named }, MINUTE)]);
+    expect(read(model, me, 30 * MINUTE)).toMatchObject({ state: "waiting-human", since: MINUTE });
+    model.apply(row("session.reverse-asked", { id: "rev-2", session: named }, 2 * MINUTE));
+    expect(read(model, me, 30 * MINUTE)).toMatchObject({ state: "waiting-human" });
+    model.apply(row("session.reverse-answered", { id: "rev-1", session: named, by: "starter" }, 3 * MINUTE));
+    expect(read(model, me, 30 * MINUTE)).toMatchObject({ state: "waiting-human" });
+    model.apply(row("session.reverse-answered", { id: "rev-2", session: named, by: "starter" }, 4 * MINUTE));
+    expect(read(model, me, 5 * MINUTE)).toMatchObject({ state: "working", last: 4 * MINUTE });
+    model.apply(row("session.reverse-asked", { id: "rev-3", session: named }, 6 * MINUTE));
+    expect(read(model, me, 7 * MINUTE)).toMatchObject({ state: "waiting-human" });
+    model.apply(row("session.reverse-cancelled", { id: "rev-3", session: named }, 8 * MINUTE));
+    expect(read(model, me, 9 * MINUTE)).toMatchObject({ state: "working" });
+    // Dotted and hyphenated names name the same question.
+    model.apply(row("session.reverse.asked", { id: "rev-4", session: named }, 10 * MINUTE));
+    expect(read(model, me, 11 * MINUTE)).toMatchObject({ state: "waiting-human" });
+    model.apply(row("session.reverse-answered", { id: "rev-4", session: named, by: "starter" }, 12 * MINUTE));
+    expect(read(model, me, 13 * MINUTE)).toMatchObject({ state: "working" });
+  });
+
+  test("a reverse question settled by a grant or remembered answer does not wait for a person", () => {
+    const named = { harness: "claude", native: "abc" };
+    const model = modelOf([...turn(0), row("session.reverse.asked", { id: "rev-g", session: named, route: "grant" }, MINUTE)]);
+    expect(read(model, me, 2 * MINUTE)).toMatchObject({ state: "working", last: MINUTE });
+    model.apply(row("session.reverse.asked", { id: "rev-m", session: named, route: "remembered" }, 3 * MINUTE));
+    expect(read(model, me, 4 * MINUTE)).toMatchObject({ state: "working", last: 3 * MINUTE });
+    model.apply(row("session.reverse.asked", { id: "rev-s", session: named, route: "starter" }, 5 * MINUTE));
+    expect(read(model, me, 6 * MINUTE)).toMatchObject({ state: "waiting-human" });
+    model.apply(row("session.reverse.answered", { id: "rev-s", session: named, by: "starter" }, 7 * MINUTE));
+    expect(read(model, me, 8 * MINUTE)).toMatchObject({ state: "working", last: 7 * MINUTE });
+  });
+
   test("a child session's stuck condition bubbles to its parent and is not alerted on its own", () => {
     const childRef = { harness: "claude", native: "child" };
     const child = sessionSubject("claude", "child");
@@ -261,6 +294,55 @@ describe("sessions", () => {
     ]);
     expect(read(model, child, 11 * MINUTE)?.kind).toBeUndefined();
     expect(read(model, me, 11 * MINUTE)).toMatchObject({ state: "stuck", kind: "silent" });
+  });
+
+  test("a child whose parent ended surfaces its own stall instead of being swallowed", () => {
+    const parentRef = { harness: "claude", native: "abc" };
+    const childRef = { harness: "claude", native: "child" };
+    const child = sessionSubject("claude", "child");
+    const model = modelOf([
+      row("session.started", { session: ME, id: "s-1" }, 0),
+      row("session.turn-started", { session: ME, turn: 1 }, 0),
+      row("session.started", { session: childRef, id: "s-child", parentSession: parentRef }, 0),
+      row("session.turn-started", { session: childRef, turn: 1 }, 0),
+      row("session.ended", { session: ME }, MINUTE),
+    ]);
+    expect(read(model, me, 15 * MINUTE)).toBeUndefined();
+    expect(read(model, child, 15 * MINUTE)).toEqual({ subject: child, state: "stuck", kind: "silent", since: 10 * MINUTE, last: 0 });
+    expect(transitions(model.flags(), model.readings(15 * MINUTE))).toEqual([
+      { type: "stuck", data: { subject: child, since: 10 * MINUTE, last: 0, kind: "silent" } },
+    ]);
+  });
+
+  test("a child whose parent was never followed still alerts on its own stall", () => {
+    const childRef = { harness: "claude", native: "child" };
+    const child = sessionSubject("claude", "child");
+    const model = modelOf([
+      row("session.started", { session: childRef, id: "s-child", parentSession: { harness: "claude", native: "missing" } }, 0),
+      row("session.turn-started", { session: childRef, turn: 1 }, 0),
+    ]);
+    expect(read(model, child, 11 * MINUTE)).toEqual({ subject: child, state: "stuck", kind: "silent", since: 10 * MINUTE, last: 0 });
+  });
+
+  test("a child bubbles its stall to the nearest live parent when an intermediate parent ends", () => {
+    const grandRef = { harness: "claude", native: "grand" };
+    const parentRef = { harness: "claude", native: "abc" };
+    const childRef = { harness: "claude", native: "child" };
+    const grand = sessionSubject("claude", "grand");
+    const child = sessionSubject("claude", "child");
+    const model = modelOf([
+      row("session.started", { session: grandRef, id: "s-grand", stuckAfter: 60 * MINUTE }, 0),
+      row("session.turn-started", { session: grandRef, turn: 1 }, 0),
+      row("session.started", { session: ME, id: "s-parent", parentSession: grandRef }, 0),
+      row("session.turn-started", { session: ME, turn: 1 }, 0),
+      row("session.started", { session: childRef, id: "s-child", parentSession: parentRef }, 0),
+      row("session.turn-started", { session: childRef, turn: 1 }, 0),
+      row("session.ended", { session: ME }, MINUTE),
+    ]);
+    expect(read(model, child, 11 * MINUTE)).toMatchObject({ state: "working" });
+    expect(read(model, child, 11 * MINUTE)?.kind).toBeUndefined();
+    expect(read(model, grand, 11 * MINUTE)).toEqual({ subject: grand, state: "stuck", kind: "silent", since: 10 * MINUTE, last: 0 });
+    expect(transitions(model.flags(), model.readings(11 * MINUTE)).map((one) => (one.type === "stuck" ? one.data.subject : undefined))).toEqual([grand]);
   });
 
   test("a session of another harness is unknown when first seen, working with its progress, idle when it pauses", () => {
@@ -657,6 +739,26 @@ describe("the time the watch was not looking", () => {
     expect(read(model, me, 101 * MINUTE)).toMatchObject({ state: "stuck", kind: "silent", since: 10 * MINUTE });
     expect(transitions(model.flags(), model.readings(101 * MINUTE))).toEqual([]);
   });
+
+  test("a flagged parent stays stuck across downtime even when its child is healthy", () => {
+    const childRef = { harness: "claude", native: "child" };
+    const child = sessionSubject("claude", "child");
+    const parentRef = { harness: "claude", native: "abc" };
+    const model = new Model(12 * MINUTE);
+    for (const one of [
+      row("session.started", { session: ME, id: "s-1" }, 0),
+      row("session.turn-started", { session: ME, turn: 1 }, 0),
+      row("session.started", { session: childRef, id: "s-child", parentSession: parentRef }, 0),
+      row("session.turn-started", { session: childRef, turn: 1 }, 0),
+      row("session.activity", { session: childRef, tool: "Bash", sig: "awake" }, 9 * MINUTE),
+      row("watch.stuck", { subject: me, since: 10 * MINUTE, last: 0, kind: "silent" }, 10 * MINUTE),
+    ]) {
+      model.apply(one);
+    }
+    expect(read(model, me, 13 * MINUTE)).toEqual({ subject: me, state: "stuck", kind: "silent", since: 10 * MINUTE, last: 0 });
+    expect(read(model, child, 13 * MINUTE)).toMatchObject({ state: "working", last: 9 * MINUTE });
+    expect(transitions(model.flags(), model.readings(13 * MINUTE))).toEqual([]);
+  });
 });
 
 describe("flags and transitions", () => {
@@ -699,6 +801,9 @@ describe("what the service reads", () => {
       "session.activity",
       "session.reverse.asked",
       "session.reverse.answered",
+      "session.reverse-asked",
+      "session.reverse-answered",
+      "session.reverse-cancelled",
       "history.session.unwatched",
       "workflow.run.pause-requested",
       "workflow.run.continued",

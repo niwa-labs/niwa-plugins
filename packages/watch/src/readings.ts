@@ -85,6 +85,7 @@ const Activity = z.object({
   sig: z.unknown().optional(),
   parentSession: z.unknown().optional(),
 });
+const ReverseAsked = z.object({ id: Text, session: SessionNamed, route: z.string().optional() });
 const Reverse = z.object({ id: Text, session: SessionNamed });
 const OfRun = z.object({ run: RunName });
 const Scope = z.object({ run: RunName, scope: Text, shield: z.boolean().optional() });
@@ -276,6 +277,8 @@ export class Model {
   private readonly requests = new Map<string, Subject>();
   private readonly sleeps = new Map<string, Subject>();
   private readonly open = new Map<Subject, OpenFlag>();
+  /** The nearest parent each subject named, kept after a parent ends so a child bubbles to the nearest live ancestor. */
+  private readonly parentLinks = new Map<Subject, Subject>();
   /** The position of the last record applied: a record at or before it was seen already. */
   private seen = 0;
 
@@ -331,7 +334,7 @@ export class Model {
         track.base = "idle";
         track.last = at;
         if (data.data.stuckAfter !== undefined) track.stuckAfter = data.data.stuckAfter;
-        track.parent = this.parentOf(data.data.parentSession);
+        this.setParent(track, this.parentOf(data.data.parentSession));
         return;
       }
       case "session.turn-started": {
@@ -360,7 +363,7 @@ export class Model {
         if (track.base !== "working") this.become(track, "working", at);
         track.last = at;
         const parent = this.parentOf(data.data.parentSession);
-        if (parent !== undefined) track.parent = parent;
+        if (parent !== undefined) this.setParent(track, parent);
         // Only a call of a tool with a signature names an operation that can repeat; any other sign of life is just that.
         if (data.data.tool !== undefined) {
           const sig = signatureOf(data.data.sig);
@@ -608,16 +611,24 @@ export class Model {
         track.last = at;
         return;
       }
-      case "session.reverse.asked": {
-        const data = Reverse.safeParse(row.data);
+      case "session.reverse.asked":
+      case "session.reverse-asked": {
+        const data = ReverseAsked.safeParse(row.data);
         if (!data.success) return;
         const track = this.known(sessionSubjectOf(data.data.session));
         if (track === undefined) return;
+        // A question the session's grant or its memory of an answer settles is not one a person waits on.
+        if (data.data.route !== undefined && data.data.route !== "starter") {
+          track.last = at;
+          return;
+        }
         track.reversed.add(data.data.id);
         return;
       }
       case "session.reverse.answered":
-      case "session.reverse.cancelled": {
+      case "session.reverse.cancelled":
+      case "session.reverse-answered":
+      case "session.reverse-cancelled": {
         const data = Reverse.safeParse(row.data);
         if (!data.success) return;
         const track = this.known(sessionSubjectOf(data.data.session));
@@ -678,23 +689,25 @@ export class Model {
   }
 
   /**
-   * The readings of every subject, with the condition of a child session bubbled to its parent:
-   * a child is not alerted on its own, and the parent carries what holds it. A child that has its
-   * own benign state keeps it; one that would be stuck or looping is read as its base or held state.
+   * The readings of every subject, with the condition of a child session bubbled to its nearest
+   * live parent: a child is not alerted on its own, and the parent carries what holds it. A child
+   * that has its own benign state keeps it; one that would be stuck or looping is read as its base
+   * or held state. A child with no live parent is an orphan: what holds it is read as its own.
    */
   private effectiveReadings(now: number, settings: Settings): Map<Subject, Reading> {
     const children = new Map<Subject, Track[]>();
+    const parents = new Map<Track, Subject | undefined>();
     for (const track of this.tracks.values()) {
-      if (track.parent === undefined) continue;
-      const list = children.get(track.parent) ?? [];
+      const parent = this.liveParentOf(track);
+      parents.set(track, parent);
+      if (parent === undefined) continue;
+      const list = children.get(parent) ?? [];
       list.push(track);
-      children.set(track.parent, list);
+      children.set(parent, list);
     }
     const own = new Map<Track, Reading>();
     for (const track of this.tracks.values()) {
-      // A parent's stuck flag may have been its child's condition, which is bubbled afresh from the
-      // child: keeping the old flag would hold the parent stuck after the child recovered.
-      own.set(track, this.reading(track, now, settings, !children.has(track.subject)));
+      own.set(track, this.reading(track, now, settings));
     }
     const done = new Map<Track, { readonly condition?: Reading; readonly final: Reading }>();
     const visiting = new Set<Track>();
@@ -711,7 +724,7 @@ export class Model {
         const bubbled: Reading = { ...candidate, subject: track.subject };
         if (condition === undefined || betterCondition(bubbled, condition)) condition = bubbled;
       }
-      const final = track.parent !== undefined ? (condition === undefined ? ownReading : this.benignReading(track)) : (condition ?? ownReading);
+      const final = parents.get(track) !== undefined ? (condition === undefined ? ownReading : this.benignReading(track)) : (condition ?? ownReading);
       const result = { ...(condition === undefined ? {} : { condition }), final };
       visiting.delete(track);
       done.set(track, result);
@@ -727,7 +740,7 @@ export class Model {
     return { subject: track.subject, state: this.heldState(track) ?? track.base, since: track.since, last: track.last };
   }
 
-  private reading(track: Track, now: number, settings: Settings, honorFlagged = true): Reading {
+  private reading(track: Track, now: number, settings: Settings): Reading {
     const shape = (state: Reading["state"], since: number, kind?: StuckKind): Reading => ({
       subject: track.subject,
       state,
@@ -755,11 +768,18 @@ export class Model {
     const quiet = settings.silentAfter;
     const allowed = track.stuckAfter ?? quiet;
     // A silence the watch flagged lasts until a sign of life: it is not counted again from a later floor.
-    const flagged = honorFlagged ? this.open.get(track.subject) : undefined;
-    if (flagged?.kind === "silent" && flagged.last === track.last) return shape("stuck", flagged.since, "silent");
+    // A flag bubbled from a child carries the child's last sign and condition start, so it is not this
+    // track's own flag unless it is no earlier than this track could have been flagged by itself.
+    const flagged = this.open.get(track.subject);
+    const ownFlag =
+      flagged !== undefined && flagged.kind === "silent" && flagged.last === track.last && flagged.since >= track.last + allowed
+        ? flagged
+        : undefined;
     // Time the watch was not looking does not count as quiet.
     const lastSign = Math.max(track.last, this.floor);
-    if (now - lastSign >= allowed) return shape("stuck", lastSign + allowed, "silent");
+    const ownSince = lastSign + allowed;
+    if (now - lastSign >= allowed) return shape("stuck", ownFlag === undefined ? ownSince : Math.min(ownSince, ownFlag.since), "silent");
+    if (ownFlag !== undefined) return shape("stuck", ownFlag.since, "silent");
     return shape("working", track.since);
   }
 
@@ -796,6 +816,8 @@ export class Model {
 
   private create(subject: Subject, kind: Track["kind"], at: number): Track | undefined {
     if (this.gone.has(subject)) return undefined;
+    // A subject that begins again names its parent anew; an ended one keeps its link only for its children.
+    this.parentLinks.delete(subject);
     const track: Track = {
       subject,
       kind,
@@ -819,6 +841,25 @@ export class Model {
     if (value === undefined || value === null) return undefined;
     const parsed = SessionNamed.safeParse(value);
     return parsed.success ? sessionSubjectOf(parsed.data) : undefined;
+  }
+
+  /** Record the parent of a subject, keeping it after the parent ends so its children find a live ancestor. */
+  private setParent(track: Track, parent: Subject | undefined): void {
+    track.parent = parent;
+    if (parent === undefined) this.parentLinks.delete(track.subject);
+    else this.parentLinks.set(track.subject, parent);
+  }
+
+  /** The nearest ancestor of a subject that is still followed, if one is. */
+  private liveParentOf(track: Track): Subject | undefined {
+    const seen = new Set<Subject>([track.subject]);
+    let parent = track.parent;
+    while (parent !== undefined && !seen.has(parent)) {
+      if (this.tracks.has(parent)) return parent;
+      seen.add(parent);
+      parent = this.parentLinks.get(parent);
+    }
+    return undefined;
   }
 
   /** The track of a subject that begins or begins again: a start or a new turn is a reason to follow it. */

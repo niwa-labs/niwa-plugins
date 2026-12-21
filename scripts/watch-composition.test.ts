@@ -4,7 +4,13 @@
 import { expect, test } from "bun:test";
 
 import { actionName } from "@niwa-labs/niwa/core";
-import { SessionActivity, SessionRefSchema, SessionStarted, SessionTurnStarted } from "@niwa-labs/niwa/sessions/records";
+import {
+  SessionActivity,
+  SessionRefSchema,
+  SessionReverseAsked,
+  SessionStarted,
+  SessionTurnStarted,
+} from "@niwa-labs/niwa/sessions/records";
 import { baseStack, createNiwa, eventually, openBoxes, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import type { TestClock } from "@niwa-labs/niwa/testing";
 
@@ -112,6 +118,52 @@ test("real sessions records bubble a child session's stall to its parent through
     await clock.advance(MINUTE);
     expect(await watchFlags(niwa)).toContainEqual(expect.objectContaining({ type: "watch.recovered", data: { subject: parent, kind: "silent", since: START + 5 * MINUTE } }));
     expect(await niwa.call(watchGet, { subject: parent })).toMatchObject({ state: "working" });
+  });
+});
+
+test("real sessions activity without a signature keeps a session working and never loops it", async () => {
+  await withComposition(async ({ niwa }) => {
+    const ref = `${HARNESS} s-2`;
+    const me = sessionSubject(HARNESS, "s-2");
+    await niwa.emit(SessionStarted, { session: refOf(ref), id: "s-dddddd" as never });
+    await niwa.emit(SessionTurnStarted, { session: refOf(ref), turn: 1 });
+    for (let n = 1; n <= 25; n += 1) await niwa.emit(SessionActivity, { session: refOf(ref), tool: "Bash" });
+    expect(await niwa.call(watchGet, { subject: me })).toMatchObject({ state: "working", last: START });
+    expect((await niwa.call(watchGet, { subject: me })).kind).toBeUndefined();
+  });
+});
+
+test("real sessions records with a granted reverse question leave the session working, not waiting for a person", async () => {
+  await withComposition(async ({ niwa, clock }) => {
+    const ref = `${HARNESS} s-3`;
+    const me = sessionSubject(HARNESS, "s-3");
+    const question = {
+      kind: "permission" as const,
+      title: "Run tool",
+      options: [{ id: "allow" as never, label: "Allow once", flavor: "allow_once" as const }],
+      subject: { tool: "Bash", kind: "execute", target: "ls" },
+    };
+    await niwa.emit(SessionStarted, { session: refOf(ref), id: "s-eeeeee" as never });
+    await niwa.emit(SessionTurnStarted, { session: refOf(ref), turn: 1 });
+    await niwa.emit(SessionReverseAsked, {
+      id: "rev-grant" as never,
+      session: refOf(ref),
+      route: "grant",
+      starter: { kind: "owner" },
+      question,
+      raw: { method: "permission", params: {} },
+    });
+    await niwa.emit(SessionReverseAsked, {
+      id: "rev-remembered" as never,
+      session: refOf(ref),
+      route: "remembered",
+      starter: { kind: "owner" },
+      question,
+      raw: { method: "permission", params: {} },
+    });
+    expect(await niwa.call(watchGet, { subject: me })).toMatchObject({ state: "working", last: START });
+    await clock.advance(MINUTE);
+    expect(await niwa.call(watchGet, { subject: me })).toMatchObject({ state: "working" });
   });
 });
 
