@@ -744,6 +744,7 @@ export const swarmLand = actionRef("swarm.land", {
     base: z.string().min(1).max(128),
     digest: z.string().min(1).max(128),
     approval: z.string().min(1).max(256),
+    targetRef: z.string().min(1).max(128).optional(),
   }),
   output: AckSchema,
 });

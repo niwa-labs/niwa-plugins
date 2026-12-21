@@ -73,8 +73,22 @@ export interface MissionPolicy {
   readonly buildProfileId?: string | null;
   readonly budget?: MissionBudget;
   readonly missionKind?: MissionKind;
+  readonly targetBranch?: string;
   readonly cleanup?: WorktreeCleanupPolicy;
   readonly coordinatorModel: ModelSpec;
+}
+
+/** Pinned target branch persisted at mission launch for SHA-only base landings, if present. */
+export function missionTargetBranchOf(
+  mission: Pick<typeof swarmMissionsTable.$inferSelect, "policy">,
+): string | undefined {
+  try {
+    const b = (JSON.parse(mission.policy) as { targetBranch?: unknown }).targetBranch;
+    if (typeof b === "string" && b.trim().length > 0) return b.trim();
+  } catch {
+    // Fallback to undefined on malformed/legacy JSON
+  }
+  return undefined;
 }
 
 /** Mission kind persisted on the mission policy (`"build" | "survey" | "artifact"`), defaulting to `"build"`. */

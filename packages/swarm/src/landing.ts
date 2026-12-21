@@ -197,20 +197,42 @@ export interface GitScopeCheckResult {
 export function verifyGitScope(params: {
   worktreePath: string;
   baseRef: string;
+  /** Optional pinned target branch whose tip descends from `baseRef`, used so rebased branches exclude upstream commits. */
+  targetBranchRef?: string;
   ownedPaths?: readonly string[];
   nodePaths?: readonly string[];
   missionKind?: MissionKind;
   includeWorkingTree?: boolean;
 }): GitScopeCheckResult {
-  const { worktreePath, baseRef, ownedPaths = [], nodePaths = [], missionKind = "build" } = params;
+  const { worktreePath, baseRef, targetBranchRef, ownedPaths = [], nodePaths = [], missionKind = "build" } = params;
   const baseSha = resolveGitCommit(worktreePath, baseRef);
   const headSha = resolveGitCommit(worktreePath, "HEAD");
-  const files = listGitDiffPaths(worktreePath, baseSha, {
+
+  // When a pinned target branch exists and descends from `baseSha`, compute diff and patch-id
+  // relative to `merge-base(targetBranchRef, HEAD)` so clean rebases onto advanced `main`
+  // exclude unrelated upstream commits from `main`.
+  let diffBaseSha = baseSha;
+  if (targetBranchRef !== undefined) {
+    const targetRes = runGit(worktreePath, ["rev-parse", "--verify", `${targetBranchRef}^{commit}`], {
+      allowFailure: true,
+    });
+    if (targetRes.exit === 0) {
+      const targetSha = targetRes.stdout.trim();
+      const ancRes = runGit(worktreePath, ["merge-base", "--is-ancestor", baseSha, targetSha], {
+        allowFailure: true,
+      });
+      if (ancRes.exit === 0) {
+        diffBaseSha = resolveGitMergeBase(worktreePath, targetSha, headSha);
+      }
+    }
+  }
+
+  const files = listGitDiffPaths(worktreePath, diffBaseSha, {
     includeWorkingTree: params.includeWorkingTree ?? true,
-    rangeSpec: "triple",
+    rangeSpec: "dotdot",
     headRef: headSha,
   });
-  const patchId = computeGitPatchId(worktreePath, baseSha, headSha);
+  const patchId = computeGitPatchId(worktreePath, diffBaseSha, headSha);
 
   if (missionKind === "survey") {
     if (files.length > 0) {
@@ -259,6 +281,70 @@ export interface CleanRebaseWaiverResult {
 }
 
 /**
+ * Verify an explicit unbroken host-recorded clean-rebase chain from `anchorDigest` to
+ * `candidateDigest`, where every hop (`rebase-waiver`) and the anchor itself share the exact same
+ * non-empty `git patch-id --stable === currentPatchId`.
+ * When `requireAcceptedAnchor` is true, `anchorDigest` must have an acceptance entry
+ * (`kind === "accepted" | "acceptance"`) with that matching `patchId`.
+ */
+export function verifyCleanRebaseChain(params: {
+  evidence: readonly EvidenceEntry[];
+  anchorDigest: string;
+  candidateDigest: string;
+  currentPatchId?: string | null;
+  requireAcceptedAnchor?: boolean;
+}): CleanRebaseWaiverResult {
+  const { evidence, anchorDigest, candidateDigest, currentPatchId, requireAcceptedAnchor } = params;
+  if (!currentPatchId || currentPatchId.trim().length === 0) {
+    return { matched: false, viaWaiver: false, patchId: null, originSha: null, chainLength: 0 };
+  }
+  const targetPatchId = currentPatchId.trim();
+
+  const anchors = new Map<string, string>();
+  const acceptedAnchors = new Set<string>();
+  const links = new Map<string, Array<{ fromSha: string; patchId: string }>>();
+
+  for (const entry of evidence) {
+    if (!entry.patchId || entry.patchId.trim().length === 0) continue;
+    const pid = entry.patchId.trim();
+    if (entry.kind === "rebase-waiver" && entry.fromSha && entry.toSha) {
+      const list = links.get(entry.toSha) ?? [];
+      list.push({ fromSha: entry.fromSha, patchId: pid });
+      links.set(entry.toSha, list);
+    } else if (entry.digest || entry.toSha) {
+      const key = entry.toSha ?? entry.digest!;
+      anchors.set(key, pid);
+      if (entry.digest) anchors.set(entry.digest, pid);
+      if (entry.kind === "accepted" || entry.kind === "acceptance") {
+        acceptedAnchors.add(key);
+        if (entry.digest) acceptedAnchors.add(entry.digest);
+      }
+    }
+  }
+
+  const anchorPid = anchors.get(anchorDigest);
+  if (anchorPid === undefined || anchorPid !== targetPatchId) {
+    return { matched: false, viaWaiver: false, patchId: targetPatchId, originSha: null, chainLength: 0 };
+  }
+  if (requireAcceptedAnchor && !acceptedAnchors.has(anchorDigest)) {
+    return { matched: false, viaWaiver: false, patchId: targetPatchId, originSha: null, chainLength: 0 };
+  }
+
+  const chainLen = findWaiverChainLength(links, anchorDigest, candidateDigest, targetPatchId);
+  if (chainLen === null || chainLen < 1) {
+    return { matched: false, viaWaiver: false, patchId: targetPatchId, originSha: null, chainLength: 0 };
+  }
+
+  return {
+    matched: true,
+    viaWaiver: true,
+    patchId: targetPatchId,
+    originSha: anchorDigest,
+    chainLength: chainLen,
+  };
+}
+
+/**
  * Verify either an exact digest match OR an explicit unbroken chained clean-rebase waiver preserving
  * the exact same non-empty `git patch-id --stable` across every step `C1 -> C2 -> ... -> Ck`.
  * Fails closed if:
@@ -292,48 +378,12 @@ export function verifyCleanRebaseWaiver(params: {
     };
   }
 
-  // Waiver path requires a concrete non-empty patch-id on the candidate.
-  if (!currentPatchId || currentPatchId.trim().length === 0) {
-    return { matched: false, viaWaiver: false, patchId: null, originSha: null, chainLength: 0 };
-  }
-  const targetPatchId = currentPatchId.trim();
-
-  // Gather anchor patch-ids from acceptance/submitted/patch-id evidence entries.
-  const anchors = new Map<string, string>(); // digest -> patchId
-  const links = new Map<string, Array<{ fromSha: string; patchId: string }>>(); // toSha -> list of incoming edges
-
-  for (const entry of evidence) {
-    if (!entry.patchId || entry.patchId.trim().length === 0) continue;
-    const pid = entry.patchId.trim();
-    if (entry.kind === "rebase-waiver" && entry.fromSha && entry.toSha) {
-      const list = links.get(entry.toSha) ?? [];
-      list.push({ fromSha: entry.fromSha, patchId: pid });
-      links.set(entry.toSha, list);
-    } else if (entry.digest) {
-      anchors.set(entry.digest, pid);
-    }
-  }
-
-  // Require an explicit anchor with exact matching patch-id.
-  const expectedAnchor = nodeDigest;
-  const expectedAnchorPatchId = anchors.get(expectedAnchor);
-  if (expectedAnchorPatchId === undefined || expectedAnchorPatchId !== targetPatchId) {
-    return { matched: false, viaWaiver: false, patchId: targetPatchId, originSha: null, chainLength: 0 };
-  }
-
-  // Require an explicit unbroken chain of `rebase-waiver` edges where every hop matches `targetPatchId`.
-  const chainLen = findWaiverChainLength(links, expectedAnchor, candidateDigest, targetPatchId);
-  if (chainLen === null || chainLen < 1) {
-    return { matched: false, viaWaiver: false, patchId: targetPatchId, originSha: null, chainLength: 0 };
-  }
-
-  return {
-    matched: true,
-    viaWaiver: true,
-    patchId: targetPatchId,
-    originSha: expectedAnchor,
-    chainLength: chainLen,
-  };
+  return verifyCleanRebaseChain({
+    evidence,
+    anchorDigest: nodeDigest,
+    candidateDigest,
+    currentPatchId,
+  });
 }
 
 function findWaiverChainLength(
@@ -661,18 +711,19 @@ export function executeRealGitLand(params: ExecuteLandParams): ExecuteLandResult
     }
   }
 
-  // Verify expectedDigest (exact commit SHA, exact patch-id, or chained clean-rebase waiver via matching patch-id)
+  // Verify expectedDigest (exact commit SHA, exact patch-id, or host-verified unbroken clean-rebase
+  // waiver chain from a prior accepted anchor commit to `sourceSha` with matching patch-id).
   let waivedRebase = false;
   if (expectedDigest !== undefined) {
     const directMatch =
       expectedDigest === sourceSha || (patchId !== null && expectedDigest === patchId);
     if (!directMatch) {
-      const waiver = verifyCleanRebaseWaiver({
+      const waiver = verifyCleanRebaseChain({
         evidence,
+        anchorDigest: expectedDigest,
         candidateDigest: sourceSha,
-        reviewedDigest: expectedDigest,
-        nodeDigest: expectedDigest,
         currentPatchId: patchId,
+        requireAcceptedAnchor: true,
       });
       if (!waiver.matched) {
         throw new SwarmDomainError({

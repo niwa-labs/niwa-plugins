@@ -605,6 +605,12 @@ export class SwarmProjector {
 
     const rawState = type === "session.operation.queued" ? "queued" : String(data.state ?? "");
     const prevState = member.state as MemberState;
+    if (prevState === "blocked" || member.wakeTripped === 1) {
+      if (rawState === "failed" || rawState === "expired") {
+        this.handleAdmissionFailed(tx, mission, member, generation, data, at);
+      }
+      return;
+    }
 
     if (rawState === "queued" || rawState === "retry_due" || rawState === "reserved") {
       const genericWait: GenericWait = {
@@ -722,7 +728,7 @@ export class SwarmProjector {
         ),
       )
       .run();
-    if (isMemberStoppedByUser(member)) return;
+    if (isMemberStoppedByUser(member) || member.state === "blocked" || member.wakeTripped === 1) return;
 
     const prevState = member.state as MemberState;
     const reason = (
@@ -939,6 +945,8 @@ export class SwarmProjector {
       member.state === "killed" ||
       member.state === "retiring" ||
       member.state === "switching" ||
+      member.state === "blocked" ||
+      member.wakeTripped === 1 ||
       isMemberStoppedByUser(member)
     ) {
       return;
@@ -1959,16 +1967,39 @@ export class SwarmProjector {
     );
     let effectiveMember = member;
     if (member.wakeFingerprint !== null && progressFp !== member.wakeFingerprint) {
-      tx.update(swarmMembersTable)
-        .set({ wakeStreak: 0, wakeTripped: 0, wakeFingerprint: progressFp })
-        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
-        .run();
-      effectiveMember = { ...member, wakeStreak: 0, wakeTripped: 0, wakeFingerprint: progressFp };
       // Only allow progress to lift a circuit-breaker block; MCP/failure/other blocks stay sticky.
       if (prevState === "blocked") {
         if (member.wakeTripped !== 1 || !member.reason?.startsWith("circuit-breaker:")) {
+          tx.update(swarmMembersTable)
+            .set({ wakeStreak: 0, wakeTripped: 0, wakeFingerprint: progressFp })
+            .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+            .run();
           return;
         }
+        tx.update(swarmMembersTable)
+          .set({
+            state: "waiting",
+            reason: null,
+            wakeStreak: 0,
+            wakeTripped: 0,
+            wakeFingerprint: progressFp,
+          })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
+        effectiveMember = {
+          ...member,
+          state: "waiting",
+          reason: null,
+          wakeStreak: 0,
+          wakeTripped: 0,
+          wakeFingerprint: progressFp,
+        };
+      } else {
+        tx.update(swarmMembersTable)
+          .set({ wakeStreak: 0, wakeTripped: 0, wakeFingerprint: progressFp })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
+        effectiveMember = { ...member, wakeStreak: 0, wakeTripped: 0, wakeFingerprint: progressFp };
       }
     } else if (prevState === "blocked" || member.wakeTripped === 1) {
       // Never clear MCP/failure/circuit-breaker blocked state on late or paired settlements.
