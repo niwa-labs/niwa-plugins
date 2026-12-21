@@ -229,7 +229,10 @@ export function verifyGitScope(params: {
 
   const files = listGitDiffPaths(worktreePath, diffBaseSha, {
     includeWorkingTree: params.includeWorkingTree ?? true,
-    rangeSpec: "dotdot",
+    // Always use triple-dot so when no targetBranchRef resolves, upstream commits that advanced on
+    // `baseRef` after branching are excluded (and when `diffBaseSha` is already a merge-base
+    // ancestor of `headSha`, triple-dot matches dotdot).
+    rangeSpec: "triple",
     headRef: headSha,
   });
   const patchId = computeGitPatchId(worktreePath, diffBaseSha, headSha);
