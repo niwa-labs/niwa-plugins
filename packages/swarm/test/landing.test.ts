@@ -2125,3 +2125,271 @@ describe("Unmocked real swarm-supervisor pending land intent recovery", () => {
     }
   }, 30_000);
 });
+
+describe("End-to-end host-verified rebase chain (A -> B -> C) and pinned target branch (#114)", () => {
+  test("public actions verify A -> B -> C clean rebases, reject altered/unreviewed/broken chains, and block wrong descendant checkout", async () => {
+    const repo = makeTempDir("swarm-e2e-chain-repo");
+    const wt = makeTempDir("swarm-e2e-chain-wt");
+    const { baseSha } = initRepo(repo);
+    addWorktree(repo, wt, "feat-chain");
+    const { host, rootPin, cleanup } = await makeTestHost(repo);
+    try {
+      const launched = await host.call(swarmLaunch, {
+        rootPin,
+        profile: "land-preset",
+        goal: "End-to-end clean rebase chain",
+        key: "launch-chain",
+      });
+      const mission = launched.mission;
+      const db = host.db;
+
+      await host.call(swarmAdd, {
+        mission,
+        key: "add-chain-w",
+        name: "writer",
+        brief: "Implement alpha",
+        ownedPaths: ["src/alpha.ts"],
+      });
+      db.client
+        .insert(swarmWorkspacesTable)
+        .values({
+          m: mission,
+          id: "ws_chain",
+          physicalKey: `${repo}:ws_chain`,
+          mode: "branch",
+          rootPin: JSON.stringify(rootPin),
+          base: baseSha,
+          treeId: "wt-ch01ab",
+          pathRef: wt,
+          cacheId: null,
+          holder: null,
+          initialManifest: "{}",
+          state: "active",
+          landedRef: null,
+        })
+        .run();
+      db.client
+        .update(swarmMembersTable)
+        .set({ workspace: "ws_chain" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "writer")))
+        .run();
+
+      await host.call(swarmPlanPatch, {
+        mission,
+        key: "plan-chain",
+        baseRev: 0,
+        reason: "Add alpha node",
+        ops: [
+          { op: "phase", id: "p1", title: "P1", ordinal: 1 },
+          { op: "thread", id: "t1", phase: "p1", ordinal: 1, title: "T1", goal: "G1" },
+          { op: "addNode", id: "n-chain", thread: "t1", title: "Alpha", owner: "writer", paths: ["src/alpha.ts"] },
+        ],
+      });
+
+      // --- Commit A: submit & accept via public actions (NO injected waiver evidence!) ---
+      writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 500;\n");
+      git(wt, "add", "src/alpha.ts");
+      git(wt, "commit", "-m", "Alpha 500");
+      const shaA = git(wt, "rev-parse", "HEAD");
+
+      await host.call(swarmWorkReport, {
+        mission,
+        key: "sub-a",
+        node: "n-chain",
+        state: "submitted",
+        digest: shaA,
+        refs: ["commit:a"],
+      });
+      await host.call(swarmWorkReport, {
+        mission,
+        key: "acc-a",
+        node: "n-chain",
+        state: "accepted",
+        digest: shaA,
+        refs: ["review:a"],
+      });
+
+      // --- First clean rebase A -> B after disjoint main advance ---
+      writeFileSync(join(repo, "src", "beta.ts"), "export const beta = 20;\n");
+      git(repo, "add", "src/beta.ts");
+      git(repo, "commit", "-m", "Beta 20 on main");
+      git(wt, "rebase", "main");
+      const shaB = git(wt, "rev-parse", "HEAD");
+      expect(shaB).not.toBe(shaA);
+
+      await host.call(swarmWorkReport, {
+        mission,
+        key: "sub-b",
+        node: "n-chain",
+        state: "submitted",
+        digest: shaB,
+        refs: ["commit:b"],
+      });
+
+      // --- Second clean rebase B -> C after another disjoint main advance ---
+      writeFileSync(join(repo, "src", "beta.ts"), "export const beta = 30;\n");
+      git(repo, "add", "src/beta.ts");
+      git(repo, "commit", "-m", "Beta 30 on main");
+      const mainAfterBeta30 = git(repo, "rev-parse", "HEAD");
+      git(wt, "rebase", "main");
+      const shaC = git(wt, "rev-parse", "HEAD");
+      expect(shaC).not.toBe(shaB);
+
+      await host.call(swarmWorkReport, {
+        mission,
+        key: "sub-c",
+        node: "n-chain",
+        state: "submitted",
+        digest: shaC,
+        refs: ["commit:c"],
+      });
+
+      // Host must have recorded A -> B and B -> C rebase-waiver edges automatically!
+      const evAfterC = JSON.parse(
+        db.client
+          .select({ evidence: swarmNodesTable.evidence })
+          .from(swarmNodesTable)
+          .where(and(eq(swarmNodesTable.m, mission), eq(swarmNodesTable.id, "n-chain")))
+          .get()!.evidence,
+      ) as EvidenceEntry[];
+      const waiverHops = evAfterC.filter((e) => e.kind === "rebase-waiver");
+      expect(waiverHops.some((h) => h.fromSha === shaA && h.toSha === shaB)).toBe(true);
+      expect(waiverHops.some((h) => h.fromSha === shaB && h.toSha === shaC)).toBe(true);
+
+      // Prior review A survives BOTH clean rebases A -> B -> C on public accept!
+      const accCViaA = await host.call(swarmWorkReport, {
+        mission,
+        key: "acc-c-via-a",
+        node: "n-chain",
+        state: "accepted",
+        digest: shaA,
+        refs: ["review:a-survives-abc"],
+      });
+      expect(accCViaA.node.state).toBe("accepted");
+
+      // Unreviewed digest MUST fail closed on public land!
+      const revBeforeUnrev = db.client
+        .select({ rev: swarmMissionsTable.rev })
+        .from(swarmMissionsTable)
+        .where(eq(swarmMissionsTable.id, mission))
+        .get()!.rev;
+      await expect(
+        host.call(swarmLand, {
+          mission,
+          key: "land-unreviewed",
+          expectedRev: revBeforeUnrev,
+          workspace: "ws_chain",
+          base: baseSha,
+          digest: "9".repeat(40),
+          approval: "owner-ok",
+        }),
+      ).rejects.toThrow(/does not match source/i);
+
+      // Wrong descendant checkout: switch repo to a NEW branch descending from baseSha -> MUST fail closed!
+      git(repo, "checkout", "-b", "wrong-descendant");
+      const wrongDescHead = git(repo, "rev-parse", "HEAD");
+      const revBeforeWrong = db.client
+        .select({ rev: swarmMissionsTable.rev })
+        .from(swarmMissionsTable)
+        .where(eq(swarmMissionsTable.id, mission))
+        .get()!.rev;
+      await expect(
+        host.call(swarmLand, {
+          mission,
+          key: "land-wrong-desc",
+          expectedRev: revBeforeWrong,
+          workspace: "ws_chain",
+          base: baseSha,
+          digest: shaA,
+          approval: "owner-ok",
+        }),
+      ).rejects.toThrow(/expected branch "main"/i);
+      expect(git(repo, "rev-parse", "HEAD")).toBe(wrongDescHead);
+      git(repo, "checkout", "main");
+
+      // Real public swarm.land with PRIOR review digest A succeeds against rebased C on pinned `main`!
+      const revBeforeLand = db.client
+        .select({ rev: swarmMissionsTable.rev })
+        .from(swarmMissionsTable)
+        .where(eq(swarmMissionsTable.id, mission))
+        .get()!.rev;
+      const landOk = await host.call(swarmLand, {
+        mission,
+        key: "land-chain-ok",
+        expectedRev: revBeforeLand,
+        workspace: "ws_chain",
+        base: baseSha,
+        digest: shaA,
+        approval: "owner-ok",
+      });
+      expect(landOk.state).toBe("acknowledged");
+      const landedHead = git(repo, "rev-parse", "HEAD");
+      expect(git(repo, "merge-base", shaC, landedHead)).toBe(shaC);
+      expect(git(repo, "diff", "--name-only", `${mainAfterBeta30}..${landedHead}`)).toBe("src/alpha.ts");
+      expect(readFileSync(join(repo, "src", "alpha.ts"), "utf8")).toContain("500");
+      expect(readFileSync(join(repo, "src", "beta.ts"), "utf8")).toContain("30");
+
+      const cmdReceipt = JSON.parse(
+        db.client
+          .select({ resultJson: swarmCommandsTable.resultJson })
+          .from(swarmCommandsTable)
+          .where(and(eq(swarmCommandsTable.m, mission), eq(swarmCommandsTable.key, "land-chain-ok")))
+          .get()!.resultJson ?? "{}",
+      ) as { waivedRebase?: boolean; toSha?: string };
+      expect(cmdReceipt.waivedRebase).toBe(true);
+      expect(cmdReceipt.toSha).toBe(landedHead);
+
+      // --- Altered patch negative test: modify 1 byte -> NO rebase-waiver hop, prior review A fails closed! ---
+      writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 501;\n");
+      git(wt, "add", "src/alpha.ts");
+      git(wt, "commit", "--amend", "--no-edit");
+      const shaAltered = git(wt, "rev-parse", "HEAD");
+
+      await host.call(swarmWorkReport, {
+        mission,
+        key: "sub-altered",
+        node: "n-chain",
+        state: "submitted",
+        digest: shaAltered,
+        refs: ["commit:altered"],
+      });
+      await expect(
+        host.call(swarmWorkReport, {
+          mission,
+          key: "acc-altered-via-a",
+          node: "n-chain",
+          state: "accepted",
+          digest: shaA,
+          refs: ["review:should-fail"],
+        }),
+      ).rejects.toThrow(/without a valid clean-rebase chain/i);
+
+      // --- Unpinned SHA-only mission (no launch targetBranch) fails closed without explicit targetRef! ---
+      const revBeforeUnpinned = db.client
+        .select({ rev: swarmMissionsTable.rev })
+        .from(swarmMissionsTable)
+        .where(eq(swarmMissionsTable.id, mission))
+        .get()!.rev;
+      db.client
+        .update(swarmMissionsTable)
+        .set({ policy: JSON.stringify({ defaultWorkspaceMode: "branch", requireIndependentReview: true }) })
+        .where(eq(swarmMissionsTable.id, mission))
+        .run();
+      await expect(
+        host.call(swarmLand, {
+          mission,
+          key: "land-no-pin",
+          expectedRev: revBeforeUnpinned,
+          workspace: "ws_chain",
+          base: baseSha,
+          digest: shaAltered,
+          approval: "owner-ok",
+        }),
+      ).rejects.toThrow(/explicit pinned target branch/i);
+    } finally {
+      cleanup();
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(wt, { recursive: true, force: true });
+    }
+  });
+});

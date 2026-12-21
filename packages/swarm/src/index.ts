@@ -163,6 +163,7 @@ import {
   readGitCurrentBranch,
   resolveGitCommit,
   runGit,
+  verifyCleanRebaseChain,
   verifyCleanRebaseWaiver,
   verifyGitScope,
 } from "./landing.ts";
@@ -218,6 +219,7 @@ import {
   commitGenerationSwitchInTx,
   filterCatalogByBudget,
   missionKindOf,
+  missionTargetBranchOf,
   modelAllowedByPolicy,
   finalizeKillInTx,
   requestKillInTx,
@@ -269,7 +271,7 @@ export { executeRestrictedEdit, EMPTY_FILE_DIGEST } from "./edit-broker.ts";
 export { hasCycle } from "./graph.ts";
 export { runMissionCleanup } from "./cleanup.ts";
 export type { CleanupResult } from "./cleanup.ts";
-export { missionCleanupPolicy, missionKindOf } from "./roster.ts";
+export { missionCleanupPolicy, missionKindOf, missionTargetBranchOf } from "./roster.ts";
 export { SWARM_COMMAND_KINDS, assertNever } from "./contracts.ts";
 export type { MissionKind, SwarmCommandKind } from "./contracts.ts";
 export {
@@ -283,6 +285,7 @@ export {
   readGitCurrentBranch,
   resolveGitCommit,
   runGit,
+  verifyCleanRebaseChain,
   verifyCleanRebaseWaiver,
   verifyGitScope,
 } from "./landing.ts";
@@ -764,6 +767,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             base?: unknown;
             digest?: unknown;
             approval?: unknown;
+            targetRef?: unknown;
           };
           const wsId = typeof intentPayload.workspace === "string" ? intentPayload.workspace : "";
           const base = typeof intentPayload.base === "string" ? intentPayload.base : "";
@@ -772,7 +776,10 @@ export function swarm(options: SwarmOptions = {}): Plugin {
 
           // Check cached completed receipt (idempotent; zero Git mutation or double writes).
           let recoveryExpectedTargetSha: string | undefined;
-          let pinnedTargetRef: string | undefined;
+          let pinnedTargetRef: string | undefined =
+            typeof intentPayload.targetRef === "string" && intentPayload.targetRef.length > 0
+              ? intentPayload.targetRef
+              : undefined;
           if (cmd.resultJson) {
             try {
               const parsed = JSON.parse(cmd.resultJson) as Record<string, unknown>;
@@ -1315,10 +1322,20 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             }
             const concurrent = getReservation();
             if (concurrent) return resume(concurrent);
+            const launchTargetBranch = (() => {
+              if (!isGitWorktree(resolvedRoot.local)) return undefined;
+              const isBaseBranch =
+                runGit(resolvedRoot.local, ["show-ref", "--verify", "--quiet", `refs/heads/${resolvedRoot.base}`], {
+                  allowFailure: true,
+                }).exit === 0;
+              if (isBaseBranch) return resolvedRoot.base;
+              return readGitCurrentBranch(resolvedRoot.local) ?? undefined;
+            })();
             const policy: MissionPolicy = {
               ...basePolicy,
               coordinatorModel,
               cleanup: input.cleanup ?? basePolicy.cleanup ?? "on-land",
+              ...(launchTargetBranch !== undefined ? { targetBranch: launchTargetBranch } : {}),
               ...(input.missionKind !== undefined
                 ? { missionKind: input.missionKind }
                 : basePolicy.missionKind !== undefined
@@ -3464,6 +3481,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               base: input.base,
               digest: input.digest,
               approval: input.approval,
+              ...(input.targetRef !== undefined ? { targetRef: input.targetRef } : {}),
             };
             const requestDigest = canonicalDigest({
               kind: "land",
@@ -3577,27 +3595,46 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 .get();
               const repoPath = rootWs?.pathRef ?? ws.pathRef;
 
-              // Pin the intended target branch inside the durable intent BEFORE any Git mutation.
+              // Never infer target branch from an arbitrary checkout during `swarm.land`.
+              // Resolution order for mutating landings:
+              // 1. Local branch named by `ws.base` (if caller supplies targetRef it must match).
+              // 2. Explicit `input.targetRef` (if launch pinned a targetBranch it must match).
+              // 3. `targetBranch` pinned at mission launch.
+              // 4. Otherwise fail closed with `target-branch-required`.
               let pinnedTargetRef: string | undefined;
               let preHead: string | undefined;
               if (isGitWorktree(repoPath)) {
+                const launchTargetBranch = missionTargetBranchOf(mission);
                 const isBaseBranch =
                   runGit(repoPath, ["show-ref", "--verify", "--quiet", `refs/heads/${ws.base}`], {
                     allowFailure: true,
                   }).exit === 0;
                 if (isBaseBranch) {
-                  pinnedTargetRef = ws.base;
-                } else {
-                  const curBranch = readGitCurrentBranch(repoPath);
-                  if (curBranch !== null) {
-                    pinnedTargetRef = curBranch;
-                  } else if (kind !== "survey") {
+                  if (input.targetRef !== undefined && input.targetRef !== ws.base) {
                     throw new SwarmDomainError({
                       status: "conflict",
-                      code: "target-branch-required",
-                      message: `Landing against commit SHA base "${ws.base.slice(0, 12)}" requires an explicit pinned target branch`,
+                      code: "target-branch-mismatch",
+                      message: `Requested targetRef "${input.targetRef}" does not match base branch "${ws.base}"`,
                     });
                   }
+                  pinnedTargetRef = ws.base;
+                } else if (input.targetRef !== undefined) {
+                  if (launchTargetBranch !== undefined && launchTargetBranch !== input.targetRef) {
+                    throw new SwarmDomainError({
+                      status: "conflict",
+                      code: "target-branch-mismatch",
+                      message: `Requested targetRef "${input.targetRef}" does not match launch-pinned target branch "${launchTargetBranch}"`,
+                    });
+                  }
+                  pinnedTargetRef = input.targetRef;
+                } else if (launchTargetBranch !== undefined) {
+                  pinnedTargetRef = launchTargetBranch;
+                } else if (kind !== "survey") {
+                  throw new SwarmDomainError({
+                    status: "conflict",
+                    code: "target-branch-required",
+                    message: `Landing against commit SHA base "${ws.base.slice(0, 12)}" requires an explicit pinned target branch`,
+                  });
                 }
                 try {
                   preHead = resolveGitCommit(repoPath, "HEAD");
