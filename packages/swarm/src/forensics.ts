@@ -58,13 +58,11 @@ export function redactPrivateText(value: unknown, maxChars: number): string {
   return boundedSafeText(redacted, maxChars);
 }
 
-/** Return a safe machine-readable failure.kind token. */
+/** Return a safe machine-readable failure.kind token strictly from known safe kinds. */
 export function sanitizeFailureKind(raw: unknown, fallback: string): string {
   if (typeof raw === "string") {
     const norm = raw.trim().toLowerCase();
     if (SAFE_FAILURE_KINDS.has(norm)) return norm;
-    const slug = norm.replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-    if (slug.length > 0) return slug;
   }
   return SAFE_FAILURE_KINDS.has(fallback) ? fallback : "failed";
 }

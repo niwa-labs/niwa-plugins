@@ -52,6 +52,7 @@ import {
   readGitHead,
   recordDedupedIncidentInTx,
   redactPrivateText,
+  sanitizeFailureKind,
 } from "../src/forensics.ts";
 import { clearStoppedByUserInTx } from "../src/recovery.ts";
 
@@ -172,6 +173,12 @@ describe("Forensics helpers", () => {
     expect(isUserStopRecord({ stoppedByUser: true })).toBe(true);
     expect(redactPrivateText("sk-1234567890abcdef @coordinator #42", 200)).toContain("<redacted>");
     expect(redactPrivateText("sk-1234567890abcdef @coordinator #42", 200)).not.toContain("sk-1234567890");
+
+    // Unknown or arbitrary failure.kind values never leak as public slugs.
+    expect(sanitizeFailureKind("RATE-LIMIT", "failed")).toBe("rate-limit");
+    expect(sanitizeFailureKind("secret-project-token-leak /Users/alice", "failed")).toBe("failed");
+    expect(sanitizeFailureKind("arbitrary_internal_error", "unknown")).toBe("unknown");
+    expect(sanitizeFailureKind("custom-slug", "not-a-safe-fallback")).toBe("failed");
   });
 
   test("collectGitStateHint reports compact HEAD and dirty counts without exposing paths", async () => {

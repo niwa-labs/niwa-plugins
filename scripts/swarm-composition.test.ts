@@ -294,21 +294,39 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
         );
       expect(stopIncidents).toHaveLength(0);
 
+      const isRevisionMismatch = (err: unknown): boolean =>
+        err instanceof Error && err.message.includes("Control revision mismatch");
+
+      const callWithRevRetry = async <T>(
+        fn: (expectedRev: number) => Promise<T>,
+      ): Promise<{ result: T; expectedRev: number }> => {
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          const st = await owner.call(swarmStatus, { mission: mission.id });
+          try {
+            return { result: await fn(st.rev), expectedRev: st.rev };
+          } catch (err) {
+            if (!isRevisionMismatch(err) || attempt === 5) throw err;
+          }
+        }
+        throw new Error("Exhausted Control revision mismatch retries");
+      };
+
       // Explicit owner resume clears stoppedByUser, provisions gen 2 via real supervisor, and delivers the queued mention!
-      const stBeforeResume = await owner.call(swarmStatus, { mission: mission.id });
-      const resumed = await owner.call(swarmResume, {
-        mission: mission.id,
-        member: "chaos-stop",
-        key: "owner-resume-chaos-stop",
-        expectedRev: stBeforeResume.rev,
-        reason: "Owner approved resuming chaos-stop",
-      });
+      const { result: resumed, expectedRev: resumeRev } = await callWithRevRetry((expectedRev) =>
+        owner.call(swarmResume, {
+          mission: mission.id,
+          member: "chaos-stop",
+          key: "owner-resume-chaos-stop",
+          expectedRev,
+          reason: "Owner approved resuming chaos-stop",
+        }),
+      );
       // Idempotent retry returns the same command receipt
       const retried = await owner.call(swarmResume, {
         mission: mission.id,
         member: "chaos-stop",
         key: "owner-resume-chaos-stop",
-        expectedRev: stBeforeResume.rev,
+        expectedRev: resumeRev,
         reason: "Owner approved resuming chaos-stop",
       });
       expect(retried.command).toBe(resumed.command);
@@ -356,13 +374,14 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
         "worker-turn-failure incident did not persist",
       );
 
-      const finalSt = await owner.call(swarmStatus, { mission: mission.id });
-      await owner.call(swarmCancel, {
-        mission: mission.id,
-        key: "cancel-chaos",
-        expectedRev: finalSt.rev,
-        reason: "Chaos test done",
-      });
+      await callWithRevRetry((expectedRev) =>
+        owner.call(swarmCancel, {
+          mission: mission.id,
+          key: "cancel-chaos",
+          expectedRev,
+          reason: "Chaos test done",
+        }),
+      );
       await host.call(workflowWait, { run: mission.run!, timeoutMs: 20_000 });
       await host.call(workflowWait, { run: started.run, timeoutMs: 20_000 });
     } finally {
