@@ -28,6 +28,7 @@ import {
   swarmAssignmentsTable,
   swarmCommandsTable,
   swarmGenerationsTable,
+  swarmInboxTable,
   swarmIncidentsTable,
   swarmInterrupt,
   swarmLaunch,
@@ -1120,5 +1121,222 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
       .where(and(eq(swarmIncidentsTable.m, mission), eq(swarmIncidentsTable.key, `${mission}:worker-turn-failure:merge-fp-1`)))
       .get()!;
     expect(JSON.parse(mergedInc.evidence)).toEqual(["#1", "art_first", "art_second"]);
+  });
+
+  test("circuit breaker lift on progress clears stale reason and delivers pending mention once; retained mentions redeliver on owner resume while unrelated blocks stay sticky", async () => {
+    const home = await tempHome();
+    homes.push(home);
+    const repo = initGitRepo(join(home.path, "repo"));
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    hosts.push(host);
+    host.use(
+      plugin("decl-cb-lift", (api) => {
+        api.declare(SessionTurnSettled, SessionMcpStatus);
+      }),
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({ id: pin.id, rev: pin.rev, label: "repo", local: repo, base: "main" }),
+      }),
+    );
+    await host.serve();
+
+    const { mission } = await host.call(swarmLaunch, {
+      rootPin: { id: "repo", rev: 1 },
+      profile: "standard",
+      goal: "Breaker lift and resume redelivery",
+      key: "launch-cb-lift",
+    });
+    await host.call(swarmAdd, { mission, key: "add-l1", name: "l1", brief: "Lift on progress" });
+    await host.call(swarmAdd, { mission, key: "add-l2", name: "l2", brief: "Resume redelivery" });
+    await host.call(swarmAdd, { mission, key: "add-l3", name: "l3", brief: "MCP stays blocked" });
+    bindMemberSession(host, mission, "coordinator", "fake coord-lift", "waiting");
+    bindMemberSession(host, mission, "l1", "fake l1-lift", "waiting");
+    bindMemberSession(host, mission, "l2", "fake l2-lift", "waiting");
+    bindMemberSession(host, mission, "l3", "fake l3-lift", "working");
+
+    const tripBreaker = async (name: string, sessionRef: string) => {
+      for (let i = 1; i <= WAKE_CIRCUIT_BREAKER_LIMIT; i += 1) {
+        await host.call(swarmPost, { mission, key: `${name}-w-${i}`, body: `@${name} ping ${i}` });
+        host.db.client
+          .update(swarmCommandsTable)
+          .set({ state: "acknowledged" })
+          .where(
+            and(
+              eq(swarmCommandsTable.m, mission),
+              eq(swarmCommandsTable.member, name),
+              eq(swarmCommandsTable.kind, "wake"),
+            ),
+          )
+          .run();
+        await host.emit(SessionTurnSettled, {
+          session: SessionRefSchema.parse(sessionRef),
+          operation: `op-${name}-${i}`,
+          result: { status: "completed", usage: { input: 5, output: 5 } },
+        });
+        if (i < WAKE_CIRCUIT_BREAKER_LIMIT) {
+          await eventually(
+            () =>
+              host.db.client
+                .select()
+                .from(swarmMembersTable)
+                .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, name)))
+                .get()?.state === "waiting",
+            10_000,
+            `${name} did not settle to waiting after wake ${i}`,
+          );
+        }
+      }
+      await eventually(
+        () => {
+          const r = host.db.client
+            .select()
+            .from(swarmMembersTable)
+            .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, name)))
+            .get();
+          return r?.state === "blocked" && r?.wakeTripped === 1;
+        },
+        10_000,
+        `Circuit breaker did not trip for ${name}`,
+      );
+    };
+
+    await tripBreaker("l1", "fake l1-lift");
+    await tripBreaker("l2", "fake l2-lift");
+
+    // Record MCP failure on l3 (must NOT lift on git commit/progress settlement!)
+    await host.emit(SessionMcpStatus, {
+      session: SessionRefSchema.parse("fake l3-lift"),
+      server: "niwa",
+      status: "failed",
+      error: "mcp lost",
+    });
+    await eventually(
+      () =>
+        host.db.client
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "l3")))
+          .get()?.state === "blocked",
+      10_000,
+      "l3 did not block on MCP failure",
+    );
+
+    // Post new direct mentions to l1, l2, l3 while blocked -> ALL retained pending in swarm_inbox
+    const m1 = await host.call(swarmPost, { mission, key: "after-trip-l1", body: "@l1 pending mention" });
+    const m2 = await host.call(swarmPost, { mission, key: "after-trip-l2", body: "@l2 pending for resume" });
+    await host.call(swarmPost, { mission, key: "after-mcp-l3", body: "@l3 stay blocked" });
+
+    const pendingL2 = host.db.client
+      .select()
+      .from(swarmInboxTable)
+      .where(
+        and(
+          eq(swarmInboxTable.m, mission),
+          eq(swarmInboxTable.member, "l2"),
+          eq(swarmInboxTable.seq, m2.seq),
+        ),
+      )
+      .get()!;
+    expect(pendingL2.state).toBe("pending");
+
+    // Advance git HEAD (real progress) and deliver late completed settlements to l1 and l3
+    commitFile(repo, "src/lift.ts", "export const lifted = true;\n", "Progress lifts breaker");
+
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake l1-lift"),
+      operation: "op-l1-late-progress",
+      result: { status: "completed", usage: { input: 5, output: 5 } },
+    });
+    // A second late settlement must NOT emit a duplicate wake
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake l1-lift"),
+      operation: "op-l1-late-progress-2",
+      result: { status: "completed", usage: { input: 5, output: 5 } },
+    });
+
+    await eventually(
+      () => {
+        const r = host.db.client
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "l1")))
+          .get();
+        return r?.wakeTripped === 0 && r?.reason === null && r?.state === "queued";
+      },
+      10_000,
+      "l1 breaker did not lift on progress settlement",
+    );
+    const l1After = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "l1")))
+      .get()!;
+    expect(l1After.wakeTripped).toBe(0);
+    expect(l1After.reason).toBeNull();
+    expect(l1After.state).toBe("queued");
+
+    const l1PendingWakes = host.db.client
+      .select()
+      .from(swarmCommandsTable)
+      .where(
+        and(
+          eq(swarmCommandsTable.m, mission),
+          eq(swarmCommandsTable.member, "l1"),
+          eq(swarmCommandsTable.kind, "wake"),
+          eq(swarmCommandsTable.state, "pending"),
+        ),
+      )
+      .all();
+    expect(l1PendingWakes).toHaveLength(1);
+    const l1WakePayload = JSON.parse(l1PendingWakes[0]!.payloadJson) as { seqs: number[] };
+    expect(l1WakePayload.seqs).toEqual([m1.seq]);
+
+    // Unrelated MCP block on l3 stays strictly blocked even after git HEAD progress + settlement
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake l3-lift"),
+      operation: "op-l3-late-progress",
+      result: { status: "completed", usage: { input: 5, output: 5 } },
+    });
+    const l3After = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "l3")))
+      .get()!;
+    expect(l3After.state).toBe("blocked");
+    expect(l3After.reason).toContain("mcp-failed:failed");
+
+    // Explicit owner resume on l2 clears breaker/reason and redelivers the retained pending mention
+    const stL2 = await host.call(swarmStatus, { mission });
+    await host.call(swarmResume, {
+      mission,
+      member: "l2",
+      key: "owner-resume-l2",
+      expectedRev: stL2.rev,
+      reason: "Owner resumed l2",
+    });
+    const l2After = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "l2")))
+      .get()!;
+    expect(l2After.gen).toBe(2);
+    expect(l2After.wakeTripped).toBe(0);
+    expect(l2After.reason).toBeNull();
+    const l2Prov = host.db.client
+      .select()
+      .from(swarmCommandsTable)
+      .where(
+        and(
+          eq(swarmCommandsTable.m, mission),
+          eq(swarmCommandsTable.member, "l2"),
+          eq(swarmCommandsTable.kind, "provision"),
+          eq(swarmCommandsTable.gen, 2),
+        ),
+      )
+      .get()!;
+    const l2ProvPayload = JSON.parse(l2Prov.payloadJson) as { wakeSeqs?: number[] };
+    expect(l2ProvPayload.wakeSeqs).toEqual([m2.seq]);
   });
 });
