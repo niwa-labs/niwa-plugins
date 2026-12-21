@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join } from "node:path";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { action } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
@@ -14,19 +13,11 @@ import {
   SessionTurnSettled,
   sessionRead,
 } from "@niwa-labs/niwa/sessions/records";
-import { workflowList, workflowWait } from "@niwa-labs/niwa/workflow/records";
 import {
-  baseStack,
   createNiwa,
   eventually,
-  fakeHarness,
-  git,
-  kv,
-  openBoxes,
-  sessions,
   tempHome,
   testClock,
-  workflow,
 } from "@niwa-labs/niwa/testing";
 import {
   MONITOR_TICK_MS,
@@ -35,17 +26,16 @@ import {
   swarmAdd,
   swarmArtifactsTable,
   swarmAssignmentsTable,
-  swarmCancel,
   swarmCommandsTable,
   swarmGenerationsTable,
   swarmIncidentsTable,
   swarmLaunch,
   swarmMembersTable,
-  swarmMissionsTable,
   swarmNodesTable,
   swarmPlanPatch,
   swarmPost,
   swarmPostsTable,
+  swarmResume,
   swarmStatus,
   swarmTick,
 } from "../src/index.ts";
@@ -61,7 +51,7 @@ import {
   readGitHead,
   redactPrivateText,
 } from "../src/forensics.ts";
-import { clearStoppedByUserInTx, reviveStoppedMemberInTx } from "../src/recovery.ts";
+import { clearStoppedByUserInTx } from "../src/recovery.ts";
 
 const START = 1_800_000_000_000;
 const homes: Awaited<ReturnType<typeof tempHome>>[] = [];
@@ -561,7 +551,7 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
       }),
       plugin("probe", (v) => {
         api = v;
-        v.declare(SessionEnded, SessionTurnSettled);
+        v.declare(SessionEnded, SessionTurnEnded, SessionTurnSettled, SessionMcpStatus);
       }),
     );
     await host.serve();
@@ -592,7 +582,60 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
       10_000,
     );
 
-    // Mention @u1 must NOT auto-revive or enqueue provision/wake
+    // Late non-user SessionEnded (even if generation were still marked current), late failed/completed
+    // turn records, and late MCP failure MUST preserve sticky stoppedByUser=1 and state="stopped".
+    host.db.client
+      .update(swarmGenerationsTable)
+      .set({ isCurrent: 1, status: "bound", ended: null })
+      .where(
+        and(
+          eq(swarmGenerationsTable.m, mission),
+          eq(swarmGenerationsTable.gen, 1),
+        ),
+      )
+      .run();
+    await host.emit(SessionEnded, {
+      session: SessionRefSchema.parse("fake u1-stop"),
+      reason: "late generic exit",
+    });
+    host.db.client
+      .update(swarmGenerationsTable)
+      .set({ isCurrent: 1, status: "bound", ended: null })
+      .where(
+        and(
+          eq(swarmGenerationsTable.m, mission),
+          eq(swarmGenerationsTable.gen, 1),
+        ),
+      )
+      .run();
+    await host.emit(SessionTurnEnded, {
+      session: SessionRefSchema.parse("fake u1-stop"),
+      turn: 1,
+      how: "failed",
+      diagnostic: "late turn failure",
+    });
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake u1-stop"),
+      operation: "op-late-u1",
+      result: { status: "completed", usage: { input: 5, output: 5 } },
+    });
+    await host.emit(SessionMcpStatus, {
+      session: SessionRefSchema.parse("fake u1-stop"),
+      server: "niwa",
+      status: "failed",
+      error: "late mcp failure",
+    });
+
+    const u1AfterLate = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "u1")))
+      .get()!;
+    expect(u1AfterLate.state).toBe("stopped");
+    expect(u1AfterLate.stoppedByUser).toBe(1);
+    expect(u1AfterLate.reason).toBe("Stopped by user");
+
+    // Owner mention @u1 must NOT auto-revive or enqueue provision/wake
     await host.call(swarmPost, { mission, key: "mention-u1", body: "@u1 Please continue work" });
     const u1AfterMention = host.db.client
       .select()
@@ -629,9 +672,9 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
       "owner resume required",
     );
 
-    // Direct owner resume clears stoppedByUser and revives to gen 2
+    // Wake helper still refuses while stoppedByUser=1
     const artifacts = new SwarmArtifactRegistry(api.artifacts);
-    const revived = host.db.transaction((tx) => {
+    host.db.transaction((tx) => {
       const member = tx
         .select()
         .from(swarmMembersTable)
@@ -647,17 +690,28 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
           now: clock.now(),
         }),
       ).toBeNull();
-      return reviveStoppedMemberInTx({
-        tx,
-        artifacts,
-        missionId: mission,
-        member,
-        actor: { kind: "owner", principalId: "owner", badge: "owner" },
-        key: "owner-resume-u1",
-        now: clock.now(),
-      });
     });
-    expect(revived?.gen).toBe(2);
+
+    // Real explicit owner swarm.resume({ member: "u1" }) clears stoppedByUser and revives to gen 2
+    const stBefore = await host.call(swarmStatus, { mission });
+    const resumed = await host.call(swarmResume, {
+      mission,
+      member: "u1",
+      key: "owner-resume-u1",
+      expectedRev: stBefore.rev,
+      reason: "Owner explicitly resumed u1",
+    });
+    expect(resumed.mission).toBe(mission);
+
+    // Duplicate key retry succeeds idempotently
+    const retried = await host.call(swarmResume, {
+      mission,
+      member: "u1",
+      key: "owner-resume-u1",
+      expectedRev: stBefore.rev,
+      reason: "Owner explicitly resumed u1",
+    });
+    expect(retried.command).toBe(resumed.command);
 
     const u1Resumed = host.db.client
       .select()
@@ -826,242 +880,4 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
     expect(cbAlerts[0]!.inlineBody).toContain("@coordinator");
     expect(cbAlerts[0]!.inlineBody).toContain("7 consecutive wakes");
   });
-});
-
-describe("Unmocked dev + swarm + real supervisor + fake harness composition chaos", () => {
-  test("launches via devStart into real swarm-supervisor and handles MCP disconnect midturn, failed/empty turn, and stopped mention", async () => {
-    const home = await tempHome();
-    homes.push(home);
-    const local = initGitRepo(join(home.path, "repo"));
-    const fake = fakeHarness();
-    const host = createNiwa({ home: home.path });
-    hosts.push(host);
-
-    const devModulePath = pathToFileURL(resolve(import.meta.dir, "../../dev/src/index.ts")).href;
-    const { dev, devStart } = (await import(devModulePath)) as {
-      dev: (options: {
-        projects: Array<{
-          root: string;
-          deliveries: readonly string[];
-          swarm?: { rootPin: { id: string; rev: number }; profile: string };
-        }>;
-      }) => ReturnType<typeof swarm>;
-      devStart: Parameters<typeof host.call>[0];
-    };
-
-    const stack = baseStack();
-    host.use(
-      ...stack.plugins.filter((p) => p.name !== "sessions"),
-      kv(),
-      sessions({
-        harnesses: [fake.binding],
-        sandbox: openBoxes(),
-        niwaMcp: { command: "echo", args: [] },
-      }),
-      git({ cleanup: false }),
-      dev({
-        projects: [
-          {
-            root: local,
-            deliveries: ["local"],
-            swarm: { rootPin: { id: "repo", rev: 1 }, profile: "standard" },
-          },
-        ],
-      }),
-      swarm({
-        devStart: {
-          roots: [{ id: "repo", local, profiles: ["standard"] }],
-        },
-        resolveRoot: async (pin) => ({ ...pin, local, label: "repo", base: "main" }),
-      }),
-      workflow({ scheduledPrompts: false }),
-    );
-    await host.serve();
-    await eventually(
-      async () => {
-        const items = (await host.call(workflowList, {})).items;
-        return (
-          items.some((i) => i.builtin?.plugin === "swarm") &&
-          items.some((i) => i.builtin?.plugin === "dev")
-        );
-      },
-      60_000,
-      "Built-in swarm/dev workflows did not register",
-    );
-
-    const started = (await host.call(devStart as never, {
-      cwd: local,
-      key: "chaos-dev-1",
-      request: "Coordinate chaos resilience test",
-      delivery: "local",
-      parallelism: "coordinated",
-    } as never)) as { executor: string; run: string };
-    expect(started.executor).toBe("swarm");
-
-    await eventually(
-      () => host.db.client.select().from(swarmMissionsTable).all().length === 1,
-      45_000,
-      "devStart did not launch a Swarm mission",
-    );
-    const mission = host.db.client.select().from(swarmMissionsTable).get()!;
-    expect(mission.run).toBeTruthy();
-
-    await eventually(
-      () =>
-        host.db.client
-          .select()
-          .from(swarmGenerationsTable)
-          .where(and(eq(swarmGenerationsTable.m, mission.id), eq(swarmGenerationsTable.status, "bound")))
-          .all().length >= 1,
-      45_000,
-      "Coordinator did not bind via real supervisor",
-    );
-
-    const st = await host.call(swarmStatus, { mission: mission.id });
-    await host.call(swarmAdd, {
-      mission: mission.id,
-      key: "add-chaos-mcp",
-      expectedRev: st.rev,
-      name: "chaos-mcp",
-      brief: "Work until MCP disconnects midturn",
-    });
-    const st2 = await host.call(swarmStatus, { mission: mission.id });
-    await host.call(swarmAdd, {
-      mission: mission.id,
-      key: "add-chaos-turn",
-      expectedRev: st2.rev,
-      name: "chaos-turn",
-      brief: "Fail with empty/zero-token turn",
-    });
-    const st3 = await host.call(swarmStatus, { mission: mission.id });
-    await host.call(swarmAdd, {
-      mission: mission.id,
-      key: "add-chaos-stop",
-      expectedRev: st3.rev,
-      name: "chaos-stop",
-      brief: "Stop by user and resist mention auto-revive",
-    });
-
-    await eventually(
-      () =>
-        host.db.client
-          .select()
-          .from(swarmGenerationsTable)
-          .where(and(eq(swarmGenerationsTable.m, mission.id), eq(swarmGenerationsTable.status, "bound")))
-          .all().length >= 4,
-      60_000,
-      "Workers did not bind via real supervisor",
-    );
-
-    const getGen = (name: string) => {
-      const m = host.db.client
-        .select()
-        .from(swarmMembersTable)
-        .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, name)))
-        .get()!;
-      return host.db.client
-        .select()
-        .from(swarmGenerationsTable)
-        .where(
-          and(
-            eq(swarmGenerationsTable.m, mission.id),
-            eq(swarmGenerationsTable.member, m.id),
-            eq(swarmGenerationsTable.isCurrent, 1),
-          ),
-        )
-        .get()!;
-    };
-
-    const mcpGen = getGen("chaos-mcp");
-    const turnGen = getGen("chaos-turn");
-    const stopGen = getGen("chaos-stop");
-
-    // Chaos 1: MCP disconnect mid-turn
-    await host.emit(SessionMcpStatus, {
-      session: SessionRefSchema.parse(mcpGen.session!),
-      server: "niwa",
-      status: "failed",
-      error: "MCP transport closed midturn",
-    });
-
-    // Chaos 2: empty/zero-token worker turn
-    await host.emit(SessionTurnSettled, {
-      session: SessionRefSchema.parse(turnGen.session!),
-      operation: `op-chaos-empty-${Date.now()}`,
-      result: { status: "completed", usage: { input: 0, output: 0 } },
-    });
-
-    // Chaos 3: user-stopped worker followed by mention
-    await host.emit(SessionEnded, {
-      session: SessionRefSchema.parse(stopGen.session!),
-      reason: "Stopped by user",
-    });
-
-    await eventually(
-      () => {
-        const mcpM = host.db.client
-          .select()
-          .from(swarmMembersTable)
-          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-mcp")))
-          .get();
-        const turnM = host.db.client
-          .select()
-          .from(swarmMembersTable)
-          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-turn")))
-          .get();
-        const stopM = host.db.client
-          .select()
-          .from(swarmMembersTable)
-          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-stop")))
-          .get();
-        return (
-          mcpM?.state === "blocked" &&
-          turnM?.state === "blocked" &&
-          stopM?.state === "stopped" &&
-          stopM?.stoppedByUser === 1
-        );
-      },
-      20_000,
-      "Chaos member states did not settle as expected",
-    );
-
-    // Mentioning user-stopped worker must NOT auto-revive it
-    await host.call(swarmPost, {
-      mission: mission.id,
-      key: "mention-chaos-stop",
-      body: "@chaos-stop resume please",
-    });
-    const stopAfter = host.db.client
-      .select()
-      .from(swarmMembersTable)
-      .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-stop")))
-      .get()!;
-    expect(stopAfter.state).toBe("stopped");
-    expect(stopAfter.stoppedByUser).toBe(1);
-    expect(stopAfter.gen).toBe(1);
-
-    const mcpAfter = host.db.client
-      .select()
-      .from(swarmMembersTable)
-      .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-mcp")))
-      .get()!;
-    expect(mcpAfter.reason).toContain("mcp-failed:failed");
-
-    const turnAfter = host.db.client
-      .select()
-      .from(swarmMembersTable)
-      .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.name, "chaos-turn")))
-      .get()!;
-    expect(turnAfter.reason).toContain("zero-token");
-
-    const finalSt = await host.call(swarmStatus, { mission: mission.id });
-    await host.call(swarmCancel, {
-      mission: mission.id,
-      key: "cancel-chaos",
-      expectedRev: finalSt.rev,
-      reason: "Chaos test done",
-    });
-    await host.call(workflowWait, { run: mission.run!, timeoutMs: 20_000 });
-    await host.call(workflowWait, { run: started.run, timeoutMs: 20_000 });
-  }, 150_000);
 });

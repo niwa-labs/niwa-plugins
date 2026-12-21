@@ -615,7 +615,7 @@ export class SwarmProjector {
     const bound = this.lookupBindingByOpOrSession(tx, op, session);
     if (bound === null) return; // Foreign / unbound fact — ignore cleanly!
     const { mission, member, generation } = bound;
-    if (member.gen !== generation.gen || member.state === "killed") return;
+    if (member.gen !== generation.gen || member.state === "killed" || isMemberStoppedByUser(member)) return;
 
     const rawState = type === "session.operation.queued" ? "queued" : String(data.state ?? "");
     const prevState = member.state as MemberState;
@@ -736,6 +736,7 @@ export class SwarmProjector {
         ),
       )
       .run();
+    if (isMemberStoppedByUser(member)) return;
 
     const prevState = member.state as MemberState;
     const reason = (
@@ -951,7 +952,8 @@ export class SwarmProjector {
       member.gen !== generation.gen ||
       member.state === "killed" ||
       member.state === "retiring" ||
-      member.state === "switching"
+      member.state === "switching" ||
+      isMemberStoppedByUser(member)
     ) {
       return;
     }
@@ -1005,7 +1007,7 @@ export class SwarmProjector {
     const bound = this.lookupBindingByOpOrSession(tx, op, session);
     if (bound === null) return;
     const { mission, member, generation, assignment } = bound;
-    if (member.gen !== generation.gen) return;
+    if (member.gen !== generation.gen || isMemberStoppedByUser(member)) return;
 
     const attempt = typeof data.attempt === "number" && data.attempt > 0 ? data.attempt : 1;
     const opKey = op ?? `sess:${session}:${at}`;
@@ -1240,7 +1242,8 @@ export class SwarmProjector {
       generation.ended !== null ||
       member.state === "killed" ||
       member.state === "retiring" ||
-      member.state === "switching"
+      member.state === "switching" ||
+      isMemberStoppedByUser(member)
     ) {
       return;
     }
@@ -1471,6 +1474,27 @@ export class SwarmProjector {
     const { mission, member, generation, assignment } = bound;
     if (member.gen !== generation.gen || member.state === "killed" || !generation.isCurrent ||
         generation.ended !== null || mission.state === "closing" || TERMINAL_MISSION_STATES.has(mission.state as MissionState)) return;
+    if (isMemberStoppedByUser(member)) {
+      if (assignment !== undefined && (assignment.state === "queued" || assignment.state === "running")) {
+        tx.update(swarmAssignmentsTable)
+          .set({ state: "cancelled", ended: at })
+          .where(
+            and(
+              eq(swarmAssignmentsTable.m, mission.id),
+              eq(swarmAssignmentsTable.node, assignment.node),
+              eq(swarmAssignmentsTable.attempt, assignment.attempt),
+            ),
+          )
+          .run();
+      }
+      if (op !== undefined) {
+        tx.update(swarmSegmentsTable)
+          .set({ ended: at })
+          .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.op, op), isNull(swarmSegmentsTable.ended)))
+          .run();
+      }
+      return;
+    }
     const result = data.result as { status?: string; how?: string; diagnostic?: string } | undefined;
     const how =
       type === "session.turn.settled"
@@ -1942,7 +1966,7 @@ export class SwarmProjector {
     const bound = this.lookupBindingByOpOrSession(tx, op, session);
     if (bound === null) return;
     const { mission, member, generation } = bound;
-    if (member.gen !== generation.gen || member.state === "killed") return;
+    if (member.gen !== generation.gen || member.state === "killed" || isMemberStoppedByUser(member)) return;
 
     const prevState = member.state as MemberState;
     const reason = typeof data.reason === "string" ? data.reason : "Uncertain operation delivery requires owner reconciliation";
@@ -1997,7 +2021,12 @@ export class SwarmProjector {
         )
         .run();
     }
-    if (member.gen === generation.gen && member.state !== "killed" && member.state !== "retiring") {
+    if (
+      member.gen === generation.gen &&
+      member.state !== "killed" &&
+      member.state !== "retiring" &&
+      !isMemberStoppedByUser(member)
+    ) {
       tx.update(swarmMembersTable)
         .set({ state: "waiting", wait: null, rev: member.rev + 1 })
         .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
@@ -2029,11 +2058,14 @@ export class SwarmProjector {
     }
 
     const prevState = member.state as MemberState;
-    const reason =
+    const incomingReason =
       typeof data.reason === "string" && data.reason.trim().length > 0
         ? data.reason.trim().slice(0, 450)
         : "Session ended unexpectedly";
-    const stoppedByUser = isUserStopRecord(data, actor);
+    const alreadyStoppedByUser = isMemberStoppedByUser(member);
+    const incomingUserStop = isUserStopRecord(data, actor);
+    const stoppedByUser = alreadyStoppedByUser || incomingUserStop;
+    const reason = alreadyStoppedByUser && !incomingUserStop && member.reason ? member.reason : incomingReason;
     let nextPolicyJson = member.policy;
     if (stoppedByUser) {
       try {

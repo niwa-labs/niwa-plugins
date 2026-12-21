@@ -234,13 +234,14 @@ export const swarmPause = actionRef("swarm.pause", {
 });
 
 export const swarmResume = actionRef("swarm.resume", {
-  description: "Resume a paused or failed Swarm mission, preserving its board, plan, roster, and retained worktrees.",
+  description: "Resume a paused or failed Swarm mission, or explicitly resume one stopped/blocked member as owner, preserving board, plan, roster, and retained worktrees.",
   input: z.strictObject({
     mission: MissionIdSchema,
     key: IdempotencyKeySchema,
     expectedRev: z.number().int().nonnegative(),
     reason: z.string().min(1).max(500),
     coordinatorModel: ModelSpecSchema.optional(),
+    member: MemberNameSchema.optional(),
   }),
   output: AckSchema.extend({
     run: z.string().min(1).max(128).optional(),
