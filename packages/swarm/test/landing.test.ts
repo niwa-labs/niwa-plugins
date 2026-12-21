@@ -419,7 +419,8 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
       expect(c3).not.toBe(c2);
       expect(p3).toBe(p1);
 
-      const evidence: EvidenceEntry[] = [
+      // 1. Missing link in chain (c1 -> c2 exists, c2 -> c3 missing) MUST fail closed!
+      const missingLinkEvidence: EvidenceEntry[] = [
         { kind: "acceptance", ref: "rev:1", digest: c1, patchId: p1!, by: "reviewer", at: START },
         {
           kind: "rebase-waiver",
@@ -432,7 +433,39 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
           at: START + 1,
         },
       ];
+      const missingLink = verifyCleanRebaseWaiver({
+        evidence: missingLinkEvidence,
+        candidateDigest: c3,
+        reviewedDigest: c3,
+        nodeDigest: c1,
+        currentPatchId: p3,
+      });
+      expect(missingLink.matched).toBe(false);
 
+      // 2. Unanchored reviewedDigest (candidateDigest !== reviewedDigest) MUST fail closed!
+      const unanchored = verifyCleanRebaseWaiver({
+        evidence: missingLinkEvidence,
+        candidateDigest: c2,
+        reviewedDigest: c3,
+        nodeDigest: c1,
+        currentPatchId: p2,
+      });
+      expect(unanchored.matched).toBe(false);
+
+      // 3. Explicit unbroken chain (c1 -> c2 -> c3 with matching patch-id at every hop) succeeds with chainLength 2!
+      const evidence: EvidenceEntry[] = [
+        ...missingLinkEvidence,
+        {
+          kind: "rebase-waiver",
+          ref: "waiver:2",
+          digest: c3,
+          patchId: p3!,
+          fromSha: c2,
+          toSha: c3,
+          by: "reviewer",
+          at: START + 2,
+        },
+      ];
       const waived = verifyCleanRebaseWaiver({
         evidence,
         candidateDigest: c3,
@@ -443,7 +476,41 @@ describe("Real git landing (ff-only vs path-disjoint 3-way vs fail closed)", () 
       expect(waived.matched).toBe(true);
       expect(waived.viaWaiver).toBe(true);
       expect(waived.originSha).toBe(c1);
-      expect(waived.chainLength).toBe(1);
+      expect(waived.chainLength).toBe(2);
+
+      // 4. Broken mid-chain patch-id MUST fail closed!
+      const brokenMidEvidence: EvidenceEntry[] = [
+        { kind: "acceptance", ref: "rev:1", digest: c1, patchId: p1!, by: "reviewer", at: START },
+        {
+          kind: "rebase-waiver",
+          ref: "waiver:1",
+          digest: c2,
+          patchId: "0".repeat(40),
+          fromSha: c1,
+          toSha: c2,
+          by: "reviewer",
+          at: START + 1,
+        },
+        {
+          kind: "rebase-waiver",
+          ref: "waiver:2",
+          digest: c3,
+          patchId: p3!,
+          fromSha: c2,
+          toSha: c3,
+          by: "reviewer",
+          at: START + 2,
+        },
+      ];
+      expect(
+        verifyCleanRebaseWaiver({
+          evidence: brokenMidEvidence,
+          candidateDigest: c3,
+          reviewedDigest: c3,
+          nodeDigest: c1,
+          currentPatchId: p3,
+        }).matched,
+      ).toBe(false);
 
       // Alter 1 byte of semantic diff -> patch-id mismatch MUST fail closed
       writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 8;\n");
@@ -879,18 +946,32 @@ describe("Chaos gates: unread mentions, running jobs/subagents, out-of-scope, mi
       expect(wsAfterFail?.state).toBe("active");
       expect(wsAfterFail?.landedRef).toBeNull();
 
+      // Failed intent is durably recorded with state "failed" before advancing to a new key
+      const failedCmd = db.client
+        .select({ state: swarmCommandsTable.state })
+        .from(swarmCommandsTable)
+        .where(and(eq(swarmCommandsTable.m, mission), eq(swarmCommandsTable.key, "land-bad-digest")))
+        .get();
+      expect(failedCmd?.state).toBe("failed");
+
+      const revAfterFail = db.client
+        .select({ rev: swarmMissionsTable.rev })
+        .from(swarmMissionsTable)
+        .where(eq(swarmMissionsTable.id, mission))
+        .get()!.rev;
+
       // Correct SHA -> succeeds via ff-only and persists landedRef === toSha
       const sourceSha = git(wt, "rev-parse", "HEAD");
       const ok = await host.call(swarmLand, {
         mission,
         key: "land-good",
-        expectedRev: revBefore,
+        expectedRev: revAfterFail,
         workspace: "ws_feat",
         base: baseSha,
         digest: sourceSha,
         approval: "owner-ok",
       });
-      expect(ok.state).toBe("pending");
+      expect(ok.state).toBe("acknowledged");
       const wsAfterOk = db.client
         .select({ state: swarmWorkspacesTable.state, landedRef: swarmWorkspacesTable.landedRef })
         .from(swarmWorkspacesTable)
@@ -899,10 +980,228 @@ describe("Chaos gates: unread mentions, running jobs/subagents, out-of-scope, mi
       expect(wsAfterOk?.state).toBe("landed");
       expect(wsAfterOk?.landedRef).toBe(sourceSha);
       expect(git(repo, "rev-parse", "HEAD")).toBe(sourceSha);
+
+      // Same key with identical parameters replays cleanly as acknowledged
+      const replayOk = await host.call(swarmLand, {
+        mission,
+        key: "land-good",
+        expectedRev: revAfterFail,
+        workspace: "ws_feat",
+        base: baseSha,
+        digest: sourceSha,
+        approval: "owner-ok",
+      });
+      expect(replayOk.command).toBe(ok.command);
+      expect(replayOk.state).toBe("acknowledged");
+
+      // Parameter-bound idempotency: same key with modified digest or approval MUST fail conflict!
+      await expect(
+        host.call(swarmLand, {
+          mission,
+          key: "land-good",
+          expectedRev: revAfterFail,
+          workspace: "ws_feat",
+          base: baseSha,
+          digest: "1111111111111111111111111111111111111111",
+          approval: "owner-ok",
+        }),
+      ).rejects.toThrow(/different landing parameters/i);
+      await expect(
+        host.call(swarmLand, {
+          mission,
+          key: "land-good",
+          expectedRev: revAfterFail,
+          workspace: "ws_feat",
+          base: baseSha,
+          digest: sourceSha,
+          approval: "different-approval",
+        }),
+      ).rejects.toThrow(/different landing parameters/i);
     } finally {
       cleanup();
       rmSync(repo, { recursive: true, force: true });
       rmSync(wt, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses target branch mismatch and blocks accepting submitted A while HEAD is B", async () => {
+    const repo = makeTempDir("swarm-target-ref-repo");
+    const wt = makeTempDir("swarm-target-ref-wt");
+    const { baseSha } = initRepo(repo);
+    addWorktree(repo, wt, "feat-ab");
+    const { host, rootPin, cleanup } = await makeTestHost(repo);
+    try {
+      // Create commit A and commit B on worktree
+      writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 100;\n");
+      git(wt, "add", "src/alpha.ts");
+      git(wt, "commit", "-m", "Commit A");
+      const shaA = git(wt, "rev-parse", "HEAD");
+
+      writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 200;\n");
+      git(wt, "add", "src/alpha.ts");
+      git(wt, "commit", "-m", "Commit B");
+      const shaB = git(wt, "rev-parse", "HEAD");
+
+      // Checkout a DIFFERENT branch in target repo and attempt to land against `main`
+      git(repo, "checkout", "-b", "other-branch");
+      const otherSha = git(repo, "rev-parse", "HEAD");
+      expect(() =>
+        executeRealGitLand({
+          repoPath: repo,
+          worktreePath: wt,
+          baseRef: "main",
+          expectedDigest: shaB,
+        }),
+      ).toThrow(/expected branch "main"/i);
+      expect(git(repo, "rev-parse", "HEAD")).toBe(otherSha);
+      git(repo, "checkout", "main");
+
+      // Submit A while HEAD is A, then move HEAD to B -> accepting A/A MUST fail closed!
+      git(wt, "reset", "--hard", shaA);
+      const launched = await host.call(swarmLaunch, {
+        rootPin,
+        profile: "land-preset",
+        goal: "Bind reviewed SHA to HEAD",
+        key: "launch-ab",
+      });
+      const mission = launched.mission;
+      await host.call(swarmAdd, { mission, key: "add-w", name: "writer", brief: "Write alpha", workspace: "inherit" });
+      const db = host.db;
+      db.client
+        .update(swarmWorkspacesTable)
+        .set({ pathRef: wt, base: baseSha, mode: "branch" })
+        .where(and(eq(swarmWorkspacesTable.m, mission), eq(swarmWorkspacesTable.id, "ws_root")))
+        .run();
+      await host.call(swarmPlanPatch, {
+        mission,
+        key: "p-ab",
+        baseRev: 0,
+        reason: "Add node",
+        ops: [
+          { op: "phase", id: "p1", title: "P1", ordinal: 1 },
+          { op: "thread", id: "t1", phase: "p1", ordinal: 1, title: "T1", goal: "G1" },
+          { op: "addNode", id: "n-ab", thread: "t1", title: "AB", owner: "writer", paths: ["src/alpha.ts"] },
+        ],
+      });
+      const subA = await host.call(swarmWorkReport, {
+        mission,
+        key: "sub-a",
+        node: "n-ab",
+        state: "submitted",
+        digest: shaA,
+        refs: ["commit:a"],
+      });
+      expect(subA.node.state).toBe("submitted");
+
+      // Now move workspace HEAD to commit B without re-submitting
+      git(wt, "reset", "--hard", shaB);
+      await expect(
+        host.call(swarmWorkReport, {
+          mission,
+          key: "acc-a-while-b",
+          node: "n-ab",
+          state: "accepted",
+          digest: shaA,
+          refs: ["review:a"],
+        }),
+      ).rejects.toThrow(/does not match workspace HEAD/i);
+
+      // Verify acceptance evidence was NOT polluted with B's patch-id
+      const nodeRow = db.client
+        .select({ state: swarmNodesTable.state, evidence: swarmNodesTable.evidence })
+        .from(swarmNodesTable)
+        .where(and(eq(swarmNodesTable.m, mission), eq(swarmNodesTable.id, "n-ab")))
+        .get()!;
+      expect(nodeRow.state).toBe("submitted");
+      expect(JSON.parse(nodeRow.evidence).some((e: EvidenceEntry) => e.kind === "accepted")).toBe(false);
+    } finally {
+      cleanup();
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(wt, { recursive: true, force: true });
+    }
+  });
+
+  test("recovers interrupted 3-way merge before commit and completed ref update without double-merge or aborting foreign merge", () => {
+    const repo = makeTempDir("swarm-rec-repo");
+    const wt = makeTempDir("swarm-rec-wt");
+    const foreignWt = makeTempDir("swarm-rec-foreign");
+    try {
+      const { baseSha } = initRepo(repo);
+      addWorktree(repo, wt, "feat-rec");
+      addWorktree(repo, foreignWt, "feat-foreign");
+
+      // Candidate modifies src/alpha.ts
+      writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 55;\n");
+      git(wt, "add", "src/alpha.ts");
+      git(wt, "commit", "-m", "Alpha 55");
+      const sourceSha = git(wt, "rev-parse", "HEAD");
+
+      // Foreign branch modifies src/beta.ts
+      writeFileSync(join(foreignWt, "src", "beta.ts"), "export const beta = 44;\n");
+      git(foreignWt, "add", "src/beta.ts");
+      git(foreignWt, "commit", "-m", "Foreign beta");
+      const foreignSha = git(foreignWt, "rev-parse", "HEAD");
+
+      // Base moves disjointly on src/beta.ts
+      writeFileSync(join(repo, "src", "beta.ts"), "export const beta = 11;\n");
+      git(repo, "add", "src/beta.ts");
+      git(repo, "commit", "-m", "Main beta 11");
+      const preMergeHead = git(repo, "rev-parse", "HEAD");
+
+      // 1. Foreign MERGE_HEAD in progress MUST fail closed without aborting foreign merge!
+      try {
+        git(repo, "merge", "--no-commit", "--no-ff", foreignSha);
+      } catch {
+        // Expected conflict leaves MERGE_HEAD === foreignSha
+      }
+      expect(git(repo, "rev-parse", "MERGE_HEAD")).toBe(foreignSha);
+      expect(() =>
+        executeRealGitLand({
+          repoPath: repo,
+          worktreePath: wt,
+          baseRef: baseSha,
+          recoveryExpectedTargetSha: preMergeHead,
+          expectedDigest: sourceSha,
+        }),
+      ).toThrow(/unresolved merge in progress/i);
+      // Foreign MERGE_HEAD left untouched!
+      expect(git(repo, "rev-parse", "MERGE_HEAD")).toBe(foreignSha);
+      git(repo, "merge", "--abort");
+
+      // 2. Interrupted 3-way merge BEFORE commit for THIS exact sourceSha -> recovers, aborts partial, re-merges cleanly!
+      git(repo, "merge", "--no-commit", "--no-ff", sourceSha);
+      expect(git(repo, "rev-parse", "MERGE_HEAD")).toBe(sourceSha);
+      const recoveredPreCommit = executeRealGitLand({
+        repoPath: repo,
+        worktreePath: wt,
+        baseRef: baseSha,
+        recoveryExpectedTargetSha: preMergeHead,
+        expectedDigest: sourceSha,
+        ownedPaths: ["src/alpha.ts"],
+      });
+      expect(recoveredPreCommit.mode).toBe("3-way");
+      expect(recoveredPreCommit.applied).toBe(true);
+      const mergeCommitSha = git(repo, "rev-parse", "HEAD");
+      expect(mergeCommitSha).not.toBe(preMergeHead);
+      expect(readFileSync(join(repo, "src", "alpha.ts"), "utf8")).toContain("55");
+      expect(readFileSync(join(repo, "src", "beta.ts"), "utf8")).toContain("11");
+
+      // 3. Completed 3-way merge commit where SQLite receipt was lost -> reconciles idempotently without double-merge!
+      const recoveredPostCommit = executeRealGitLand({
+        repoPath: repo,
+        worktreePath: wt,
+        baseRef: baseSha,
+        recoveryExpectedTargetSha: preMergeHead,
+        expectedDigest: sourceSha,
+      });
+      expect(recoveredPostCommit.mode).toBe("3-way");
+      expect(recoveredPostCommit.recovered).toBe(true);
+      expect(recoveredPostCommit.toSha).toBe(mergeCommitSha);
+      expect(git(repo, "rev-parse", "HEAD")).toBe(mergeCommitSha);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(wt, { recursive: true, force: true });
+      rmSync(foreignWt, { recursive: true, force: true });
     }
   });
 });

@@ -159,6 +159,7 @@ import {
   findUnreadNonChannelMentionsInTx,
   isGitWorktree,
   listGitDiffPaths,
+  resolveGitCommit,
   verifyCleanRebaseWaiver,
   verifyGitScope,
 } from "./landing.ts";
@@ -276,6 +277,7 @@ export {
   findUnreadNonChannelMentionsInTx,
   isGitWorktree,
   listGitDiffPaths,
+  resolveGitCommit,
   verifyCleanRebaseWaiver,
   verifyGitScope,
 } from "./landing.ts";
@@ -3030,13 +3032,43 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           },
         }),
 
-        // 32. swarm.land
+        // 32. swarm.land (write-ahead durable intent -> host Git execution/recovery -> durable receipt)
         action(swarmLand, {
           effect: "write",
           recovery: "repeat-with-key",
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "land", { mission: input.mission });
-            return db.transaction((tx) => {
+
+            // Canonical parameter-bound digest: never compare a retry against its own stored payload.
+            const intentPayload: Record<string, unknown> = {
+              workspace: input.workspace,
+              base: input.base,
+              digest: input.digest,
+              approval: input.approval,
+            };
+            const requestDigest = canonicalDigest({
+              kind: "land",
+              member: null,
+              gen: null,
+              payload: intentPayload,
+            });
+
+            // Phase 1: Durable intent transaction BEFORE any Git mutation.
+            const phase1 = db.transaction((tx): {
+              alreadySettled?: { mission: string; command: string; state: CommandState; rev: number };
+              commandId: string;
+              missionEpoch: number;
+              wsMode: WorkspaceMode;
+              wsTreeId: string | null;
+              wsBase: string;
+              wsPathRef: string;
+              repoPath: string;
+              missionKind: MissionKind;
+              ownedPaths: string[];
+              nodePaths: string[];
+              evidence: EvidenceEntry[];
+              recoveryExpectedTargetSha?: string;
+            } => {
               const mission = tx
                 .select()
                 .from(swarmMissionsTable)
@@ -3066,7 +3098,14 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 });
               }
 
-              // Idempotency check BEFORE running any git mutations so duplicate keys return original command cleanly.
+              const rootWs = tx
+                .select()
+                .from(swarmWorkspacesTable)
+                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, "ws_root")))
+                .get();
+              const repoPath = rootWs?.pathRef ?? ws.pathRef;
+
+              // Check idempotency strictly against the caller's parameter-bound digest BEFORE CAS.
               const existing = tx
                 .select()
                 .from(swarmCommandsTable)
@@ -3079,23 +3118,103 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 )
                 .get();
               if (existing !== undefined) {
-                const dupCmd = enqueueCommandInTx({
-                  tx,
-                  artifacts,
-                  missionId,
-                  actor,
-                  key: input.key,
-                  expectedRev: input.expectedRev,
-                  kind: "land",
-                  payload: JSON.parse(existing.payloadJson) as Record<string, unknown>,
-                  now: now(),
-                  sections: ["overview"],
-                  entityIds: [`workspace:${input.workspace}`],
-                });
-                return { mission: dupCmd.mission, command: dupCmd.command, state: dupCmd.state, rev: dupCmd.rev };
+                if (existing.digest !== requestDigest) {
+                  throw new SwarmDomainError({
+                    status: "conflict",
+                    code: "idempotency-conflict",
+                    message: `Command key "${input.key}" already used with different landing parameters`,
+                    currentRev: mission.rev,
+                  });
+                }
+                if (existing.state === "acknowledged") {
+                  return {
+                    alreadySettled: {
+                      mission: missionId,
+                      command: existing.id,
+                      state: existing.state as CommandState,
+                      rev: mission.rev,
+                    },
+                    commandId: existing.id,
+                    missionEpoch: mission.epoch,
+                    wsMode: ws.mode as WorkspaceMode,
+                    wsTreeId: ws.treeId,
+                    wsBase: ws.base,
+                    wsPathRef: ws.pathRef,
+                    repoPath,
+                    missionKind: kind,
+                    ownedPaths: [],
+                    nodePaths: [],
+                    evidence: [],
+                  };
+                }
+                if (existing.state === "failed" || existing.state === "cancelled") {
+                  throw new SwarmDomainError({
+                    status: "conflict",
+                    code: "land-intent-failed",
+                    message: `Previous land attempt for key "${input.key}" ended in state "${existing.state}": ${existing.reason ?? "failed"}`,
+                    currentRev: mission.rev,
+                  });
+                }
+                // Recovering an interrupted pending/claimed/uncertain intent!
+                let priorTargetSha: string | undefined;
+                if (existing.resultJson) {
+                  try {
+                    const meta = JSON.parse(existing.resultJson) as { intentTargetSha?: unknown };
+                    if (typeof meta.intentTargetSha === "string" && meta.intentTargetSha.length > 0) {
+                      priorTargetSha = meta.intentTargetSha;
+                    }
+                  } catch {
+                    // Ignore malformed intent metadata
+                  }
+                }
+                const wsMembers = tx
+                  .select()
+                  .from(swarmMembersTable)
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.workspace, input.workspace)))
+                  .all();
+                const ownedPaths: string[] = [];
+                const wsMemberNames = new Set(wsMembers.map((m) => m.name));
+                for (const m of wsMembers) {
+                  try {
+                    const pol = JSON.parse(m.policy) as { ownedPaths?: unknown };
+                    if (Array.isArray(pol.ownedPaths)) {
+                      for (const p of pol.ownedPaths) {
+                        if (typeof p === "string") ownedPaths.push(p);
+                      }
+                    }
+                  } catch {
+                    // Ignore malformed legacy policy
+                  }
+                }
+                const missionNodes = tx
+                  .select()
+                  .from(swarmNodesTable)
+                  .where(eq(swarmNodesTable.m, missionId))
+                  .all()
+                  .filter((n) => n.kind !== "coordination" && n.state !== "superseded" && n.state !== "dropped");
+                const relevantNodes =
+                  wsMemberNames.size > 0
+                    ? missionNodes.filter((n) => n.owner !== null && wsMemberNames.has(n.owner))
+                    : missionNodes;
+                const nodePaths = [...new Set(relevantNodes.flatMap((n) => JSON.parse(n.paths) as string[]))];
+                const collectedEvidence = relevantNodes.flatMap((n) => JSON.parse(n.evidence) as EvidenceEntry[]);
+                return {
+                  commandId: existing.id,
+                  missionEpoch: mission.epoch,
+                  wsMode: ws.mode as WorkspaceMode,
+                  wsTreeId: ws.treeId,
+                  wsBase: ws.base,
+                  wsPathRef: ws.pathRef,
+                  repoPath,
+                  missionKind: kind,
+                  ownedPaths,
+                  nodePaths,
+                  evidence: collectedEvidence,
+                  recoveryExpectedTargetSha: priorTargetSha,
+                };
               }
 
-              // Enforce expectedRev CAS before executing real git landing.
+              // Enforce expectedRev CAS before persisting durable intent.
               if (mission.rev !== input.expectedRev) {
                 throw new SwarmDomainError({
                   status: "conflict",
@@ -3105,7 +3224,17 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 });
               }
 
-              // Gather workspace owners' ownedPaths, active node paths, and recorded evidence (for chained patch-id waivers).
+              // Block landing while any job for this workspace/mission is still running.
+              const runningJobs = findRunningJobsInTx(tx, missionId);
+              if (runningJobs.length > 0) {
+                throw new SwarmDomainError({
+                  status: "blocked",
+                  code: "running-jobs-block-land",
+                  message: `Cannot land workspace "${input.workspace}" while job(s) are running: ${runningJobs.join(", ")}`,
+                  evidenceRefs: runningJobs,
+                });
+              }
+
               const wsMembers = tx
                 .select()
                 .from(swarmMembersTable)
@@ -3135,45 +3264,10 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 wsMemberNames.size > 0
                   ? missionNodes.filter((n) => n.owner !== null && wsMemberNames.has(n.owner))
                   : missionNodes;
-              const nodePaths = [
-                ...new Set(relevantNodes.flatMap((n) => JSON.parse(n.paths) as string[])),
-              ];
-              const collectedEvidence = relevantNodes.flatMap(
-                (n) => JSON.parse(n.evidence) as EvidenceEntry[],
-              );
+              const nodePaths = [...new Set(relevantNodes.flatMap((n) => JSON.parse(n.paths) as string[]))];
+              const collectedEvidence = relevantNodes.flatMap((n) => JSON.parse(n.evidence) as EvidenceEntry[]);
 
-              // Block landing while any job for this workspace/mission is still running.
-              const runningJobs = findRunningJobsInTx(tx, missionId);
-              if (runningJobs.length > 0) {
-                throw new SwarmDomainError({
-                  status: "blocked",
-                  code: "running-jobs-block-land",
-                  message: `Cannot land workspace "${input.workspace}" while job(s) are running: ${runningJobs.join(", ")}`,
-                  evidenceRefs: runningJobs,
-                });
-              }
-
-              const rootWs = tx
-                .select()
-                .from(swarmWorkspacesTable)
-                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, "ws_root")))
-                .get();
-              const repoPath = rootWs?.pathRef ?? ws.pathRef;
-
-              // Execute REAL git land (ff-only if base unchanged, 3-way ONLY if strictly path-disjoint base delta; fail closed).
-              const landResult = executeRealGitLand({
-                repoPath,
-                worktreePath: ws.pathRef,
-                baseRef: ws.base,
-                expectedBase: input.base,
-                expectedDigest: input.digest,
-                evidence: collectedEvidence,
-                ownedPaths,
-                nodePaths,
-                missionKind: kind,
-              });
-
-              const at = now();
+              // Record durable pending intent BEFORE touching Git.
               const cmd = enqueueCommandInTx({
                 tx,
                 artifacts,
@@ -3182,61 +3276,152 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 key: input.key,
                 expectedRev: input.expectedRev,
                 kind: "land",
-                payload: {
-                  workspace: input.workspace,
-                  base: input.base,
-                  digest: input.digest,
-                  approval: input.approval,
-                  executedByHost: true,
-                  landedRef: input.approval,
-                  mode: landResult.mode,
-                  applied: landResult.applied,
-                  fromSha: landResult.fromSha,
-                  toSha: landResult.toSha,
-                  sourceSha: landResult.sourceSha,
-                  files: landResult.files,
-                  baseDeltaFiles: landResult.baseDeltaFiles,
-                  patchId: landResult.patchId,
-                  waivedRebase: landResult.waivedRebase,
-                },
-                now: at,
+                payload: intentPayload,
+                now: now(),
                 sections: ["overview"],
                 entityIds: [`workspace:${input.workspace}`],
               });
 
-              if (!cmd.duplicate) {
-                tx.update(swarmWorkspacesTable)
-                  .set({ state: "landed", landedRef: landResult.toSha })
-                  .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, input.workspace)))
-                  .run();
-                emitSwarmRecord(
-                  tx,
-                  SwarmWorkspaceChanged,
-                  {
-                    v: 1,
-                    mission: missionId,
-                    rev: cmd.rev,
-                    at,
-                    actorId: actor.principalId,
-                    epoch: mission.epoch,
-                    workspace: input.workspace,
-                    mode: ws.mode as WorkspaceMode,
-                    state: "landed",
-                    ...(ws.treeId ? { treeId: ws.treeId } : {}),
-                  },
-                  {
-                    mission: missionId,
-                    rev: cmd.rev,
-                    at,
-                    actorId: actor.principalId,
-                    epoch: mission.epoch,
-                    sections: ["overview", "plan"],
-                    entityIds: [`workspace:${input.workspace}`],
-                    actionable: false,
-                  },
-                );
+              return {
+                commandId: cmd.command,
+                missionEpoch: mission.epoch,
+                wsMode: ws.mode as WorkspaceMode,
+                wsTreeId: ws.treeId,
+                wsBase: ws.base,
+                wsPathRef: ws.pathRef,
+                repoPath,
+                missionKind: kind,
+                ownedPaths,
+                nodePaths,
+                evidence: collectedEvidence,
+              };
+            });
+
+            if (phase1.alreadySettled) {
+              return phase1.alreadySettled;
+            }
+
+            // Record current target HEAD onto the durable intent row before Git mutation so crash
+            // recovery can recognize both completed ref updates and interrupted MERGE_HEAD.
+            if (phase1.recoveryExpectedTargetSha === undefined && isGitWorktree(phase1.repoPath)) {
+              try {
+                const preHead = resolveGitCommit(phase1.repoPath, "HEAD");
+                db.transaction((tx) => {
+                  tx.update(swarmCommandsTable)
+                    .set({ resultJson: JSON.stringify({ phase: "intent", intentTargetSha: preHead }) })
+                    .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, phase1.commandId)))
+                    .run();
+                });
+              } catch {
+                // executeRealGitLand below will report any git error cleanly.
               }
-              return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
+            }
+
+            // Phase 2: Execute real Git landing / crash recovery OUTSIDE the SQLite write tx.
+            let landResult;
+            try {
+              landResult = executeRealGitLand({
+                repoPath: phase1.repoPath,
+                worktreePath: phase1.wsPathRef,
+                baseRef: phase1.wsBase,
+                expectedBase: input.base,
+                recoveryExpectedTargetSha: phase1.recoveryExpectedTargetSha,
+                expectedDigest: input.digest,
+                evidence: phase1.evidence,
+                ownedPaths: phase1.ownedPaths,
+                nodePaths: phase1.nodePaths,
+                missionKind: phase1.missionKind,
+              });
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              db.transaction((tx) => {
+                tx.update(swarmCommandsTable)
+                  .set({ state: "failed", reason: reason.slice(0, 900) })
+                  .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, phase1.commandId)))
+                  .run();
+              });
+              throw err;
+            }
+
+            // Phase 3: Persist durable receipt & transition workspace to "landed" (digest stays parameter-bound!).
+            return db.transaction((tx) => {
+              const at = now();
+              const mission = tx
+                .select({ rev: swarmMissionsTable.rev, epoch: swarmMissionsTable.epoch })
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get()!;
+              const nextRev = mission.rev + 1;
+              const receipt = {
+                executedByHost: true,
+                landedRef: landResult.toSha,
+                approval: input.approval,
+                mode: landResult.mode,
+                applied: landResult.applied,
+                recovered: landResult.recovered === true,
+                fromSha: landResult.fromSha,
+                toSha: landResult.toSha,
+                sourceSha: landResult.sourceSha,
+                files: landResult.files,
+                baseDeltaFiles: landResult.baseDeltaFiles,
+                patchId: landResult.patchId,
+                waivedRebase: landResult.waivedRebase,
+              };
+              const fullPayload = { ...intentPayload, ...receipt };
+
+              tx.update(swarmCommandsTable)
+                .set({
+                  state: "acknowledged",
+                  payloadJson: JSON.stringify(fullPayload),
+                  resultJson: JSON.stringify(receipt),
+                  reason: null,
+                })
+                .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, phase1.commandId)))
+                .run();
+
+              tx.update(swarmWorkspacesTable)
+                .set({ state: "landed", landedRef: landResult.toSha })
+                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, input.workspace)))
+                .run();
+
+              tx.update(swarmMissionsTable)
+                .set({ rev: nextRev, updated: at, lastActivityAt: at })
+                .where(eq(swarmMissionsTable.id, missionId))
+                .run();
+
+              emitSwarmRecord(
+                tx,
+                SwarmWorkspaceChanged,
+                {
+                  v: 1,
+                  mission: missionId,
+                  rev: nextRev,
+                  at,
+                  actorId: actor.principalId,
+                  epoch: mission.epoch,
+                  workspace: input.workspace,
+                  mode: phase1.wsMode,
+                  state: "landed",
+                  ...(phase1.wsTreeId ? { treeId: phase1.wsTreeId } : {}),
+                },
+                {
+                  mission: missionId,
+                  rev: nextRev,
+                  at,
+                  actorId: actor.principalId,
+                  epoch: mission.epoch,
+                  sections: ["overview", "plan"],
+                  entityIds: [`workspace:${input.workspace}`],
+                  actionable: false,
+                },
+              );
+
+              return {
+                mission: missionId,
+                command: phase1.commandId,
+                state: "acknowledged" as const,
+                rev: nextRev,
+              };
             });
           },
         }),

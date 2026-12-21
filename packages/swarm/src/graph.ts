@@ -45,6 +45,21 @@ import { normalizeOwnedPath } from "./workspace.ts";
 
 const STARTED_NODE_STATES = new Set<NodeState>(["running", "submitted", "accepted"]);
 
+const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+function isFullCommitSha(value: string | null | undefined): value is string {
+  return typeof value === "string" && FULL_COMMIT_SHA_RE.test(value);
+}
+
+function lastSubmittedHeadSha(evidence: readonly EvidenceEntry[]): string | null {
+  for (let i = evidence.length - 1; i >= 0; i -= 1) {
+    const entry = evidence[i]!;
+    if (entry.kind === "submitted" && isFullCommitSha(entry.toSha)) {
+      return entry.toSha;
+    }
+  }
+  return null;
+}
+
 /** Detect whether adding directed edges creates a cycle (Kahn's algorithm over active edges). */
 export function hasCycle(
   nodeIds: Iterable<string>,
@@ -791,10 +806,12 @@ export function applyPlanPatchInTx(params: {
           });
         }
 
-        // Host git diff --name-only scope enforcement & patch-id extraction for clean-rebase waivers.
+        // Host git diff --name-only scope enforcement & strict binding of reviewed SHA to HEAD.
         const nodePaths = JSON.parse(node.paths) as string[];
         const gitCtx = resolveWorkspaceGitContextInTx(tx, missionId, node.owner);
+        const existingEvidence = JSON.parse(node.evidence) as EvidenceEntry[];
         let currentPatchId: string | null = null;
+        let scopeHeadSha: string | null = null;
         if (gitCtx.isGit && gitCtx.workspacePath && gitCtx.baseRef) {
           const scope = verifyGitScope({
             worktreePath: gitCtx.workspacePath,
@@ -803,7 +820,40 @@ export function applyPlanPatchInTx(params: {
             nodePaths,
             missionKind,
           });
+          scopeHeadSha = scope.headSha;
           currentPatchId = scope.patchId;
+          // Never allow accepting digest A while workspace HEAD is B (prevents stamping B's patch-id onto A).
+          if (isFullCommitSha(op.reviewedDigest) && scope.headSha !== op.reviewedDigest) {
+            throw new SwarmDomainError({
+              status: "conflict",
+              code: "head-digest-mismatch",
+              message: `Reviewed digest ${op.reviewedDigest.slice(0, 12)} does not match workspace HEAD ${scope.headSha.slice(0, 12)}`,
+            });
+          }
+          if (isFullCommitSha(op.candidateDigest) && scope.headSha !== op.candidateDigest) {
+            throw new SwarmDomainError({
+              status: "conflict",
+              code: "head-digest-mismatch",
+              message: `Candidate digest ${op.candidateDigest.slice(0, 12)} does not match workspace HEAD ${scope.headSha.slice(0, 12)}`,
+            });
+          }
+          const submittedSha = lastSubmittedHeadSha(existingEvidence);
+          if (submittedSha !== null && submittedSha !== scope.headSha) {
+            const subWaiver = verifyCleanRebaseWaiver({
+              evidence: existingEvidence,
+              candidateDigest: scope.headSha,
+              reviewedDigest: scope.headSha,
+              nodeDigest: submittedSha,
+              currentPatchId: scope.patchId,
+            });
+            if (!subWaiver.matched) {
+              throw new SwarmDomainError({
+                status: "conflict",
+                code: "head-digest-mismatch",
+                message: `Workspace HEAD ${scope.headSha.slice(0, 12)} differs from submitted HEAD ${submittedSha.slice(0, 12)} without a valid clean-rebase waiver chain`,
+              });
+            }
+          }
         }
 
         const waiver = assertIndependentReviewGate({
@@ -819,13 +869,20 @@ export function applyPlanPatchInTx(params: {
           currentPatchId,
           evidenceRefs: op.evidenceRefs,
         });
-        const ev = JSON.parse(node.evidence) as EvidenceEntry[];
+        // Only stamp patchId onto acceptance evidence when HEAD actually matches the reviewed SHA (or verified waiver).
+        const stampPatchId =
+          waiver.viaWaiver ||
+          (scopeHeadSha !== null && scopeHeadSha === op.reviewedDigest)
+            ? waiver.patchId
+            : null;
+        const ev = existingEvidence;
         for (const ref of op.evidenceRefs) {
           ev.push({
             kind: "acceptance",
             ref,
             digest: op.reviewedDigest,
-            ...(waiver.patchId ? { patchId: waiver.patchId } : {}),
+            ...(stampPatchId ? { patchId: stampPatchId } : {}),
+            ...(scopeHeadSha !== null && scopeHeadSha === op.reviewedDigest ? { toSha: scopeHeadSha } : {}),
             by: reviewer.name,
             at: now,
           });
@@ -965,7 +1022,9 @@ export function reportWorkInTx(params: {
   // Reviewer identity comes from the authenticated caller only; a payload `reviewer` is never trusted.
   const reviewer = state === "accepted" ? authenticatedReviewer(actor, params.reviewer) : null;
   const nodePaths = JSON.parse(node.paths) as string[];
+  const existingEvidence = JSON.parse(node.evidence) as EvidenceEntry[];
   let currentPatchId: string | null = null;
+  let scopeHeadSha: string | null = null;
   let acceptanceWaiver: CleanRebaseWaiverResult | null = null;
 
   // Enforce submit gates: unread non-channel mentions, running jobs, and host git diff scope.
@@ -1003,7 +1062,15 @@ export function reportWorkInTx(params: {
         nodePaths,
         missionKind,
       });
+      scopeHeadSha = scope.headSha;
       currentPatchId = scope.patchId;
+      if (isFullCommitSha(params.digest) && scope.headSha !== params.digest) {
+        throw new SwarmDomainError({
+          status: "conflict",
+          code: "head-digest-mismatch",
+          message: `Submitted digest ${params.digest.slice(0, 12)} does not match workspace HEAD ${scope.headSha.slice(0, 12)}`,
+        });
+      }
     }
   }
 
@@ -1037,6 +1104,15 @@ export function reportWorkInTx(params: {
         evidenceRefs: runningSubagents,
       });
     }
+    const candidateDigest = node.digest ?? params.digest;
+    const reviewedDigest = params.digest ?? node.digest;
+    if (!candidateDigest || !reviewedDigest) {
+      throw new SwarmDomainError({
+        status: "invalid",
+        code: "digest-required-for-acceptance",
+        message: "Accepting a work node requires a verified candidate and reviewed digest",
+      });
+    }
     const gitCtx = resolveWorkspaceGitContextInTx(tx, missionId, node.owner);
     if (gitCtx.isGit && gitCtx.workspacePath && gitCtx.baseRef) {
       const scope = verifyGitScope({
@@ -1046,16 +1122,40 @@ export function reportWorkInTx(params: {
         nodePaths,
         missionKind,
       });
+      scopeHeadSha = scope.headSha;
       currentPatchId = scope.patchId;
-    }
-    const candidateDigest = node.digest ?? params.digest;
-    const reviewedDigest = params.digest ?? node.digest;
-    if (!candidateDigest || !reviewedDigest) {
-      throw new SwarmDomainError({
-        status: "invalid",
-        code: "digest-required-for-acceptance",
-        message: "Accepting a work node requires a verified candidate and reviewed digest",
-      });
+      // Never allow accepting digest A while workspace HEAD is B (prevents stamping B's patch-id onto A).
+      if (isFullCommitSha(reviewedDigest) && scope.headSha !== reviewedDigest) {
+        throw new SwarmDomainError({
+          status: "conflict",
+          code: "head-digest-mismatch",
+          message: `Reviewed digest ${reviewedDigest.slice(0, 12)} does not match workspace HEAD ${scope.headSha.slice(0, 12)}`,
+        });
+      }
+      if (isFullCommitSha(candidateDigest) && scope.headSha !== candidateDigest) {
+        throw new SwarmDomainError({
+          status: "conflict",
+          code: "head-digest-mismatch",
+          message: `Candidate digest ${candidateDigest.slice(0, 12)} does not match workspace HEAD ${scope.headSha.slice(0, 12)}`,
+        });
+      }
+      const submittedSha = lastSubmittedHeadSha(existingEvidence);
+      if (submittedSha !== null && submittedSha !== scope.headSha) {
+        const subWaiver = verifyCleanRebaseWaiver({
+          evidence: existingEvidence,
+          candidateDigest: scope.headSha,
+          reviewedDigest: scope.headSha,
+          nodeDigest: submittedSha,
+          currentPatchId: scope.patchId,
+        });
+        if (!subWaiver.matched) {
+          throw new SwarmDomainError({
+            status: "conflict",
+            code: "head-digest-mismatch",
+            message: `Workspace HEAD ${scope.headSha.slice(0, 12)} differs from submitted HEAD ${submittedSha.slice(0, 12)} without a valid clean-rebase waiver chain`,
+          });
+        }
+      }
     }
     acceptanceWaiver = assertIndependentReviewGate({
       tx,
@@ -1068,29 +1168,46 @@ export function reportWorkInTx(params: {
       candidateDigest,
       reviewedDigest,
       currentPatchId,
-      evidenceRefs: params.refs ?? (JSON.parse(node.evidence) as EvidenceEntry[]).map((e) => e.ref),
+      evidenceRefs: params.refs ?? existingEvidence.map((e) => e.ref),
     });
   }
 
-  const evidence = JSON.parse(node.evidence) as EvidenceEntry[];
-  const recordPatchId = acceptanceWaiver?.patchId ?? currentPatchId;
+  const evidence = existingEvidence;
+  const effectiveReviewedDigest = params.digest ?? node.digest ?? null;
+  // Never stamp a patch-id computed from HEAD B onto submitted/accepted digest A.
+  const canStampPatchId =
+    state === "submitted"
+      ? scopeHeadSha !== null && (!isFullCommitSha(params.digest) || scopeHeadSha === params.digest)
+      : reviewer !== null
+        ? Boolean(acceptanceWaiver?.viaWaiver) ||
+          (scopeHeadSha !== null && effectiveReviewedDigest !== null && scopeHeadSha === effectiveReviewedDigest)
+        : false;
+  const recordPatchId = canStampPatchId ? (acceptanceWaiver?.patchId ?? currentPatchId) : null;
+  const recordToSha =
+    scopeHeadSha !== null &&
+    ((state === "submitted" && (!isFullCommitSha(params.digest) || scopeHeadSha === params.digest)) ||
+      (reviewer !== null && effectiveReviewedDigest !== null && scopeHeadSha === effectiveReviewedDigest))
+      ? scopeHeadSha
+      : null;
   for (const ref of params.refs ?? []) {
     evidence.push({
       kind: state,
       ref,
       ...(params.digest === undefined ? {} : { digest: params.digest }),
       ...(recordPatchId ? { patchId: recordPatchId } : {}),
+      ...(recordToSha ? { toSha: recordToSha } : {}),
       by: actor.badge,
       ...(params.note === undefined ? {} : { note: params.note }),
       at: now,
     });
   }
-  if ((params.refs === undefined || params.refs.length === 0) && state === "submitted" && currentPatchId) {
+  if ((params.refs === undefined || params.refs.length === 0) && state === "submitted" && (currentPatchId || scopeHeadSha)) {
     evidence.push({
       kind: "submitted",
-      ref: `patch:${nodeId}:${currentPatchId.slice(0, 12)}`,
+      ref: `patch:${nodeId}:${(currentPatchId ?? scopeHeadSha ?? "head").slice(0, 12)}`,
       ...(params.digest === undefined ? {} : { digest: params.digest }),
-      patchId: currentPatchId,
+      ...(recordPatchId ? { patchId: recordPatchId } : {}),
+      ...(recordToSha ? { toSha: recordToSha } : {}),
       by: actor.badge,
       at: now,
     });

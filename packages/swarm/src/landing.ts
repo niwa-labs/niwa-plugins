@@ -259,9 +259,13 @@ export interface CleanRebaseWaiverResult {
 }
 
 /**
- * Verify either an exact digest match OR a chained clean-rebase waiver preserving the exact same
- * non-empty `git patch-id --stable` across every step `C1 -> C2 -> ... -> Ck`.
- * Fails closed if patch-id is missing, empty, mismatched, or the chain has any broken link.
+ * Verify either an exact digest match OR an explicit unbroken chained clean-rebase waiver preserving
+ * the exact same non-empty `git patch-id --stable` across every step `C1 -> C2 -> ... -> Ck`.
+ * Fails closed if:
+ * - `candidateDigest !== reviewedDigest` (unanchored reviewed digest is never accepted),
+ * - `currentPatchId` is missing or empty,
+ * - the anchor lacks a matching `patchId`, or
+ * - no explicit unbroken `rebase-waiver` chain connects `expectedAnchor` to `candidateDigest`.
  */
 export function verifyCleanRebaseWaiver(params: {
   evidence: readonly EvidenceEntry[];
@@ -272,8 +276,13 @@ export function verifyCleanRebaseWaiver(params: {
 }): CleanRebaseWaiverResult {
   const { evidence, candidateDigest, reviewedDigest, nodeDigest, currentPatchId } = params;
 
+  // Reject unanchored reviewedDigest immediately (never waive A with review of B).
+  if (candidateDigest !== reviewedDigest) {
+    return { matched: false, viaWaiver: false, patchId: null, originSha: null, chainLength: 0 };
+  }
+
   // Exact match fast path
-  if (candidateDigest === reviewedDigest && (nodeDigest === null || nodeDigest === candidateDigest)) {
+  if (nodeDigest === null || nodeDigest === candidateDigest) {
     return {
       matched: true,
       viaWaiver: false,
@@ -305,55 +314,26 @@ export function verifyCleanRebaseWaiver(params: {
     }
   }
 
-  // Target anchor we must prove equivalence to.
-  const expectedAnchor = nodeDigest ?? reviewedDigest;
+  // Require an explicit anchor with exact matching patch-id.
+  const expectedAnchor = nodeDigest;
   const expectedAnchorPatchId = anchors.get(expectedAnchor);
-
-  // Direct match: both anchor and candidate share the exact same verified non-empty patch-id.
-  if (
-    expectedAnchorPatchId !== undefined &&
-    expectedAnchorPatchId === targetPatchId &&
-    (candidateDigest === reviewedDigest || anchors.get(reviewedDigest) === undefined || anchors.get(reviewedDigest) === targetPatchId)
-  ) {
-    // Check if there is an explicit chain reaching candidateDigest/reviewedDigest; if not, direct single-hop clean rebase.
-    const chainLen = findWaiverChainLength(links, expectedAnchor, candidateDigest, targetPatchId);
-    return {
-      matched: true,
-      viaWaiver: true,
-      patchId: targetPatchId,
-      originSha: expectedAnchor,
-      chainLength: chainLen ?? 1,
-    };
+  if (expectedAnchorPatchId === undefined || expectedAnchorPatchId !== targetPatchId) {
+    return { matched: false, viaWaiver: false, patchId: targetPatchId, originSha: null, chainLength: 0 };
   }
 
-  // Multi-hop chained clean rebase: walk backwards from reviewedDigest or candidateDigest to an anchor
-  // where EVERY hop preserves the exact same `targetPatchId`.
-  for (const startSha of [reviewedDigest, candidateDigest]) {
-    const visited = new Set<string>();
-    const queue: Array<{ sha: string; depth: number }> = [{ sha: startSha, depth: 0 }];
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      if (visited.has(cur.sha)) continue;
-      visited.add(cur.sha);
-      const anchorPid = anchors.get(cur.sha);
-      if (anchorPid !== undefined && anchorPid === targetPatchId && cur.sha === expectedAnchor) {
-        return {
-          matched: true,
-          viaWaiver: true,
-          patchId: targetPatchId,
-          originSha: cur.sha,
-          chainLength: Math.max(1, cur.depth),
-        };
-      }
-      for (const edge of links.get(cur.sha) ?? []) {
-        if (edge.patchId === targetPatchId) {
-          queue.push({ sha: edge.fromSha, depth: cur.depth + 1 });
-        }
-      }
-    }
+  // Require an explicit unbroken chain of `rebase-waiver` edges where every hop matches `targetPatchId`.
+  const chainLen = findWaiverChainLength(links, expectedAnchor, candidateDigest, targetPatchId);
+  if (chainLen === null || chainLen < 1) {
+    return { matched: false, viaWaiver: false, patchId: targetPatchId, originSha: null, chainLength: 0 };
   }
 
-  return { matched: false, viaWaiver: false, patchId: targetPatchId, originSha: null, chainLength: 0 };
+  return {
+    matched: true,
+    viaWaiver: true,
+    patchId: targetPatchId,
+    originSha: expectedAnchor,
+    chainLength: chainLen,
+  };
 }
 
 function findWaiverChainLength(
@@ -382,7 +362,11 @@ export interface ExecuteLandParams {
   readonly repoPath: string;
   readonly worktreePath: string;
   readonly baseRef: string;
+  /** Optional explicit branch name that MUST be checked out in `repoPath` before landing. */
+  readonly targetRef?: string;
   readonly expectedBase?: string;
+  /** When recovering an interrupted land intent, the prior `targetSha` recorded before Git mutation. */
+  readonly recoveryExpectedTargetSha?: string;
   readonly expectedDigest?: string;
   readonly evidence?: readonly EvidenceEntry[];
   readonly ownedPaths?: readonly string[];
@@ -393,6 +377,7 @@ export interface ExecuteLandParams {
 export interface ExecuteLandResult {
   readonly mode: "ff-only" | "3-way";
   readonly applied: boolean;
+  readonly recovered?: boolean;
   readonly fromSha: string;
   readonly toSha: string;
   readonly baseSha: string;
@@ -405,20 +390,60 @@ export interface ExecuteLandResult {
 }
 
 /**
+ * Inspect whether `repoPath` has an in-progress merge (`MERGE_HEAD`).
+ * Returns the merge head commit SHA if present, or null otherwise.
+ */
+export function readGitMergeHead(repoPath: string): string | null {
+  const res = runGit(repoPath, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], {
+    allowFailure: true,
+  });
+  return res.exit === 0 && res.stdout.trim().length > 0 ? res.stdout.trim() : null;
+}
+
+/** Return the currently checked out local branch name, or null when HEAD is detached. */
+export function readGitCurrentBranch(repoPath: string): string | null {
+  const res = runGit(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+    allowFailure: true,
+  });
+  return res.exit === 0 && res.stdout.trim().length > 0 ? res.stdout.trim() : null;
+}
+
+/** True if `ancestor` is an ancestor of (or equal to) `descendant`. */
+function isGitAncestor(repoPath: string, ancestor: string, descendant: string): boolean {
+  const res = runGit(repoPath, ["merge-base", "--is-ancestor", ancestor, descendant], {
+    allowFailure: true,
+  });
+  return res.exit === 0;
+}
+
+/** Read commit parent SHAs via `git rev-list --parents -n 1 <sha>`. */
+function readCommitParents(repoPath: string, sha: string): string[] {
+  const res = runGit(repoPath, ["rev-list", "--parents", "-n", "1", sha], { allowFailure: true });
+  if (res.exit !== 0) return [];
+  const parts = res.stdout.trim().split(/\s+/);
+  return parts.slice(1);
+}
+
+/**
  * Execute a real Git landing:
+ * - Verifies `repoPath` is checked out on the intended target branch/ref (never merges onto an arbitrary HEAD).
+ * - Recovers idempotently from an interrupted prior attempt (both mid-3-way `MERGE_HEAD === sourceSha`
+ *   and completed ref update where SQLite receipt was lost). Never aborts a foreign merge.
  * - Verifies clean source worktree and clean target checkout (never clobbers uncommitted edits).
  * - Selects `ff-only` when base is unchanged (`targetSha === baseSha` and `mergeBase === targetSha`).
  * - Applies `3-way` merge ONLY when the base delta is strictly path-disjoint from the candidate diff
  *   and `git merge-tree --write-tree` reports zero conflicts; fails closed otherwise.
  * - Enforces `missionKind === "survey"` (0 diff) and `ownedPaths` / `nodePaths` scope.
- * - Supports chained clean-rebase waivers when `patch-id` matches accepted evidence.
+ * - Supports explicit unbroken chained clean-rebase waivers when `patch-id` matches accepted evidence.
  */
 export function executeRealGitLand(params: ExecuteLandParams): ExecuteLandResult {
   const {
     repoPath,
     worktreePath,
     baseRef,
+    targetRef,
     expectedBase,
+    recoveryExpectedTargetSha,
     expectedDigest,
     evidence = [],
     ownedPaths = [],
@@ -450,8 +475,117 @@ export function executeRealGitLand(params: ExecuteLandParams): ExecuteLandResult
   }
 
   const baseSha = resolveGitCommit(repoPath, baseRef);
-  const targetSha = resolveGitCommit(repoPath, "HEAD");
   const sourceSha = resolveGitCommit(worktreePath, "HEAD");
+  const currentBranch = readGitCurrentBranch(repoPath);
+
+  // Enforce that `repoPath` is checked out on the intended target branch/ref (never merge onto arbitrary HEAD).
+  const isBaseBranch =
+    runGit(repoPath, ["show-ref", "--verify", "--quiet", `refs/heads/${baseRef}`], {
+      allowFailure: true,
+    }).exit === 0;
+  const requiredBranch = targetRef ?? (isBaseBranch ? baseRef : undefined);
+  if (requiredBranch !== undefined && currentBranch !== requiredBranch) {
+    throw new SwarmDomainError({
+      status: "conflict",
+      code: "target-branch-mismatch",
+      message: `Target repository is on "${currentBranch ?? "DETACHED"}", expected branch "${requiredBranch}"`,
+    });
+  }
+
+  // Handle interrupted merge state BEFORE cleanliness check:
+  // - If `MERGE_HEAD` matches THIS exact `sourceSha` during recovery, abort cleanly and retry atomically.
+  // - If `MERGE_HEAD` belongs to a foreign merge, fail closed without touching it.
+  const activeMergeHead = readGitMergeHead(repoPath);
+  if (activeMergeHead !== null) {
+    if (recoveryExpectedTargetSha !== undefined && activeMergeHead === sourceSha) {
+      const abortRes = runGit(repoPath, ["merge", "--abort"], { allowFailure: true });
+      if (abortRes.exit !== 0 || readGitMergeHead(repoPath) !== null) {
+        throw new SwarmDomainError({
+          status: "conflict",
+          code: "merge-recovery-failed",
+          message: `Failed to abort interrupted merge for ${sourceSha.slice(0, 12)}`,
+        });
+      }
+    } else {
+      throw new SwarmDomainError({
+        status: "conflict",
+        code: "merge-in-progress",
+        message: `Target repository has an unresolved merge in progress (${activeMergeHead.slice(0, 12)})`,
+      });
+    }
+  }
+
+  const targetSha = resolveGitCommit(repoPath, "HEAD");
+
+  // If recovering a prior durable intent whose Git commit/ref update ALREADY succeeded before SQLite
+  // committed its receipt, reconcile idempotently without merging a second time.
+  if (recoveryExpectedTargetSha !== undefined && targetSha !== recoveryExpectedTargetSha) {
+    if (targetSha === sourceSha && isGitAncestor(repoPath, recoveryExpectedTargetSha, sourceSha)) {
+      const files = listGitDiffPaths(worktreePath, recoveryExpectedTargetSha, {
+        includeWorkingTree: false,
+        rangeSpec: "dotdot",
+        headRef: sourceSha,
+      });
+      const patchId = computeGitPatchId(worktreePath, recoveryExpectedTargetSha, sourceSha);
+      return {
+        mode: "ff-only",
+        applied: true,
+        recovered: true,
+        fromSha: recoveryExpectedTargetSha,
+        toSha: targetSha,
+        baseSha,
+        sourceSha,
+        mergeBase: recoveryExpectedTargetSha,
+        files,
+        baseDeltaFiles: [],
+        patchId,
+        waivedRebase: false,
+      };
+    }
+    const parents = readCommitParents(repoPath, targetSha);
+    if (
+      parents.length === 2 &&
+      parents[0] === recoveryExpectedTargetSha &&
+      parents[1] === sourceSha
+    ) {
+      const mb = resolveGitMergeBase(repoPath, recoveryExpectedTargetSha, sourceSha);
+      const files = listGitDiffPaths(worktreePath, mb, {
+        includeWorkingTree: false,
+        rangeSpec: "dotdot",
+        headRef: sourceSha,
+      });
+      const baseDeltaFiles = listGitDiffPaths(repoPath, mb, {
+        includeWorkingTree: false,
+        rangeSpec: "dotdot",
+        headRef: recoveryExpectedTargetSha,
+      });
+      const patchId = computeGitPatchId(worktreePath, mb, sourceSha);
+      return {
+        mode: "3-way",
+        applied: true,
+        recovered: true,
+        fromSha: recoveryExpectedTargetSha,
+        toSha: targetSha,
+        baseSha,
+        sourceSha,
+        mergeBase: mb,
+        files,
+        baseDeltaFiles,
+        patchId,
+        waivedRebase: false,
+      };
+    }
+  }
+
+  // Ensure the checked-out target HEAD actually derives from `baseSha` (refuse unrelated branch HEAD).
+  if (!isGitAncestor(repoPath, baseSha, targetSha)) {
+    throw new SwarmDomainError({
+      status: "conflict",
+      code: "target-ref-diverged",
+      message: `Checked-out target HEAD ${targetSha.slice(0, 12)} does not contain base ${baseSha.slice(0, 12)}`,
+    });
+  }
+
   const mergeBase = resolveGitMergeBase(repoPath, targetSha, sourceSha);
 
   if (expectedBase !== undefined) {
