@@ -167,8 +167,12 @@ export function verdictJsonSchema(): JsonSchema {
   return z.toJSONSchema(TriageVerdictSchema, { io: "output", unrepresentable: "any" }) as JsonSchema;
 }
 
-/** Build a concise, bounded diagnostic prompt containing Tier 1's evidence packet and verdict JSON Schema. */
-export function buildDiagnosticPrompt(packet: EvidencePacket, maxToolCalls: number): string {
+/**
+ * Build a concise, bounded diagnostic prompt containing Tier 1's evidence packet and verdict JSON
+ * Schema. The Tier 2 call budget and repeat ban are enforced mechanically through ask rules, so
+ * the prompt carries no redundant budget rule.
+ */
+export function buildDiagnosticPrompt(packet: EvidencePacket, _maxToolCalls?: number): string {
   const targetHint =
     packet.kind === "session"
       ? `Target session: ${packet.sessionId ?? packet.sessionRef} (subject: ${packet.subject}).
@@ -182,8 +186,6 @@ Start by calling \`niwa_records_search\` (e.g. searching for ${JSON.stringify(pa
     "You are Niwa's READ-ONLY shadow diagnostician.",
     "Your ONLY job is to diagnose why the target session or workflow run is stuck, failing, or paused.",
     "You have ONLY read-only Niwa inspection tools. Never attempt to mutate state, run shell commands, or edit files.",
-    "",
-    `HARD BUDGET: at most ${maxToolCalls} read-only tool calls; never repeat a call with identical arguments; stop and return the JSON verdict when done.`,
     "",
     targetHint,
     "",
@@ -290,14 +292,27 @@ export interface RunDiagnosticAgentResult {
 /** Run an ephemeral Tier 2 read-only diagnostic session and guarantee cleanup. */
 export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promise<RunDiagnosticAgentResult> {
   const actions = validateReadOnlyActions(input.actions);
-  const prompt = buildDiagnosticPrompt(input.packet, input.maxToolCalls);
+  const prompt = buildDiagnosticPrompt(input.packet);
 
   let harnessKind: string | undefined;
   try {
     const overview = await input.ctx.step(sessionOverview, {});
-    const selected = overview.harnesses?.find((entry) => entry.name === input.harness);
+    const selected = overview.harnesses?.find((entry) => entry.name === input.harness) as
+      | { kind?: string; control?: { tools?: string[] } }
+      | undefined;
     harnessKind = selected?.kind;
-  } catch {
+    // niwa-only tools are what keep the provider inside the host-enforced ask-rule guard. When a
+    // harness advertises its control capabilities without that mode, fail closed before starting.
+    if (
+      selected?.control !== undefined &&
+      !(Array.isArray(selected.control.tools) && selected.control.tools.includes("niwa-only"))
+    ) {
+      throw new DiagnosticAgentError(
+        `harness "${input.harness}" does not support niwa-only tools; the Tier 2 mechanical guard cannot be enforced`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof DiagnosticAgentError) throw error;
     // Hosts without session.overview (mock rigs) fall back to the harness name heuristic.
   }
   const disabledTools = disabledToolsForHarness(harnessKind, input.harness);

@@ -5,7 +5,7 @@ import { action, record } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin } from "@niwa-labs/niwa/plugin";
 import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
-import { actorHarness, baseStack, createNiwa, eventually, openBoxes, sessions, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import { actorHarness, baseStack, createNiwa, eventually, fakeHarness, openBoxes, sessions, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import type { TestClock } from "@niwa-labs/niwa/testing";
 import { WatchStuck, runSubject, sessionSubject } from "@niwa-labs/niwa-watch/records";
 import { RunPaused } from "@niwa-labs/niwa/workflow/records";
@@ -351,7 +351,7 @@ test("Tier 2 escalates grey-zone silent stall with niwa-only read-only tools and
     expect(launch.visible?.disabledTools).toBeUndefined();
     const promptText = JSON.stringify(launch.prompt);
     expect(promptText).toContain("s-dddddd");
-    expect(promptText).toContain("HARD BUDGET");
+    expect(promptText).not.toContain("HARD BUDGET");
     expect(promptText).not.toContain("Make at most");
     expect(promptText).toContain("recommendedAction");
 
@@ -679,6 +679,36 @@ test("Tier 2 mechanically denies repeated and over-budget tool calls through ask
     expect(outcomes[3]?.message ?? "").toMatch(/budget|denied|refused/i);
   } finally {
     await actor.dispose();
+    await host.close();
+    await home.cleanup();
+  }
+});
+
+
+test("Tier 2 fails closed when a harness cannot enforce the niwa-only guard", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  const fake = fakeHarness({ id: "unsupported" });
+  const stack = baseStack();
+  host.use(
+    ...stack.plugins.filter((plugin) => plugin.name !== "sessions"),
+    sessions({
+      harnesses: [fake.binding],
+      sandbox: openBoxes(),
+      niwaMcp: { command: "echo", args: [] },
+    }),
+    triage({ harness: "unsupported", auto: false }),
+  );
+  await host.serve();
+  try {
+    await expect(
+      host.call(triageAnalyze, {
+        subject: "session:unsupported target",
+        mode: "agent",
+      }),
+    ).rejects.toThrow(/niwa-only|guard cannot be enforced/i);
+    expect(fake.control.sent).toHaveLength(0);
+  } finally {
     await host.close();
     await home.cleanup();
   }
