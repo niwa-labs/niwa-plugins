@@ -9,7 +9,20 @@ import type { Reading, StuckKind, WatchState } from "../records.ts";
  * activity is left out, as it moves nothing and arrives many times a second.
  */
 export const REFRESH_ON = {
-  types: ["watch.*", "session.started", "session.turn-started", "session.turn-ended", "session.ended", "workflow.run.*", "request.*", "timer.*"],
+  types: [
+    "watch.*",
+    "session.started",
+    "session.turn-started",
+    "session.turn-ended",
+    "session.ended",
+    "session.reverse.*",
+    "session.reverse-asked",
+    "session.reverse-answered",
+    "session.reverse-cancelled",
+    "workflow.run.*",
+    "request.*",
+    "timer.*",
+  ],
 } as const;
 
 /** Check whether a record type matches `REFRESH_ON.types` (exact match or trailing `.*` prefix). */

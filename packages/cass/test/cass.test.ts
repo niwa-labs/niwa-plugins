@@ -180,6 +180,7 @@ test("missing binary or uninitialized dataDir fails closed with empty coverage",
   }
 });
 
+// Building a fresh index with the real cass binary can exceed Bun’s default five seconds.
 test("end-to-end real cass merges accelerated hits with native FTS5 for unsupported, subagent-run, and fresh sessions", async () => {
   if (Bun.which("cass") === null) return;
 
@@ -565,4 +566,4 @@ test("end-to-end real cass merges accelerated hits with native FTS5 for unsuppor
   } finally {
     await host.close();
   }
-});
+}, 20_000);

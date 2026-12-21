@@ -510,4 +510,14 @@ CREATE INDEX IF NOT EXISTS swarm_reverse_requests_mission_state_idx
   ON swarm_reverse_requests (m, state);
 `,
   },
+  {
+    version: 4,
+    name: "swarm_member_stop_flag_and_wake_circuit_breaker",
+    sql: `
+ALTER TABLE swarm_members ADD COLUMN stopped_by_user INTEGER NOT NULL DEFAULT 0 CHECK (stopped_by_user IN (0, 1));
+ALTER TABLE swarm_members ADD COLUMN wake_streak INTEGER NOT NULL DEFAULT 0 CHECK (wake_streak >= 0);
+ALTER TABLE swarm_members ADD COLUMN wake_fingerprint TEXT;
+ALTER TABLE swarm_members ADD COLUMN wake_tripped INTEGER NOT NULL DEFAULT 0 CHECK (wake_tripped IN (0, 1));
+`,
+  },
 ];

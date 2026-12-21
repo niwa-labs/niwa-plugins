@@ -78,7 +78,22 @@ test("a recovery whose flag is not held is no incident, and a record that is no 
 });
 
 test("the list is read again after a record that moves a session or a run between states, and not after its activity", () => {
-  for (const type of ["watch.stuck", "watch.recovered", "session.started", "session.turn-started", "session.turn-ended", "session.ended", "workflow.run.finished", "request.created", "request.answered", "timer.slept"]) {
+  for (const type of [
+    "watch.stuck",
+    "watch.recovered",
+    "session.started",
+    "session.turn-started",
+    "session.turn-ended",
+    "session.ended",
+    "session.reverse.asked",
+    "session.reverse.answered",
+    "session.reverse-asked",
+    "session.reverse-answered",
+    "workflow.run.finished",
+    "request.created",
+    "request.answered",
+    "timer.slept",
+  ]) {
     expect([type, matchesRefreshType(type)]).toEqual([type, true]);
   }
   expect(matchesRefreshType("session.activity")).toBe(false);

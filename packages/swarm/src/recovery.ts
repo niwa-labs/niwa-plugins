@@ -18,6 +18,7 @@ import {
   swarmWorkspacesTable,
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
+import { isMemberStoppedByUser } from "./forensics.ts";
 import { SwarmMemberChanged, SwarmWorkspaceChanged } from "./records.ts";
 
 const WORKER_VISIBLE_ACTIONS: readonly string[] = [
@@ -163,12 +164,96 @@ export function buildCoordinatorRecoveryNoteInTx(params: {
         ws && ws.mode !== "inherit" && ws.treeId
           ? `worktree ${ws.treeId} (${ws.state})`
           : ws?.mode ?? "inherit";
-      return `@${m.name} [${m.role}, ${m.state}, ${wsHint}]`;
+      const stopNote = isMemberStoppedByUser(m) ? ", stopped-by-user" : "";
+      return `@${m.name} [${m.role}, ${m.state}${stopNote}, ${wsHint}]`;
     });
     lines.push(`Surviving members: ${memberSummaries.join("; ")}`);
-    lines.push("Mention any stopped member (@name) in swarm.post to automatically revive them in their existing workspace.");
+    const hasUserStopped = members.some((m) => isMemberStoppedByUser(m));
+    lines.push(
+      hasUserStopped
+        ? "Mention stopped members (@name) to revive them; members marked stopped-by-user require owner resume."
+        : "Mention any stopped member (@name) in swarm.post to automatically revive them in their existing workspace.",
+    );
   }
   return lines.join("\n");
+}
+
+/** Persist or clear `stoppedByUser` on one mission member. */
+export function setMemberStoppedByUserInTx(params: {
+  tx: SwarmTx;
+  missionId: string;
+  memberName: string;
+  stoppedByUser: boolean;
+  reason?: string;
+  now: number;
+}): boolean {
+  const { tx, missionId, memberName, stoppedByUser, reason, now } = params;
+  const member = tx
+    .select()
+    .from(swarmMembersTable)
+    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, memberName)))
+    .get();
+  if (member === undefined || member.state === "killed") return false;
+  let nextPolicyJson = member.policy;
+  try {
+    const parsed = JSON.parse(member.policy) as Record<string, unknown>;
+    if (stoppedByUser) {
+      parsed.stoppedByUser = true;
+    } else {
+      delete parsed.stoppedByUser;
+    }
+    nextPolicyJson = JSON.stringify(parsed);
+  } catch {
+    // Keep existing policy JSON if malformed
+  }
+  tx.update(swarmMembersTable)
+    .set({
+      stoppedByUser: stoppedByUser ? 1 : 0,
+      policy: nextPolicyJson,
+      ...(stoppedByUser ? { state: "stopped", wait: null } : {}),
+      ...(reason !== undefined ? { reason: reason.slice(0, 460) } : {}),
+      lastActive: now,
+      rev: member.rev + 1,
+    })
+    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, member.id)))
+    .run();
+  return true;
+}
+
+/** Clear `stoppedByUser` on one member (or all mission members when omitted) on owner resume. */
+export function clearStoppedByUserInTx(
+  tx: SwarmTx,
+  missionId: string,
+  memberName?: string,
+): number {
+  const rows = tx
+    .select()
+    .from(swarmMembersTable)
+    .where(
+      memberName === undefined
+        ? and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.stoppedByUser, 1))
+        : and(
+            eq(swarmMembersTable.m, missionId),
+            eq(swarmMembersTable.name, memberName),
+            eq(swarmMembersTable.stoppedByUser, 1),
+          ),
+    )
+    .all();
+  for (const row of rows) {
+    let nextPolicyJson = row.policy;
+    try {
+      const parsed = JSON.parse(row.policy) as Record<string, unknown>;
+      delete parsed.stoppedByUser;
+      nextPolicyJson = JSON.stringify(parsed);
+    } catch {
+      // Keep existing policy JSON
+    }
+    tx.update(swarmMembersTable)
+      .set({ stoppedByUser: 0, policy: nextPolicyJson, rev: row.rev + 1 })
+      .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, row.id)))
+      .run();
+  }
+  return rows.length;
 }
 
 export interface ReviveMemberResult {
@@ -192,6 +277,7 @@ export function reviveStoppedMemberInTx(params: {
   now: number;
   modelOverride?: ModelSpec;
   recoveryNote?: string;
+  allowStoppedByUser?: boolean;
 }): ReviveMemberResult | null {
   const { tx, artifacts, missionId, member, actor, key, now } = params;
 
@@ -204,6 +290,12 @@ export function reviveStoppedMemberInTx(params: {
 
   const prevState = member.state as MemberState;
   if (prevState !== "stopped" && prevState !== "blocked") return null;
+
+  const allowUserStopped =
+    params.allowStoppedByUser === true ||
+    actor.kind === "owner" ||
+    actor.principalId === "handler:swarm/resume";
+  if (isMemberStoppedByUser(member) && !allowUserStopped) return null;
 
   // Deduplicate bursts: never enqueue a second provision/switch while a newer generation
   // lifecycle command is pending or in-flight. Stale commands for an already ended generation
@@ -377,6 +469,15 @@ export function reviveStoppedMemberInTx(params: {
     })
     .run();
 
+  let nextPolicyJson = member.policy;
+  try {
+    const parsed = JSON.parse(member.policy) as Record<string, unknown>;
+    delete parsed.stoppedByUser;
+    nextPolicyJson = JSON.stringify(parsed);
+  } catch {
+    // Keep existing policy JSON
+  }
+
   tx.update(swarmMembersTable)
     .set({
       gen: nextGen,
@@ -384,6 +485,11 @@ export function reviveStoppedMemberInTx(params: {
       state: "provisioning",
       wait: null,
       reason: null,
+      stoppedByUser: 0,
+      wakeStreak: 0,
+      wakeFingerprint: null,
+      wakeTripped: 0,
+      policy: nextPolicyJson,
       lastActive: now,
       rev: member.rev + 1,
     })

@@ -22,6 +22,7 @@ import {
   IdempotencyKeySchema,
   MAX_WAIT_TIMEOUT_MS,
   MemberNameSchema,
+  MemberStateSchema,
   MemberViewSchema,
   MetricsSnapshotSchema,
   MissionIdSchema,
@@ -236,13 +237,14 @@ export const swarmPause = actionRef("swarm.pause", {
 });
 
 export const swarmResume = actionRef("swarm.resume", {
-  description: "Resume a paused or failed Swarm mission, preserving its board, plan, roster, and retained worktrees.",
+  description: "Resume a paused or failed Swarm mission, or explicitly resume one stopped/blocked member as owner, preserving board, plan, roster, and retained worktrees.",
   input: z.strictObject({
     mission: MissionIdSchema,
     key: IdempotencyKeySchema,
     expectedRev: z.number().int().nonnegative(),
     reason: z.string().min(1).max(500),
     coordinatorModel: ModelSpecSchema.optional(),
+    member: MemberNameSchema.optional(),
   }),
   output: AckSchema.extend({
     run: z.string().min(1).max(128).optional(),
@@ -337,7 +339,7 @@ export const swarmAdd = actionRef("swarm.add", {
       name: MemberNameSchema,
       brief: z.string().min(1).max(8192),
       model: ModelSpecSchema.optional(),
-      role: z.enum(["worker", "verifier"]).optional(),
+      role: z.enum(["worker", "verifier", "monitor", "narrator"]).optional(),
       workspace: WorkspaceModeSchema.optional(),
       cohort: z.string().min(1).max(64).optional(),
       fork: z.string().min(1).max(64).optional(),
@@ -425,6 +427,16 @@ export const swarmPost = actionRef("swarm.post", {
     rev: z.number().int().nonnegative(),
     seq: z.number().int().positive(),
     recipientCount: z.number().int().nonnegative(),
+    recipients: z
+      .array(
+        z.strictObject({
+          name: MemberNameSchema,
+          state: MemberStateSchema,
+          lastActiveAgeMs: z.number().int().nonnegative(),
+        }),
+      )
+      .max(16)
+      .optional(),
     rootSeq: z.number().int().positive().optional(),
   }),
 });

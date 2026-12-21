@@ -72,10 +72,21 @@ const Started = z.object({
   session: SessionNamed,
   // A limit that is no whole number of milliseconds is not one a flag can be dated by: the session is followed under the default.
   stuckAfter: z.number().int().positive().optional().catch(undefined),
+  // The session that started this one, when one did. It is read defensively: a host that does not write it is no error.
+  parentSession: z.unknown().optional(),
 });
 const TurnEnded = z.object({ session: SessionNamed, how: z.string().optional() });
 const HistoryEnded = z.object({ session: SessionNamed, certainty: z.string().optional() });
-const Activity = z.object({ session: SessionNamed, tool: z.string().optional(), permission: z.unknown().optional() });
+const Activity = z.object({
+  session: SessionNamed,
+  tool: z.string().optional(),
+  permission: z.unknown().optional(),
+  // A signature of the call, when the host writes one: only calls that have one are compared as repeats.
+  sig: z.unknown().optional(),
+  parentSession: z.unknown().optional(),
+});
+const ReverseAsked = z.object({ id: Text, session: SessionNamed, route: z.string().optional() });
+const Reverse = z.object({ id: Text, session: SessionNamed });
 const OfRun = z.object({ run: RunName });
 const Scope = z.object({ run: RunName, scope: Text, shield: z.boolean().optional() });
 const StepWaitSpecRow = z.object({
@@ -136,9 +147,55 @@ interface Streak {
   readonly from: number;
 }
 
+/** A repeating cycle of activities of one tool: entries of a period of at most this many calls. */
+const MAX_CYCLE_PERIOD = 5;
+
+/**
+ * The recent tool calls of a session and, for each period k, how long the sequence has repeated
+ * itself k calls back. Only calls that name both a tool and a signature take part in a cycle; a
+ * call without a signature breaks the sequence rather than being guessed at.
+ */
+interface Cycle {
+  /** The last calls, oldest first, of at most `MAX_CYCLE_PERIOD`. */
+  recent: { readonly key: string; readonly at: number }[];
+  /** Indexed by k: how many calls in a row have matched the one k calls before. */
+  same: number[];
+  /** Indexed by k: when the current run of matches for k began. */
+  startAt: number[];
+}
+
 interface OpenStep {
   readonly action: string;
   readonly kind: "work" | "sleep" | "wait-event";
+}
+
+/** The signature of a call, when the host wrote one that can tell one call from another. */
+function signatureOf(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") return value.length === 0 ? undefined : value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  if (typeof value === "object") return stableJson(value);
+  return undefined;
+}
+
+/** The moment a repeating cycle of calls began, or undefined while no period of at most 5 repeats enough times. */
+function cycleLoopFrom(cycle: Cycle, repeats: number): number | undefined {
+  let from: number | undefined;
+  for (let period = 1; period <= MAX_CYCLE_PERIOD; period += 1) {
+    const same = cycle.same[period] ?? 0;
+    if (same <= 0 || same + period < repeats) continue;
+    const start = cycle.startAt[period] ?? 0;
+    from = from === undefined ? start : Math.min(from, start);
+  }
+  return from;
+}
+
+/** Whether one stuck condition is the one to report over another: stuck before looping, then earlier, then by name. */
+function betterCondition(candidate: Reading, current: Reading): boolean {
+  const rank = (one: Reading): number => (one.state === "stuck" ? 0 : 1);
+  if (rank(candidate) !== rank(current)) return rank(candidate) < rank(current);
+  if (candidate.since !== current.since) return candidate.since < current.since;
+  return candidate.subject < current.subject;
 }
 
 function classifyStep(data: z.infer<typeof StepStarted>): OpenStep["kind"] {
@@ -176,6 +233,12 @@ interface Track {
   last: number;
   stuckAfter?: number;
   streak?: Streak;
+  /** The repeating calls of a session. */
+  cycle?: Cycle;
+  /** The session that owns this one, when it is a child session. */
+  parent?: Subject;
+  /** The reverse questions of this session that are open. */
+  reversed: Set<string>;
   // A run only.
   started: boolean;
   /** The pause of an error or of a script that cannot go on, until it is answered. */
@@ -214,6 +277,8 @@ export class Model {
   private readonly requests = new Map<string, Subject>();
   private readonly sleeps = new Map<string, Subject>();
   private readonly open = new Map<Subject, OpenFlag>();
+  /** The nearest parent each subject named, kept after a parent ends so a child bubbles to the nearest live ancestor. */
+  private readonly parentLinks = new Map<Subject, Subject>();
   /** The position of the last record applied: a record at or before it was seen already. */
   private seen = 0;
 
@@ -269,6 +334,7 @@ export class Model {
         track.base = "idle";
         track.last = at;
         if (data.data.stuckAfter !== undefined) track.stuckAfter = data.data.stuckAfter;
+        this.setParent(track, this.parentOf(data.data.parentSession));
         return;
       }
       case "session.turn-started": {
@@ -277,7 +343,7 @@ export class Model {
         const track = this.revive(sessionSubjectOf(data.data.session), "session", at);
         track.managed = true;
         this.become(track, "working", at);
-        track.streak = undefined;
+        this.clearRepeat(track);
         return;
       }
       case "session.turn-ended": {
@@ -286,7 +352,7 @@ export class Model {
         const track = this.known(sessionSubjectOf(data.data.session));
         if (track === undefined) return;
         this.become(track, data.data.how === "unknown" ? "unknown" : "idle", at);
-        track.streak = undefined;
+        this.clearRepeat(track);
         return;
       }
       case "session.activity": {
@@ -296,9 +362,13 @@ export class Model {
         if (track === undefined) return;
         if (track.base !== "working") this.become(track, "working", at);
         track.last = at;
-        // Only a call of a tool names an operation that can repeat; any other sign of life is just that.
-        if (data.data.tool !== undefined || data.data.permission !== undefined) {
-          this.repeat(track, stableJson([data.data.tool ?? null, data.data.permission ?? null]), at);
+        const parent = this.parentOf(data.data.parentSession);
+        if (parent !== undefined) this.setParent(track, parent);
+        // Only a call of a tool with a signature names an operation that can repeat; any other sign of life is just that.
+        if (data.data.tool !== undefined) {
+          const sig = signatureOf(data.data.sig);
+          if (sig === undefined) track.cycle = undefined;
+          else this.cycle(track, stableJson([data.data.tool, sig]), at);
         }
         return;
       }
@@ -310,7 +380,7 @@ export class Model {
         if (track === undefined) return;
         if (track.base !== "working") this.become(track, "working", at);
         track.last = at;
-        track.streak = undefined;
+        this.clearRepeat(track);
         return;
       }
       case "session.ended": {
@@ -351,7 +421,7 @@ export class Model {
         // A quiet transcript says nothing of a turn niwa runs: the turn is open until it ends.
         if (track === undefined || track.managed) return;
         this.become(track, "idle", at);
-        track.streak = undefined;
+        this.clearRepeat(track);
         return;
       }
       case "git.head.moved": {
@@ -364,7 +434,7 @@ export class Model {
             : this.ofActor(row);
         if (track === undefined) return;
         track.last = at;
-        track.streak = undefined;
+        this.clearRepeat(track);
         return;
       }
       case "workflow.run.requested": {
@@ -377,7 +447,7 @@ export class Model {
         track.started = false;
         track.pause = undefined;
         track.manual = undefined;
-        track.streak = undefined;
+        this.clearRepeat(track);
         track.shields.clear();
         return;
       }
@@ -433,7 +503,7 @@ export class Model {
         if (track === undefined) return;
         // A script that moves to another phase is getting somewhere: what it repeated before is not a loop.
         track.last = at;
-        track.streak = undefined;
+        this.clearRepeat(track);
         return;
       }
       case "workflow.scope.opened": {
@@ -541,6 +611,32 @@ export class Model {
         track.last = at;
         return;
       }
+      case "session.reverse.asked":
+      case "session.reverse-asked": {
+        const data = ReverseAsked.safeParse(row.data);
+        if (!data.success) return;
+        const track = this.known(sessionSubjectOf(data.data.session));
+        if (track === undefined) return;
+        // A question the session's grant or its memory of an answer settles is not one a person waits on.
+        if (data.data.route !== undefined && data.data.route !== "starter") {
+          track.last = at;
+          return;
+        }
+        track.reversed.add(data.data.id);
+        return;
+      }
+      case "session.reverse.answered":
+      case "session.reverse.cancelled":
+      case "session.reverse-answered":
+      case "session.reverse-cancelled": {
+        const data = Reverse.safeParse(row.data);
+        if (!data.success) return;
+        const track = this.known(sessionSubjectOf(data.data.session));
+        if (track === undefined) return;
+        track.reversed.delete(data.data.id);
+        track.last = at;
+        return;
+      }
       case "timer.sleep.requested": {
         const data = OfKey.safeParse(row.data);
         if (!data.success) return;
@@ -584,15 +680,64 @@ export class Model {
 
   /** What every followed subject is doing at `now`, by subject. */
   readings(now: number, settings: Settings = DEFAULT_SETTINGS): Reading[] {
-    const readings: Reading[] = [];
-    for (const track of this.tracks.values()) readings.push(this.reading(track, now, settings));
-    return readings.sort((a, b) => (a.subject < b.subject ? -1 : a.subject > b.subject ? 1 : 0));
+    return [...this.effectiveReadings(now, settings).values()].sort((a, b) => (a.subject < b.subject ? -1 : a.subject > b.subject ? 1 : 0));
   }
 
   /** What one subject is doing at `now`; undefined for a subject the model does not follow. */
   readingOf(subject: Subject, now: number, settings: Settings = DEFAULT_SETTINGS): Reading | undefined {
-    const track = this.tracks.get(subject);
-    return track === undefined ? undefined : this.reading(track, now, settings);
+    return this.effectiveReadings(now, settings).get(subject);
+  }
+
+  /**
+   * The readings of every subject, with the condition of a child session bubbled to its nearest
+   * live parent: a child is not alerted on its own, and the parent carries what holds it. A child
+   * that has its own benign state keeps it; one that would be stuck or looping is read as its base
+   * or held state. A child with no live parent is an orphan: what holds it is read as its own.
+   */
+  private effectiveReadings(now: number, settings: Settings): Map<Subject, Reading> {
+    const children = new Map<Subject, Track[]>();
+    const parents = new Map<Track, Subject | undefined>();
+    for (const track of this.tracks.values()) {
+      const parent = this.liveParentOf(track);
+      parents.set(track, parent);
+      if (parent === undefined) continue;
+      const list = children.get(parent) ?? [];
+      list.push(track);
+      children.set(parent, list);
+    }
+    const own = new Map<Track, Reading>();
+    for (const track of this.tracks.values()) {
+      own.set(track, this.reading(track, now, settings));
+    }
+    const done = new Map<Track, { readonly condition?: Reading; readonly final: Reading }>();
+    const visiting = new Set<Track>();
+    const resolve = (track: Track): { readonly condition?: Reading; readonly final: Reading } => {
+      const cached = done.get(track);
+      if (cached !== undefined) return cached;
+      const ownReading = own.get(track) ?? this.benignReading(track);
+      if (visiting.has(track)) return { final: ownReading };
+      visiting.add(track);
+      let condition: Reading | undefined = ownReading.kind === undefined ? undefined : ownReading;
+      for (const child of children.get(track.subject) ?? []) {
+        const candidate = resolve(child).condition;
+        if (candidate === undefined) continue;
+        const bubbled: Reading = { ...candidate, subject: track.subject };
+        if (condition === undefined || betterCondition(bubbled, condition)) condition = bubbled;
+      }
+      const final = parents.get(track) !== undefined ? (condition === undefined ? ownReading : this.benignReading(track)) : (condition ?? ownReading);
+      const result = { ...(condition === undefined ? {} : { condition }), final };
+      visiting.delete(track);
+      done.set(track, result);
+      return result;
+    };
+    const readings = new Map<Subject, Reading>();
+    for (const track of this.tracks.values()) readings.set(track.subject, resolve(track).final);
+    return readings;
+  }
+
+  /** A child's own state, without the stuck or looping condition that belongs to its parent. */
+  private benignReading(track: Track): Reading {
+    return { subject: track.subject, state: this.heldState(track) ?? track.base, since: track.since, last: track.last };
   }
 
   private reading(track: Track, now: number, settings: Settings): Reading {
@@ -613,23 +758,36 @@ export class Model {
     if (track.base !== "working") return shape(track.base, track.since);
 
     const repeats = track.kind === "run" ? settings.loopRepeats : settings.sessionLoopRepeats;
-    if (track.streak !== undefined && track.streak.count >= repeats) return shape("looping", track.streak.from, "looping");
+    if (track.kind === "run") {
+      if (track.streak !== undefined && track.streak.count >= repeats) return shape("looping", track.streak.from, "looping");
+    } else {
+      const from = track.cycle === undefined ? undefined : cycleLoopFrom(track.cycle, repeats);
+      if (from !== undefined) return shape("looping", from, "looping");
+    }
 
     const quiet = settings.silentAfter;
     const allowed = track.stuckAfter ?? quiet;
     // A silence the watch flagged lasts until a sign of life: it is not counted again from a later floor.
+    // A flag bubbled from a child carries the child's last sign and condition start, so it is not this
+    // track's own flag unless it is no earlier than this track could have been flagged by itself.
     const flagged = this.open.get(track.subject);
-    if (flagged?.kind === "silent" && flagged.last === track.last) return shape("stuck", flagged.since, "silent");
+    const ownFlag =
+      flagged !== undefined && flagged.kind === "silent" && flagged.last === track.last && flagged.since >= track.last + allowed
+        ? flagged
+        : undefined;
     // Time the watch was not looking does not count as quiet.
     const lastSign = Math.max(track.last, this.floor);
-    if (now - lastSign >= allowed) return shape("stuck", lastSign + allowed, "silent");
+    const ownSince = lastSign + allowed;
+    if (now - lastSign >= allowed) return shape("stuck", ownFlag === undefined ? ownSince : Math.min(ownSince, ownFlag.since), "silent");
+    if (ownFlag !== undefined) return shape("stuck", ownFlag.since, "silent");
     return shape("working", track.since);
   }
 
   /** What holds a subject that would otherwise be working: a question to a person, a paused run, a sleep, a wait. */
   private heldState(track: Track): Reading["state"] | undefined {
-    const asked = track.asked.size > 0;
-    const person = [...track.asked.values()].includes(true);
+    const reversed = track.reversed.size > 0;
+    const asked = track.asked.size > 0 || reversed;
+    const person = reversed || [...track.asked.values()].includes(true);
     if (track.kind === "session") {
       if (!asked || track.base === "unknown") return undefined;
       return person ? "waiting-human" : "waiting-event";
@@ -658,9 +816,50 @@ export class Model {
 
   private create(subject: Subject, kind: Track["kind"], at: number): Track | undefined {
     if (this.gone.has(subject)) return undefined;
-    const track: Track = { subject, kind, base: "idle", managed: false, shown: "idle", since: at, last: at, started: kind === "session", asked: new Map(), steps: new Map(), shields: new Map() };
+    const track: Track = {
+      subject,
+      kind,
+      base: "idle",
+      managed: false,
+      shown: "idle",
+      since: at,
+      last: at,
+      started: kind === "session",
+      reversed: new Set(),
+      asked: new Map(),
+      steps: new Map(),
+      shields: new Map(),
+    };
     this.tracks.set(subject, track);
     return track;
+  }
+
+  /** The session a `parentSession` field names, when it names one. */
+  private parentOf(value: unknown): Subject | undefined {
+    if (value === undefined || value === null) return undefined;
+    const parsed = SessionNamed.safeParse(value);
+    return parsed.success ? sessionSubjectOf(parsed.data) : undefined;
+  }
+
+  /** Record the parent of a subject, keeping it after the parent ends so its children find a live ancestor. */
+  private setParent(track: Track, parent: Subject | undefined): void {
+    const previous = this.parentLinks.get(track.subject);
+    track.parent = parent;
+    if (parent === undefined) this.parentLinks.delete(track.subject);
+    else this.parentLinks.set(track.subject, parent);
+    if (previous !== undefined && previous !== parent && !this.tracks.has(previous)) this.pruneParentLinks();
+  }
+
+  /** The nearest ancestor of a subject that is still followed, if one is. */
+  private liveParentOf(track: Track): Subject | undefined {
+    const seen = new Set<Subject>([track.subject]);
+    let parent = track.parent;
+    while (parent !== undefined && !seen.has(parent)) {
+      if (this.tracks.has(parent)) return parent;
+      seen.add(parent);
+      parent = this.parentLinks.get(parent);
+    }
+    return undefined;
   }
 
   /** The track of a subject that begins or begins again: a start or a new turn is a reason to follow it. */
@@ -702,6 +901,31 @@ export class Model {
     track.last = at;
   }
 
+  /** Note one call of a tool in a session, and whether the recent calls repeat with a period of at most five. */
+  private cycle(track: Track, key: string, at: number): void {
+    const cycle =
+      track.cycle ??
+      { recent: [], same: Array<number>(MAX_CYCLE_PERIOD + 1).fill(0), startAt: Array<number>(MAX_CYCLE_PERIOD + 1).fill(0) };
+    track.cycle = cycle;
+    for (let period = 1; period <= MAX_CYCLE_PERIOD; period += 1) {
+      const previous = cycle.recent[cycle.recent.length - period];
+      if (previous !== undefined && previous.key === key) {
+        if ((cycle.same[period] ?? 0) === 0) cycle.startAt[period] = previous.at;
+        cycle.same[period] = (cycle.same[period] ?? 0) + 1;
+      } else {
+        cycle.same[period] = 0;
+        cycle.startAt[period] = 0;
+      }
+    }
+    cycle.recent.push({ key, at });
+    if (cycle.recent.length > MAX_CYCLE_PERIOD) cycle.recent.shift();
+  }
+
+  private clearRepeat(track: Track): void {
+    track.streak = undefined;
+    track.cycle = undefined;
+  }
+
   private repeat(track: Track, signature: string, at: number): void {
     const streak = track.streak;
     track.streak =
@@ -715,6 +939,25 @@ export class Model {
     this.gone.add(subject);
     for (const [key, owner] of this.requests) if (owner === subject) this.requests.delete(key);
     for (const [key, owner] of this.sleeps) if (owner === subject) this.sleeps.delete(key);
+    this.pruneParentLinks();
+  }
+
+  /** Forget the links of ended subjects that no live descendant still walks through. */
+  private pruneParentLinks(): void {
+    const needed = new Set<Subject>();
+    for (const track of this.tracks.values()) {
+      const seen = new Set<Subject>([track.subject]);
+      let parent = track.parent;
+      while (parent !== undefined && !seen.has(parent)) {
+        if (this.tracks.has(parent)) break;
+        needed.add(parent);
+        seen.add(parent);
+        parent = this.parentLinks.get(parent);
+      }
+    }
+    for (const subject of [...this.parentLinks.keys()]) {
+      if (!needed.has(subject) && !this.tracks.has(subject)) this.parentLinks.delete(subject);
+    }
   }
 }
 

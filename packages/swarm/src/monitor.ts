@@ -27,6 +27,7 @@ import {
   swarmSegmentsTable,
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
+import { isMemberStoppedByUser } from "./forensics.ts";
 import { SwarmIncidentChanged } from "./records.ts";
 
 export type IncidentKind =
@@ -35,6 +36,14 @@ export type IncidentKind =
   | "unanswered-mention"
   | "circular-wait"
   | "whole-swarm-idle";
+
+const MONITOR_DETECTOR_KINDS = new Set<string>([
+  "unaddressed-result",
+  "unread-coordinator",
+  "unanswered-mention",
+  "circular-wait",
+  "whole-swarm-idle",
+]);
 
 export interface StallTriageOptions {
   /** Enable optional triage.analyze enrichment when @niwa-labs/niwa-triage is installed. Default true. */
@@ -459,8 +468,10 @@ export function runDeterministicMonitorTickInTx(params: {
       m.state === "queued" ||
       m.state === "provisioning" ||
       m.state === "switching" ||
+      m.state === "blocked" ||
       m.state === "killed" ||
-      m.state === "retiring"
+      m.state === "retiring" ||
+      isMemberStoppedByUser(m)
     ) {
       exemptMembers.add(m.name);
       continue;
@@ -841,8 +852,9 @@ export function runDeterministicMonitorTickInTx(params: {
   let curRev = mission.rev;
   const triageCandidates: StallTriageCandidate[] = [];
 
-  // Auto-resolve incidents that are no longer active
+  // Auto-resolve monitor incidents that are no longer active (never resolve forensic/dedupe incidents)
   for (const inc of existingIncidents) {
+    if (!MONITOR_DETECTOR_KINDS.has(inc.kind)) continue;
     if (!activeDetected.has(inc.key)) {
       tx.update(swarmIncidentsTable)
         .set({ resolved: now })
@@ -1120,11 +1132,16 @@ export function deriveAttentionItems(db: Pick<PluginDb, "client">, missionId: st
     .where(and(eq(swarmMembersTable.m, missionId), inArray(swarmMembersTable.state, ["blocked", "stopped"])))
     .all();
   for (const m of members) {
+    const userStopped = isMemberStoppedByUser(m);
     items.push({
       id: `member:${m.name}`,
       priority: m.state === "blocked" ? "error" : "fyi",
       title: `${m.name} is ${m.state}`,
-      detail: (m.reason ?? `Member ${m.name} requires attention`).slice(0, 500),
+      detail: (
+        userStopped
+          ? `Member ${m.name} stopped by user; owner resume required`
+          : (m.reason ?? `Member ${m.name} requires attention`)
+      ).slice(0, 500),
       entityId: m.id,
       member: m.name,
       at: m.lastActive,

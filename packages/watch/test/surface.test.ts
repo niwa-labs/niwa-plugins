@@ -30,7 +30,7 @@ const START = 1_700_000_000_000;
 const GLOBAL_SCOPE: ResolvedScope = { kind: "global" };
 
 const FixtureTurnStarted = record("session.turn-started", z.object({ session: z.string() }));
-const FixtureActivity = record("session.activity", z.object({ session: z.string(), tool: z.string().optional() }));
+const FixtureActivity = record("session.activity", z.object({ session: z.string(), tool: z.string().optional(), sig: z.string().optional() }));
 const FixtureRunStarted = record("workflow.run.started", z.object({ run: z.string() }));
 const FixtureRunPaused = record("workflow.run.paused", z.object({ run: z.string() }));
 
@@ -108,9 +108,9 @@ test("watch offers keyed anomalies source, listen() on service tick, severity ma
       // Start subjects
       await niwa.emit(FixtureTurnStarted, { session: "claude sess-stuck" });
       await niwa.emit(FixtureTurnStarted, { session: "codex sess-loop" });
-      await niwa.emit(FixtureActivity, { session: "codex sess-loop", tool: "Bash" });
-      await niwa.emit(FixtureActivity, { session: "codex sess-loop", tool: "Bash" });
-      await niwa.emit(FixtureActivity, { session: "codex sess-loop", tool: "Bash" });
+      await niwa.emit(FixtureActivity, { session: "codex sess-loop", tool: "Bash", sig: "same" });
+      await niwa.emit(FixtureActivity, { session: "codex sess-loop", tool: "Bash", sig: "same" });
+      await niwa.emit(FixtureActivity, { session: "codex sess-loop", tool: "Bash", sig: "same" });
       await niwa.emit(FixtureRunStarted, { run: "run-wait-1" });
       await niwa.emit(FixtureRunPaused, { run: "run-wait-1" });
       await niwa.emit(FixtureRunStarted, { run: "run-ok-1" });

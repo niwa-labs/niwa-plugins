@@ -7,6 +7,11 @@
 
 import type { ScriptApi, WaitAnySource } from "@niwa-labs/niwa/script";
 
+// This script runs in isolation. Encode both delimiters before embedding board text in a prompt.
+function escapeUntrustedTags(text: string): string {
+  return text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 declare const workflow: ScriptApi["workflow"];
 declare const z: ScriptApi["z"];
 
@@ -181,23 +186,73 @@ export default workflow(
       { key: `bind-${epoch}` },
     );
 
-    const resolveStartMode = async (
+    // Verifier, monitor, narrator, and survey (read-only audit scout) roles run in a read-only box
+    // and, when the selected harness supports it, with mutating harness tools disabled.
+    const READ_ONLY_ROLES = new Set(["verifier", "monitor", "narrator", "survey"]);
+    const READ_ONLY_HARNESS_TOOLS = [
+      "Bash",
+      "bash",
+      "shell",
+      "Edit",
+      "edit",
+      "Write",
+      "write",
+      "MultiEdit",
+      "NotebookEdit",
+      "apply_patch",
+      "Task",
+      "TodoWrite",
+    ];
+    const disabledToolsForHarness = (
+      kind: string | undefined,
+      name: string | undefined,
+    ): string[] | undefined => {
+      // A present kind is authoritative; the installation id is only a fallback for old hosts.
+      const target = (kind !== undefined && kind.trim() !== "" ? kind : name)?.trim().toLowerCase();
+      if (target === undefined || target === "") return undefined;
+      const is = (...prefixes: string[]): boolean =>
+        prefixes.some((prefix) => target === prefix || target.startsWith(`${prefix}-`) || target.startsWith(`${prefix}_`));
+      if (is("codex")) return ["shell", "web_search"];
+      if (is("zcode", "claude-code", "claude-sdk", "claude", "pi")) return [...READ_ONLY_HARNESS_TOOLS];
+      return undefined;
+    };
+    const resolveLaunchSupport = async (
       spec: ModelSpecPayload,
       key: string,
-    ): Promise<"ask" | "auto" | "full" | undefined> => {
-      if (spec.mode !== undefined) return spec.mode;
+      readOnly: boolean,
+    ): Promise<{ mode?: "ask" | "auto" | "full"; disabledTools?: string[] }> => {
+      if (!readOnly && spec.mode !== undefined) return { mode: spec.mode };
       try {
         const overview = (await niwa.call("session.overview", {}, { key })) as {
-          harnesses?: Array<{ name: string; control?: { modes?: string[] } }>;
+          harnesses?: Array<{
+            name: string;
+            kind?: string;
+            control?: { modes?: string[]; disabledTools?: boolean };
+          }>;
           profiles?: Array<{ name: string; harness: string }>;
         };
         const targetHarness =
           (spec.sessionProfile && overview.profiles?.find((pr) => pr.name === spec.sessionProfile)?.harness) ||
           spec.harness;
         const harness = overview.harnesses?.find((h) => h.name === targetHarness);
-        return harness?.control?.modes?.includes("full") ? "full" : undefined;
+        const mode = spec.mode ?? (harness?.control?.modes?.includes("full") ? "full" as const : undefined);
+        if (!readOnly) return { ...(mode ? { mode } : {}) };
+        const advertised = (harness?.control as { disabledTools?: boolean } | undefined)?.disabledTools;
+        const specific = disabledToolsForHarness(harness?.kind, targetHarness);
+        const disabledTools =
+          advertised === false
+            ? undefined
+            : specific ?? (advertised === true ? [...READ_ONLY_HARNESS_TOOLS] : undefined);
+        return {
+          ...(mode ? { mode } : {}),
+          ...(disabledTools ? { disabledTools } : {}),
+        };
       } catch {
-        return undefined;
+        const fallback = readOnly ? disabledToolsForHarness(undefined, spec.harness) : undefined;
+        return {
+          ...(spec.mode ? { mode: spec.mode } : {}),
+          ...(fallback ? { disabledTools: fallback } : {}),
+        };
       }
     };
 
@@ -223,7 +278,7 @@ export default workflow(
           // Plain-text or truncated payload fallback below.
         }
         if (!parsed) {
-          return `[Warm Context Handoff] ref=${bundleRef}\n${chunk.text.slice(0, 2000).trim()}`;
+          return escapeUntrustedTags(`[Warm Context Handoff] ref=${bundleRef}\n${chunk.text.slice(0, 2000).trim()}`);
         }
 
         const lines: string[] = [];
@@ -301,7 +356,7 @@ export default workflow(
         if (chunk.nextOffset !== undefined) {
           lines.push(`(truncated; use swarm.artifact.read ref=${bundleRef} offset=${chunk.nextOffset})`);
         }
-        return lines.join("\n").slice(0, 4000);
+        return escapeUntrustedTags(lines.join("\n")).slice(0, 4000);
       } catch {
         return "";
       }
@@ -382,11 +437,13 @@ export default workflow(
                   }
                 }
 
+                const readOnly = READ_ONLY_ROLES.has(p.role) || input.profileId === "review-audit" || batch.missionKind === "survey";
+                // Native forks cannot yet guarantee a read-only child box. Use a fresh restricted session in that case.
                 // Prefer fenced host-executed native session.fork when source session exists;
                 // otherwise fall back safely to an idle-open isolated session + sanitized warm bundle.
                 let started: { session: string; ref?: string; mark?: string };
                 let usedNativeFork = false;
-                if (typeof p.forkSourceSession === "string" && p.forkSourceSession.length > 0) {
+                if (!readOnly && typeof p.forkSourceSession === "string" && p.forkSourceSession.length > 0) {
                   try {
                     const forkRes = (await niwa.call(
                       "swarm.provision-session",
@@ -435,7 +492,15 @@ export default workflow(
                   // keeping the host OS sandbox strictly active (never disabling `box`).
                   const hasOptions = p.model.options !== undefined && Object.keys(p.model.options).length > 0;
                   const useProfile = p.model.sessionProfile !== undefined && p.model.effort === undefined && !hasOptions;
-                  const mode = await resolveStartMode(p.model, `${baseKey}-mode`);
+                  const support = await resolveLaunchSupport(p.model, `${baseKey}-mode`, readOnly);
+                  const mode = support.mode;
+                  const visiblePayload =
+                    p.visibleActions !== undefined || support.disabledTools !== undefined
+                      ? {
+                          ...(p.visibleActions ? { actions: p.visibleActions } : {}),
+                          ...(support.disabledTools ? { disabledTools: support.disabledTools } : {}),
+                        }
+                      : undefined;
                   started = (await niwa.call(
                     "session.start",
                     {
@@ -449,11 +514,12 @@ export default workflow(
                             ...(p.model.effort ? { effort: p.model.effort } : {}),
                           }),
                       ...(mode ? { mode } : {}),
+                      ...(readOnly ? { box: { only: [{ read: "." }] } } : {}),
                       prompt: "",
                       context: "isolated",
                       persistent: true,
                       ...(cwd ? { cwd } : {}),
-                      ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
+                      ...(visiblePayload ? { visible: visiblePayload } : {}),
                       operation: p.startKey,
                     },
                     { key: `${baseKey}-start` },
@@ -474,13 +540,13 @@ export default workflow(
                     ? "RECOVERY MODE: Resumed from checkpoint. Check swarm.status, swarm.plan.get, and swarm.read before acting; mention stopped workers to revive them."
                     : "RECOVERY MODE: Resumed in the same workspace. Check git status/log and swarm.read before acting; do not redo committed work."
                   : "";
-                const memberPrompt = [
+                const memberPrompt = escapeUntrustedTags([
                   `[Niwa Swarm] mission=${mission} member=@${p.memberName} role=${p.role}${cwd ? ` cwd=${cwd}` : ""}`,
                   ...(recoveryNote ? [recoveryNote] : []),
                   ...(warmContext ? ["", warmContext] : []),
                   "",
                   p.briefText,
-                ].join("\n");
+                ].join("\n"));
 
                 // Submit initial brief via non-blocking session.turn-submit (zero Swarm retry logic!)
                 const submitted = (await niwa.call(
@@ -517,13 +583,14 @@ export default workflow(
                     Array.isArray(p.seqs) && p.seqs.length > 0
                       ? ` (${p.seqs.map((s) => `#${s}`).join(", ")})`
                       : "";
+                  const wakeMessage = p.message ?? p.body ??
+                    `[Niwa Swarm] mission=${mission}: new board messages${seqHint} for you. Read swarm.read now and continue the mission.`;
                   const submitted = (await niwa.call(
                     "session.turn-submit",
                     {
                       session: p.session,
                       operation: p.wakeOp ?? cmd.operationKey,
-                      message: p.message ?? p.body ??
-                        `[Niwa Swarm] mission=${mission}: new board messages${seqHint} for you. Read swarm.read now and continue the mission.`,
+                      message: escapeUntrustedTags(wakeMessage),
                     },
                     { key: `${baseKey}-submit` },
                   )) as { handle: { session: string; operation: string; turn?: number } };
@@ -566,8 +633,12 @@ export default workflow(
                     question: `swarm.decision.${p.decisionId}`,
                     input: {
                       kind: "choice",
-                      title: p.question,
-                      options: p.choices,
+                      title: escapeUntrustedTags(p.question),
+                      options: p.choices.map((choice) => ({
+                        ...choice,
+                        label: escapeUntrustedTags(choice.label),
+                        ...(choice.description === undefined ? {} : { description: escapeUntrustedTags(choice.description) }),
+                      })),
                     },
                     ...(p.deadline !== undefined ? { deadline: p.deadline } : {}),
                   },
@@ -579,6 +650,7 @@ export default workflow(
               case "switch-model": {
                 const p = cmd.payload as {
                   memberName?: string;
+                  role?: string;
                   toGen?: number;
                   oldSession?: string;
                   to: ModelSpecPayload;
@@ -588,7 +660,17 @@ export default workflow(
                   bundleRef?: string | null;
                 };
                 const useProfile = p.to.sessionProfile !== undefined && p.to.effort === undefined;
-                const mode = await resolveStartMode(p.to, `${baseKey}-mode`);
+                const readOnly =
+                  (p.role !== undefined && READ_ONLY_ROLES.has(p.role)) || input.profileId === "review-audit" || batch.missionKind === "survey";
+                const support = await resolveLaunchSupport(p.to, `${baseKey}-mode`, readOnly);
+                const mode = support.mode;
+                const visiblePayload =
+                  p.visibleActions !== undefined || support.disabledTools !== undefined
+                    ? {
+                        ...(p.visibleActions ? { actions: p.visibleActions } : {}),
+                        ...(support.disabledTools ? { disabledTools: support.disabledTools } : {}),
+                      }
+                    : undefined;
                 const started = (await niwa.call(
                   "session.start",
                   {
@@ -602,11 +684,12 @@ export default workflow(
                           ...(p.to.effort ? { effort: p.to.effort } : {}),
                         }),
                     ...(mode ? { mode } : {}),
+                    ...(readOnly ? { box: { only: [{ read: "." }] } } : {}),
                     prompt: "",
                     context: "isolated",
                     persistent: true,
                     ...(p.cwd ? { cwd: p.cwd } : {}),
-                    ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
+                    ...(visiblePayload ? { visible: visiblePayload } : {}),
                     operation: p.startKey,
                   },
                   { key: `${baseKey}-start` },
@@ -646,11 +729,11 @@ export default workflow(
                   try {
                     const warmContext = await loadWarmContext(p.bundleRef, `${baseKey}-bundle`);
                     if (warmContext) {
-                      const handoffMessage = [
+                      const handoffMessage = escapeUntrustedTags([
                         `[Niwa Swarm] mission=${mission}${p.memberName ? ` member=@${p.memberName}` : ""}${p.toGen ? ` gen=${p.toGen}` : ""} model-switch complete.`,
                         "",
                         warmContext,
-                      ].join("\n");
+                      ].join("\n"));
                       await niwa.call(
                         "session.turn-submit",
                         {

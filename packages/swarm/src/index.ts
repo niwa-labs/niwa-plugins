@@ -210,7 +210,8 @@ import {
   SwarmStateChanged,
   SwarmWorkspaceChanged,
 } from "./records.ts";
-import { buildCoordinatorRecoveryNoteInTx, reviveStoppedMemberInTx } from "./recovery.ts";
+import { isMemberStoppedByUser } from "./forensics.ts";
+import { buildCoordinatorRecoveryNoteInTx, clearStoppedByUserInTx, reviveStoppedMemberInTx } from "./recovery.ts";
 import {
   BUDGET_MAX_LIVE_MEMBERS,
   DEFAULT_MISSION_POLICY,
@@ -1767,6 +1768,169 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           recovery: "repeat-with-key",
           async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "resume", { mission: input.mission });
+
+            if (input.member !== undefined) {
+              if (actor.kind !== "owner") {
+                throw new SwarmDeniedError("owner-only", "Only the owner may explicitly resume a member");
+              }
+              if (input.coordinatorModel !== undefined) {
+                throw new SwarmDomainError({
+                  status: "invalid",
+                  code: "invalid-member-resume",
+                  message: "coordinatorModel cannot be set when resuming a single member",
+                });
+              }
+              const targetName = input.member;
+              const memberResumePayload: Record<string, unknown> = {
+                reason: input.reason,
+                member: targetName,
+              };
+              const memberResumeDigest = canonicalDigest({
+                kind: "resume",
+                member: null,
+                gen: null,
+                payload: memberResumePayload,
+              });
+              const existingMemberCmd = db.client
+                .select()
+                .from(swarmCommandsTable)
+                .where(
+                  and(
+                    eq(swarmCommandsTable.m, missionId),
+                    eq(swarmCommandsTable.actor, actor.principalId),
+                    eq(swarmCommandsTable.key, input.key),
+                  ),
+                )
+                .get();
+              if (existingMemberCmd !== undefined) {
+                const cur = ensureMissionExists(db, missionId);
+                if (existingMemberCmd.digest !== memberResumeDigest) {
+                  throw new SwarmDomainError({
+                    status: "conflict",
+                    code: "idempotency-conflict",
+                    message: `Command key "${input.key}" already used with a different payload`,
+                    currentRev: cur.rev,
+                  });
+                }
+                return {
+                  mission: missionId,
+                  command: existingMemberCmd.id,
+                  state: existingMemberCmd.state as CommandState,
+                  rev: cur.rev,
+                  ...(cur.run ? { run: cur.run } : {}),
+                  epoch: cur.epoch,
+                };
+              }
+
+              return db.transaction((tx) => {
+                const m = tx
+                  .select()
+                  .from(swarmMissionsTable)
+                  .where(eq(swarmMissionsTable.id, missionId))
+                  .get()!;
+                if (m.state !== "running") {
+                  throw new SwarmDomainError({
+                    status: "conflict",
+                    code: "mission-not-running",
+                    message: `Resume the mission before resuming member "${targetName}" (current mission state: "${m.state}")`,
+                    currentRev: m.rev,
+                  });
+                }
+                const target = tx
+                  .select()
+                  .from(swarmMembersTable)
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, targetName)))
+                  .get();
+                if (target === undefined) {
+                  throw new SwarmDomainError({
+                    status: "invalid",
+                    code: "member-not-found",
+                    message: `Member "${targetName}" not found`,
+                  });
+                }
+                if (target.state === "killed" || target.state === "retiring") {
+                  throw new SwarmDomainError({
+                    status: "conflict",
+                    code: "member-killed",
+                    message: `Member "${targetName}" is ${target.state} and cannot be resumed`,
+                    currentRev: m.rev,
+                  });
+                }
+                const at = now();
+                const cmd = enqueueCommandInTx({
+                  tx,
+                  artifacts,
+                  missionId,
+                  actor,
+                  key: input.key,
+                  expectedRev: input.expectedRev,
+                  kind: "resume",
+                  payload: memberResumePayload,
+                  now: at,
+                  sections: ["roster", "overview"],
+                  entityIds: [`member:${target.name}`],
+                });
+                let finalRev = cmd.rev;
+                const reactivatedWorkspaces: string[] = [];
+                if (target.state === "stopped" || target.state === "blocked") {
+                  const revived = reviveStoppedMemberInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    member: target,
+                    actor,
+                    key: `resume-member:${cmd.command}:g${target.gen + 1}`,
+                    now: at,
+                    recoveryNote: input.reason,
+                    allowStoppedByUser: true,
+                  });
+                  if (revived === null) {
+                    throw new SwarmDomainError({
+                      status: "conflict",
+                      code: "member-not-resumable",
+                      message: `Member "${targetName}" cannot be resumed right now`,
+                      currentRev: m.rev,
+                    });
+                  }
+                  finalRev = revived.rev;
+                  if (revived.reactivatedWorkspace) {
+                    reactivatedWorkspaces.push(revived.reactivatedWorkspace);
+                  }
+                } else if (isMemberStoppedByUser(target)) {
+                  clearStoppedByUserInTx(tx, missionId, target.name);
+                  const refreshed = tx
+                    .select()
+                    .from(swarmMembersTable)
+                    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, target.id)))
+                    .get()!;
+                  const woke = enqueueWakeForMemberInTx({
+                    tx,
+                    artifacts,
+                    missionId,
+                    member: refreshed,
+                    actorId: actor.principalId,
+                    now: at,
+                  });
+                  if (woke !== null) finalRev = woke.rev;
+                } else {
+                  throw new SwarmDomainError({
+                    status: "conflict",
+                    code: "member-not-resumable",
+                    message: `Member "${targetName}" is not stopped or blocked (current state: "${target.state}")`,
+                    currentRev: m.rev,
+                  });
+                }
+                return {
+                  mission: cmd.mission,
+                  command: cmd.command,
+                  state: cmd.state,
+                  rev: finalRev,
+                  epoch: m.epoch,
+                  ...(m.run ? { run: m.run } : {}),
+                  ...(reactivatedWorkspaces.length > 0 ? { reactivatedWorkspaces } : {}),
+                };
+              });
+            }
 
             const resumePayload: Record<string, unknown> = {
               reason: input.reason,
@@ -3446,6 +3610,26 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 sections: ["roster"],
                 entityIds: [`member:${member.name}`],
               });
+              if (actor.kind === "owner" && !cmd.duplicate) {
+                let nextPolicyJson = member.policy;
+                try {
+                  const parsed = JSON.parse(member.policy) as Record<string, unknown>;
+                  parsed.stoppedByUser = true;
+                  nextPolicyJson = JSON.stringify(parsed);
+                } catch {
+                  // Keep existing policy JSON
+                }
+                tx.update(swarmMembersTable)
+                  .set({
+                    stoppedByUser: 1,
+                    policy: nextPolicyJson,
+                    reason: input.reason.slice(0, 460),
+                    lastActive: now(),
+                    rev: member.rev + 1,
+                  })
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, member.id)))
+                  .run();
+              }
               return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
             });
           },

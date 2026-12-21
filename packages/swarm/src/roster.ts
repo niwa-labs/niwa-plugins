@@ -236,7 +236,7 @@ export function addMembersInTx(params: {
   name: string;
   brief: string;
   model?: ModelSpec;
-  role?: "worker" | "verifier";
+  role?: MemberRole;
   workspace?: WorkspaceMode;
   cohort?: string;
   fork?: string;
@@ -1082,6 +1082,7 @@ export function requestModelSwitchInTx(params: {
     payload: {
       memberId: member.id,
       memberName: member.name,
+      role: member.role,
       fromGen: member.gen,
       toGen: nextGen,
       startKey: nextStartKey,

@@ -17,9 +17,17 @@ import {
   swarmInboxTable,
   swarmMembersTable,
   swarmMissionsTable,
+  swarmWorkspacesTable,
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
 import { canonicalDigest } from "./external.ts";
+import {
+  WAKE_CIRCUIT_BREAKER_LIMIT,
+  computeMemberProgressFingerprintInTx,
+  isMemberStoppedByUser,
+  readGitHead,
+  tripWakeCircuitBreakerInTx,
+} from "./forensics.ts";
 import { SwarmCommandChanged, SwarmWakeQueued } from "./records.ts";
 
 export interface EnqueueCommandResult {
@@ -483,9 +491,15 @@ export function enqueueWakeForMemberInTx(params: {
   if (mission === undefined || mission.state !== "running") return null;
 
   if (!allowSettling && member.state !== "waiting") return null;
-  if (member.state === "killed" || member.state === "retiring" || member.state === "switching") {
+  if (
+    member.state === "killed" ||
+    member.state === "retiring" ||
+    member.state === "switching" ||
+    member.state === "blocked"
+  ) {
     return null;
   }
+  if (isMemberStoppedByUser(member)) return null;
 
   const generation = tx
     .select()
@@ -553,6 +567,40 @@ export function enqueueWakeForMemberInTx(params: {
       : pending.filter((row) => !row.reason.startsWith("channel:"));
   if (qualifying.length === 0) return null;
 
+  const wsRow = tx
+    .select({ pathRef: swarmWorkspacesTable.pathRef })
+    .from(swarmWorkspacesTable)
+    .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, member.workspace)))
+    .get();
+  const gitHead = readGitHead(wsRow?.pathRef);
+  const progressFp = computeMemberProgressFingerprintInTx(tx, missionId, member, gitHead);
+
+  if (member.wakeTripped === 1) {
+    if (member.wakeFingerprint === null || progressFp === member.wakeFingerprint) {
+      return null;
+    }
+  } else if (
+    member.wakeFingerprint !== null &&
+    progressFp === member.wakeFingerprint &&
+    member.wakeStreak >= WAKE_CIRCUIT_BREAKER_LIMIT
+  ) {
+    tripWakeCircuitBreakerInTx({
+      tx,
+      artifacts,
+      missionId,
+      member,
+      fingerprint: progressFp,
+      now,
+      actorId,
+    });
+    return null;
+  }
+
+  const nextWakeStreak =
+    member.wakeTripped === 1 || member.wakeFingerprint === null || progressFp !== member.wakeFingerprint
+      ? 1
+      : member.wakeStreak + 1;
+
   const seqs = qualifying.slice(0, WAKE_BUNDLE_MAX_POSTS).map((p) => p.seq);
   const wakeOp = makeSwarmId("op_wake");
   const cmd = enqueueCommandInTx({
@@ -590,7 +638,15 @@ export function enqueueWakeForMemberInTx(params: {
     .run();
 
   tx.update(swarmMembersTable)
-    .set({ state: "queued", wait: null, lastActive: now, rev: member.rev + 1 })
+    .set({
+      state: "queued",
+      wait: null,
+      wakeStreak: nextWakeStreak,
+      wakeFingerprint: progressFp,
+      wakeTripped: 0,
+      lastActive: now,
+      rev: member.rev + 1,
+    })
     .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, member.id)))
     .run();
 

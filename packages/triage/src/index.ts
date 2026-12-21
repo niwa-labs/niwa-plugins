@@ -17,10 +17,11 @@ import { and, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { action, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
+import { DeniedError, action, actionName, actionRef, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
 import type { StoredRecord } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
+import { SessionMarked, sessionTurnSubmit } from "@niwa-labs/niwa/sessions/records";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 import { WatchStuck, runSubject } from "@niwa-labs/niwa-watch/records";
 import type { Subject } from "@niwa-labs/niwa-watch/records";
@@ -30,6 +31,8 @@ import {
   DEFAULT_AGENT_TIMEOUT_MS,
   DEFAULT_MAX_TOOL_CALLS,
   DiagnosticAgentError,
+  DiagnosticToolCallGuard,
+  TRIAGE_DIAGNOSTIC_ACTION,
   runDiagnosticAgent,
   validateReadOnlyActions,
 } from "./agent.ts";
@@ -48,8 +51,28 @@ import type { TriageAnalyzeOutput, TriageId, TriageListItem, TriageReport } from
 import { createTriageSurface, type TriageDiagnosisRow } from "./surface.ts";
 
 export * from "./records.ts";
-export { DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_MAX_TOOL_CALLS, DiagnosticAgentError, UnsafeTriageActions } from "./agent.ts";
+export {
+  DEFAULT_AGENT_TIMEOUT_MS,
+  DEFAULT_MAX_TOOL_CALLS,
+  DiagnosticAgentError,
+  DiagnosticToolCallGuard,
+  TRIAGE_DIAGNOSTIC_ACTION,
+  UnsafeTriageActions,
+  disabledToolsForHarness,
+  normalizeToolCallArgs,
+} from "./agent.ts";
 export { UnknownTriageSubject } from "./deterministic.ts";
+
+/** Action exposed to Tier 2 diagnostic sessions: an allowlisted, guarded read-only proxy. */
+export const triageDiagnosticCall = actionRef(TRIAGE_DIAGNOSTIC_ACTION, {
+  description:
+    "Call an allowlisted read-only Niwa inspection action for the bound Tier 2 diagnostic session (internal proxy).",
+  input: z.object({
+    action: z.string().min(1).describe("Allowlisted read-only Niwa action name"),
+    input: z.unknown().optional().describe("Arguments for the read-only action"),
+  }),
+  output: z.unknown(),
+});
 
 /** Default per-subject cooldown between automatic shadow triage runs (5 minutes). */
 export const DEFAULT_COOLDOWN_MS = 5 * 60_000;
@@ -322,6 +345,41 @@ export function triage(options: TriageOptions = {}): Plugin {
       });
     };
 
+    // Tier 2 sessions see only `triage.diagnostic.call`. Each diagnostic owns a guard bound to the
+    // host-stamped session mark from the public `session.marked` record; nothing here touches the
+    // host's owner asker or private sessions tables.
+    const activeGuards = new Map<string, DiagnosticToolCallGuard>();
+    const markOfSession = (ref: string): string | undefined => {
+      const journal = api.journal?.();
+      if (journal === undefined) return undefined;
+      const rows = journal.find({ type: SessionMarked.name, field: "session", equals: ref });
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const parsed = SessionMarked.schema.safeParse(rows[i]!.data);
+        if (parsed.success) return parsed.data.mark;
+      }
+      return undefined;
+    };
+    const bindGuardToSession = (info: { id: string; ref: string }, guard: DiagnosticToolCallGuard): void => {
+      const mark = markOfSession(info.ref);
+      if (mark === undefined) {
+        throw new DiagnosticAgentError(
+          `diagnostic session ${info.id} has no public session.marked record; refusing unguarded Tier 2`,
+          info.id,
+        );
+      }
+      if (activeGuards.has(mark)) {
+        throw new DiagnosticAgentError(`diagnostic session mark ${mark} is already bound to another guard`, info.id);
+      }
+      guard.principalIds.add(mark);
+      activeGuards.set(mark, guard);
+    };
+    const releaseGuard = (guard: DiagnosticToolCallGuard): void => {
+      for (const mark of guard.principalIds) {
+        if (activeGuards.get(mark) === guard) activeGuards.delete(mark);
+      }
+      guard.principalIds.clear();
+    };
+
     const claimAutoCooldown = (subject: string, current: number): boolean => {
       if (!api.db.open) return true;
       return api.db.transaction((tx) => {
@@ -340,9 +398,37 @@ export function triage(options: TriageOptions = {}): Plugin {
     };
 
     const resolveCallerActions = (caller: Parameters<typeof api.narrow>[0]): string[] => {
-      const granted = configuredActions.filter((name) => !("refused" in api.narrow(caller, [name])));
-      return granted.length > 0 ? granted : [...TRIAGE_READ_ONLY_ACTIONS];
+      // Internal automatic triage runs as a handler; every other caller is held to its own grant
+      // and fails closed when none of the configured read-only actions are permitted.
+      if (caller.kind === "handler") return [...configuredActions];
+      return configuredActions.filter((name) => !("refused" in api.narrow(caller, [name])));
     };
+
+    api.action(
+      action(triageDiagnosticCall, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          if (ctx.caller.kind !== "client" || ctx.caller.principal?.kind !== "session") {
+            throw new DeniedError("triage diagnostic proxy requires a session caller");
+          }
+          const guard = activeGuards.get(ctx.caller.principal.id);
+          if (guard === undefined) {
+            throw new DeniedError("triage diagnostic proxy requires an active bound diagnostic session");
+          }
+          const decision = guard.decide(input.action, input.input);
+          if (!decision.allowed) throw new DeniedError(`${decision.reason}: ${decision.message}`);
+          // Host/handler diagnostics keep host scope; a client caller's proxy executes as that
+          // exact principal so target ACLs, deny rules, and scopes still apply. Attempts count
+          // against the budget even when the proxied action later rejects the input.
+          return await api.call(actionName(input.action), input.input ?? {}, {
+            ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+            ...(guard.callerPrincipal === undefined ? {} : { as: guard.callerPrincipal }),
+          });
+        },
+      }),
+    );
 
     api.action(
       action(triageAnalyze, {
@@ -395,6 +481,17 @@ export function triage(options: TriageOptions = {}): Plugin {
               escalationNote: "Tier 2 escalation skipped: no triage harness configured",
             };
           } else {
+            const maxToolCalls = input.maxToolCalls ?? defaultMaxToolCalls;
+            const allowedActions = resolveCallerActions(ctx.caller);
+            if (allowedActions.length === 0) {
+              throw new DeniedError("triage diagnostics require at least one permitted read-only action");
+            }
+            const callerPrincipal = ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
+            if (ctx.caller.kind === "client" && callerPrincipal === undefined) {
+              throw new DeniedError("triage diagnostics require an identified caller principal");
+            }
+            const guard = new DiagnosticToolCallGuard(maxToolCalls, allowedActions);
+            guard.callerPrincipal = callerPrincipal;
             try {
               const agentResult = await runDiagnosticAgent({
                 ctx,
@@ -402,10 +499,17 @@ export function triage(options: TriageOptions = {}): Plugin {
                 harness,
                 model,
                 cwd: options.cwd ?? process.cwd(),
-                actions: resolveCallerActions(ctx.caller),
-                maxToolCalls: input.maxToolCalls ?? defaultMaxToolCalls,
+                actions: allowedActions,
+                maxToolCalls,
                 timeoutMs: input.timeoutMs ?? defaultTimeoutMs,
-                onSessionStarted: rememberOwnSession,
+                onSessionStarted: (info) => {
+                  rememberOwnSession(info);
+                  bindGuardToSession(info, guard);
+                },
+                submitTurn: async (session, message, operation) => {
+                  const submitted = await api.call(sessionTurnSubmit, { session, operation, message });
+                  return submitted.handle;
+                },
               });
               const finishedAt = now();
               report = {
@@ -436,6 +540,8 @@ export function triage(options: TriageOptions = {}): Plugin {
                 at: finishedAt,
                 escalationNote: `Tier 2 agent failed and fell back to Tier 1: ${message}`,
               };
+            } finally {
+              releaseGuard(guard);
             }
           }
 
