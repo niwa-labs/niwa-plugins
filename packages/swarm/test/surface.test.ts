@@ -1507,4 +1507,187 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
       await home.cleanup();
     }
   });
+
+  test("surface ranks primary open lanes running > claimed > ready > blocked > submitted > draft with explicit binding and stable ties", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "rank-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const missionId = (
+        await host.call(swarmLaunch, {
+          rootPin: { id: "root_rank", rev: 1 },
+          profile: "standard",
+          goal: { title: "Rank primary lanes" },
+          key: "launch-rank",
+        })
+      ).mission;
+      await host.call(swarmAdd, { mission: missionId, key: "rank-w", name: "writer-a", brief: "Ranked work" });
+      await host.call(swarmPlanPatch, {
+        mission: missionId,
+        key: "p-rank",
+        baseRev: 0,
+        reason: "Rank graph",
+        ops: [
+          { op: "phase", id: "build", ordinal: 0, title: "Build" },
+          { op: "thread", id: "t-build", phase: "build", ordinal: 0, title: "Core", goal: "Build core" },
+          { op: "addNode", id: "n-blocked", thread: "t-build", title: "Blocked", estimate: 1, owner: "writer-a" },
+          { op: "addNode", id: "n-submitted", thread: "t-build", title: "Submitted", estimate: 1, owner: "writer-a" },
+          { op: "addNode", id: "n-running", thread: "t-build", title: "Running", estimate: 1, owner: "writer-a" },
+          { op: "addNode", id: "n-claimed", thread: "t-build", title: "Claimed", estimate: 1, owner: "writer-a" },
+          { op: "addNode", id: "n-draft", thread: "t-build", title: "Draft", estimate: 1, owner: "writer-a" },
+          { op: "addNode", id: "n-ready", thread: "t-build", title: "Ready", estimate: 1, owner: "writer-a" },
+        ],
+      });
+      const db = host.db as unknown as PluginDb;
+      const nodeState = (id: string, state: string) => {
+        db.client
+          .update(swarmNodesTable)
+          .set({ state })
+          .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.id, id)))
+          .run();
+      };
+      nodeState("n-blocked", "blocked");
+      nodeState("n-submitted", "submitted");
+      nodeState("n-running", "running");
+      nodeState("n-claimed", "claimed");
+      nodeState("n-draft", "draft");
+      db.client
+        .update(swarmMembersTable)
+        .set({ state: "working" })
+        .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, "writer-a")))
+        .run();
+      db.client
+        .insert(swarmSegmentsTable)
+        .values({
+          m: missionId,
+          id: "seg-rank",
+          node: "__coord:writer-a",
+          op: "op-rank",
+          attempt: 1,
+          member: "writer-a",
+          gen: 1,
+          predecessors: JSON.stringify([]),
+          started: START,
+          ended: null,
+          rounds: 9,
+          calls: 18,
+          turns: 3,
+          coverage: "exact",
+        })
+        .run();
+
+      const surface = createSwarmSurface({ db, now: () => clock.now() });
+      const ownerAuth = makeReadContext({ isOwner: true, audience: "owner" });
+      const missionsSlice = surface.slices.find((s) => s.id === "swarm.missions")!;
+      const flatten = (nodes: readonly ProgressNode[]): ProgressNode[] =>
+        nodes.flatMap((node) => [node, ...(node.children === undefined ? [] : flatten(node.children))]);
+      const snapshotAt = async (seq: number) => {
+        const snap = await surface.missionsSource.snapshot("default", { seq, at: clock.now() });
+        const row = snap.rows.find((r) => r.mission === missionId)!;
+        const item = missionsSlice.project(
+          surface.missionsSource.visible(ownerAuth, row)!,
+          makeSliceContext(ownerAuth, clock.now()),
+        )!;
+        const nodes = flatten(item.progress!.tree);
+        return {
+          item,
+          node: (id: string) => nodes.find((n) => n.id === id)!,
+          credited: nodes
+            .filter((n) => n.owner === "writer-a" && n.toolCalls !== undefined)
+            .map((n) => n.id),
+        };
+      };
+
+      const initial = await snapshotAt(50);
+      expect(initial.node("n-running").state).toBe("active");
+      expect(initial.node("n-running").rounds).toBe(9);
+      expect(initial.node("n-running").toolCalls).toBe(18);
+      expect(initial.credited).toEqual(["n-running"]);
+      expect(initial.node("n-claimed").toolCalls).toBeUndefined();
+      expect(initial.node("n-ready").toolCalls).toBeUndefined();
+      expect(initial.node("n-blocked").toolCalls).toBeUndefined();
+      expect(initial.node("n-submitted").toolCalls).toBeUndefined();
+      expect(initial.node("n-draft").toolCalls).toBeUndefined();
+
+      nodeState("n-running", "accepted");
+      const claimed = await snapshotAt(51);
+      expect(claimed.node("n-claimed").toolCalls).toBe(18);
+      expect(claimed.credited).toEqual(["n-claimed"]);
+
+      nodeState("n-claimed", "accepted");
+      const ready = await snapshotAt(52);
+      expect(ready.node("n-ready").state).toBe("active");
+      expect(ready.node("n-ready").rounds).toBe(9);
+      expect(ready.node("n-ready").toolCalls).toBe(18);
+      expect(ready.credited).toEqual(["n-ready"]);
+
+      nodeState("n-ready", "accepted");
+      const blocked = await snapshotAt(53);
+      expect(blocked.node("n-blocked").toolCalls).toBe(18);
+      expect(blocked.credited).toEqual(["n-blocked"]);
+
+      nodeState("n-blocked", "accepted");
+      const submitted = await snapshotAt(54);
+      expect(submitted.node("n-submitted").toolCalls).toBe(18);
+      expect(submitted.credited).toEqual(["n-submitted"]);
+
+      nodeState("n-submitted", "accepted");
+      const draft = await snapshotAt(55);
+      expect(draft.node("n-draft").toolCalls).toBe(18);
+      expect(draft.credited).toEqual(["n-draft"]);
+
+      // A valid explicit currentNodeId binding wins even against a higher-ranked open lane.
+      nodeState("n-running", "running");
+      nodeState("n-blocked", "ready");
+      db.client
+        .update(swarmMembersTable)
+        .set({ policy: JSON.stringify({ currentNodeId: "n-blocked" }) })
+        .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, "writer-a")))
+        .run();
+      const explicit = await snapshotAt(56);
+      expect(explicit.node("n-blocked").state).toBe("active");
+      expect(explicit.node("n-blocked").toolCalls).toBe(18);
+      expect(explicit.credited).toEqual(["n-blocked"]);
+
+      // An unknown binding is ignored and ranking takes over again.
+      db.client
+        .update(swarmMembersTable)
+        .set({ policy: JSON.stringify({ currentNodeId: "n-missing" }) })
+        .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, "writer-a")))
+        .run();
+      const fallbackRank = await snapshotAt(57);
+      expect(fallbackRank.node("n-running").toolCalls).toBe(18);
+      expect(fallbackRank.credited).toEqual(["n-running"]);
+
+      // Equal ranks stay stable in metrics lane order.
+      nodeState("n-running", "accepted");
+      nodeState("n-draft", "ready");
+      const lanes = computeMetricsSnapshot(db, missionId, clock.now()).lanes;
+      const readyIds = lanes
+        .filter((l) => l.member === "writer-a" && (l.nodeId === "n-blocked" || l.nodeId === "n-draft"))
+        .map((l) => l.nodeId);
+      expect(readyIds).toHaveLength(2);
+      const tie = await snapshotAt(58);
+      expect(tie.node(readyIds[0]!).toolCalls).toBe(18);
+      expect(tie.node(readyIds[1]!).toolCalls).toBeUndefined();
+      expect(tie.credited).toEqual([readyIds[0]!]);
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
 });

@@ -817,8 +817,16 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
   interface PrimaryLane {
     readonly nodeId: string;
     readonly explicit: boolean;
-    readonly running: boolean;
+    readonly rank: number;
   }
+  const primaryRankByState = new Map<string, number>([
+    ["running", 0],
+    ["claimed", 1],
+    ["ready", 2],
+    ["blocked", 3],
+    ["submitted", 4],
+    ["draft", 5],
+  ]);
   const primaryOpenByMember = new Map<string, PrimaryLane>();
   for (const lane of metrics.lanes) {
     const owner = lane.member ?? undefined;
@@ -830,12 +838,16 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
       lane.state === "dropped"
     ) continue;
     const explicit = currentNodeByMember.get(owner) === lane.nodeId;
-    const candidate: PrimaryLane = { nodeId: lane.nodeId, explicit, running: lane.state === "running" };
+    const candidate: PrimaryLane = {
+      nodeId: lane.nodeId,
+      explicit,
+      rank: primaryRankByState.get(lane.state) ?? Number.MAX_SAFE_INTEGER,
+    };
     const existing = primaryOpenByMember.get(owner);
     if (
       existing === undefined ||
       (candidate.explicit && !existing.explicit) ||
-      (!existing.explicit && !candidate.explicit && candidate.running && !existing.running)
+      (candidate.explicit === existing.explicit && candidate.rank < existing.rank)
     ) {
       primaryOpenByMember.set(owner, candidate);
     }
