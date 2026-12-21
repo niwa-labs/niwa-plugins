@@ -3117,6 +3117,26 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 sections: ["roster"],
                 entityIds: [`member:${member.name}`],
               });
+              if (actor.kind === "owner" && !cmd.duplicate) {
+                let nextPolicyJson = member.policy;
+                try {
+                  const parsed = JSON.parse(member.policy) as Record<string, unknown>;
+                  parsed.stoppedByUser = true;
+                  nextPolicyJson = JSON.stringify(parsed);
+                } catch {
+                  // Keep existing policy JSON
+                }
+                tx.update(swarmMembersTable)
+                  .set({
+                    stoppedByUser: 1,
+                    policy: nextPolicyJson,
+                    reason: input.reason.slice(0, 460),
+                    lastActive: now(),
+                    rev: member.rev + 1,
+                  })
+                  .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, member.id)))
+                  .run();
+              }
               return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
             });
           },

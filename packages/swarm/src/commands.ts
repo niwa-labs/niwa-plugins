@@ -491,7 +491,12 @@ export function enqueueWakeForMemberInTx(params: {
   if (mission === undefined || mission.state !== "running") return null;
 
   if (!allowSettling && member.state !== "waiting") return null;
-  if (member.state === "killed" || member.state === "retiring" || member.state === "switching") {
+  if (
+    member.state === "killed" ||
+    member.state === "retiring" ||
+    member.state === "switching" ||
+    member.state === "blocked"
+  ) {
     return null;
   }
   if (isMemberStoppedByUser(member)) return null;

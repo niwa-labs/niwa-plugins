@@ -29,6 +29,7 @@ import {
   swarmCommandsTable,
   swarmGenerationsTable,
   swarmIncidentsTable,
+  swarmInterrupt,
   swarmLaunch,
   swarmMembersTable,
   swarmNodesTable,
@@ -49,6 +50,7 @@ import {
   isUserStopRecord,
   isZeroTokenUsage,
   readGitHead,
+  recordDedupedIncidentInTx,
   redactPrivateText,
 } from "../src/forensics.ts";
 import { clearStoppedByUserInTx } from "../src/recovery.ts";
@@ -933,5 +935,183 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
     expect(cbAlerts).toHaveLength(1);
     expect(cbAlerts[0]!.inlineBody).toContain("@coordinator");
     expect(cbAlerts[0]!.inlineBody).toContain("7 consecutive wakes");
+  });
+
+  test("regressions: MCP block and breaker survive late/paired settlements, owner interrupt/end without reason sets stoppedByUser, and repeat incidents merge evidence refs", async () => {
+    const home = await tempHome();
+    homes.push(home);
+    const repo = initGitRepo(join(home.path, "repo"));
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    hosts.push(host);
+    host.use(
+      plugin("decl-reg", (api) => {
+        api.declare(SessionEnded, SessionTurnEnded, SessionTurnSettled, SessionMcpStatus);
+      }),
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({ id: pin.id, rev: pin.rev, label: "repo", local: repo, base: "main" }),
+      }),
+    );
+    await host.serve();
+
+    const { mission } = await host.call(swarmLaunch, {
+      rootPin: { id: "repo", rev: 1 },
+      profile: "standard",
+      goal: "Regression tests",
+      key: "launch-reg",
+    });
+    await host.call(swarmAdd, { mission, key: "add-r1", name: "r1", brief: "MCP sticky" });
+    await host.call(swarmAdd, { mission, key: "add-r2", name: "r2", brief: "Breaker paired" });
+    await host.call(swarmAdd, { mission, key: "add-r3", name: "r3", brief: "Owner interrupt" });
+    bindMemberSession(host, mission, "coordinator", "fake coord-reg", "waiting");
+    bindMemberSession(host, mission, "r1", "fake r1-reg", "working");
+    bindMemberSession(host, mission, "r2", "fake r2-reg", "waiting");
+    bindMemberSession(host, mission, "r3", "fake r3-reg", "working");
+
+    // 1a. MCP failed -> completed settlement MUST stay blocked (never waiting, no wake)
+    await host.emit(SessionMcpStatus, {
+      session: SessionRefSchema.parse("fake r1-reg"),
+      server: "niwa",
+      status: "failed",
+      error: "disconnected",
+    });
+    await host.call(swarmPost, { mission, key: "pending-r1", body: "@r1 do not wake while mcp failed" });
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake r1-reg"),
+      operation: "op-r1-late-ok",
+      result: { status: "completed", usage: { input: 10, output: 10 } },
+    });
+    const r1 = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "r1")))
+      .get()!;
+    expect(r1.state).toBe("blocked");
+    expect(r1.reason).toContain("mcp-failed:failed");
+    const r1Wakes = host.db.client
+      .select()
+      .from(swarmCommandsTable)
+      .where(
+        and(
+          eq(swarmCommandsTable.m, mission),
+          eq(swarmCommandsTable.member, "r1"),
+          eq(swarmCommandsTable.kind, "wake"),
+        ),
+      )
+      .all();
+    expect(r1Wakes).toHaveLength(0);
+
+    // 1b. Circuit breaker tripped on turn-ended -> paired turn.settled MUST stay blocked
+    for (let i = 1; i <= WAKE_CIRCUIT_BREAKER_LIMIT; i += 1) {
+      host.db.client
+        .update(swarmCommandsTable)
+        .set({ state: "acknowledged" })
+        .where(
+          and(
+            eq(swarmCommandsTable.m, mission),
+            eq(swarmCommandsTable.member, "r2"),
+            eq(swarmCommandsTable.kind, "wake"),
+          ),
+        )
+        .run();
+      await host.call(swarmPost, { mission, key: `r2-wake-${i}`, body: `@r2 ping ${i}` });
+      if (i < WAKE_CIRCUIT_BREAKER_LIMIT) {
+        await host.emit(SessionTurnSettled, {
+          session: SessionRefSchema.parse("fake r2-reg"),
+          operation: `op-r2-${i}`,
+          result: { status: "completed", usage: { input: 5, output: 5 } },
+        });
+      }
+    }
+    await host.emit(SessionTurnEnded, {
+      session: SessionRefSchema.parse("fake r2-reg"),
+      turn: WAKE_CIRCUIT_BREAKER_LIMIT,
+      how: "completed",
+      usage: { input: 5, output: 5 },
+    });
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake r2-reg"),
+      operation: `op-r2-${WAKE_CIRCUIT_BREAKER_LIMIT}`,
+      result: { status: "completed", usage: { input: 5, output: 5 } },
+    });
+    const r2 = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "r2")))
+      .get()!;
+    expect(r2.state).toBe("blocked");
+    expect(r2.wakeTripped).toBe(1);
+
+    // 2. Real owner swarm.interrupt + host how=interrupted WITHOUT user-stop marker sets stoppedByUser & stops member
+    const stInt = await host.call(swarmStatus, { mission });
+    await host.call(swarmInterrupt, {
+      mission,
+      member: "r3",
+      gen: 1,
+      key: "owner-int-r3",
+      expectedRev: stInt.rev,
+      reason: "Pause for now",
+    });
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake r3-reg"),
+      operation: "op-r3-int",
+      result: { status: "ended", how: "interrupted" },
+    });
+    const r3 = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "r3")))
+      .get()!;
+    expect(r3.stoppedByUser).toBe(1);
+    expect(r3.state).toBe("stopped");
+
+    // Helper checks for nested result envelope and owner actor without reason
+    expect(
+      isUserStopRecord({ result: { status: "ended", how: "interrupted", diagnostic: "stopped by owner" } }),
+    ).toBe(true);
+    expect(
+      isUserStopRecord({}, { kind: "client", principal: { kind: "owner", id: "owner" } }),
+    ).toBe(true);
+    expect(
+      isUserStopRecord(
+        { reason: "transient harness crash" },
+        { kind: "client", principal: { kind: "owner", id: "owner" } },
+      ),
+    ).toBe(false);
+
+    // 3. Repeat deduped incidents merge evidence refs instead of dropping prior artifact refs
+    host.db.transaction((tx) => {
+      recordDedupedIncidentInTx({
+        tx,
+        missionId: mission,
+        epoch: 1,
+        rev: 1,
+        category: "worker-turn-failure",
+        fingerprint: "merge-fp-1",
+        refs: ["#1", "art_first"],
+        actorId: "handler:swarm/projector",
+        now: START,
+      });
+      const dup = recordDedupedIncidentInTx({
+        tx,
+        missionId: mission,
+        epoch: 1,
+        rev: 1,
+        category: "worker-turn-failure",
+        fingerprint: "merge-fp-1",
+        refs: ["#1", "art_second"],
+        actorId: "handler:swarm/projector",
+        now: START + 1000,
+      });
+      expect(dup.opened).toBe(false);
+    });
+    const mergedInc = host.db.client
+      .select()
+      .from(swarmIncidentsTable)
+      .where(and(eq(swarmIncidentsTable.m, mission), eq(swarmIncidentsTable.key, `${mission}:worker-turn-failure:merge-fp-1`)))
+      .get()!;
+    expect(JSON.parse(mergedInc.evidence)).toEqual(["#1", "art_first", "art_second"]);
   });
 });

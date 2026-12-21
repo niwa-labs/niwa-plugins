@@ -89,12 +89,34 @@ export function isMemberStoppedByUser(
   }
 }
 
-export function isUserStopRecord(data: Record<string, unknown>, _actor?: unknown): boolean {
-  if (data.stoppedByUser === true) return true;
+const NON_USER_STOP_REASON_RE =
+  /\b(?:crash(?:ed)?|evict(?:ed|ion)?|unexpected|oom|sigkill|sigterm|timeout|timed out|harness|transport|disconnect(?:ed)?|grant was closed)\b/i;
+
+function isOwnerActor(actor: unknown): boolean {
+  if (actor === null || typeof actor !== "object") return false;
+  const a = actor as { kind?: unknown; principal?: { kind?: unknown } | null };
+  if (a.kind === "owner") return true;
+  return a.kind === "client" && a.principal?.kind === "owner";
+}
+
+export function isUserStopRecord(data: Record<string, unknown>, actor?: unknown): boolean {
+  const result =
+    data.result !== null && typeof data.result === "object"
+      ? (data.result as Record<string, unknown>)
+      : undefined;
+  if (data.stoppedByUser === true || result?.stoppedByUser === true) return true;
   const reason = typeof data.reason === "string" ? data.reason : undefined;
-  if (reason !== undefined && USER_STOP_REASON_RE.test(reason)) return true;
   const diagnostic = typeof data.diagnostic === "string" ? data.diagnostic : undefined;
+  const resultDiagnostic = typeof result?.diagnostic === "string" ? result.diagnostic : undefined;
+  if (reason !== undefined && USER_STOP_REASON_RE.test(reason)) return true;
   if (diagnostic !== undefined && USER_STOP_REASON_RE.test(diagnostic)) return true;
+  if (resultDiagnostic !== undefined && USER_STOP_REASON_RE.test(resultDiagnostic)) return true;
+  if (isOwnerActor(actor)) {
+    const combined = [reason, diagnostic, resultDiagnostic].filter((v): v is string => v !== undefined).join(" ");
+    if (combined.length === 0 || !NON_USER_STOP_REASON_RE.test(combined)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -331,10 +353,22 @@ export function recordDedupedIncidentInTx(params: {
     .where(and(eq(swarmIncidentsTable.m, missionId), eq(swarmIncidentsTable.key, key)))
     .get();
 
+  const mergeRefs = (existingRaw: string, incoming: readonly string[]): string[] => {
+    let prior: string[] = [];
+    try {
+      const parsed = JSON.parse(existingRaw) as unknown;
+      if (Array.isArray(parsed)) prior = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      prior = [];
+    }
+    return [...new Set([...prior, ...incoming])];
+  };
+
   if (existing !== undefined && existing.resolved === null) {
     const nextCount = existing.count + 1;
+    const mergedRefs = mergeRefs(existing.evidence, refs);
     tx.update(swarmIncidentsTable)
-      .set({ count: nextCount, evidence: JSON.stringify(refs) })
+      .set({ count: nextCount, evidence: JSON.stringify(mergedRefs) })
       .where(and(eq(swarmIncidentsTable.m, missionId), eq(swarmIncidentsTable.key, key)))
       .run();
     return { opened: false, key, count: nextCount };
@@ -355,10 +389,11 @@ export function recordDedupedIncidentInTx(params: {
       })
       .run();
   } else {
+    const mergedRefs = mergeRefs(existing.evidence, refs);
     tx.update(swarmIncidentsTable)
       .set({
         kind: category,
-        evidence: JSON.stringify(refs),
+        evidence: JSON.stringify(mergedRefs),
         opened: now,
         lastAlert: now,
         count: existing.count + 1,

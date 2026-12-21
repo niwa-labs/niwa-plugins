@@ -438,19 +438,14 @@ describe("swarm.wait long CLI timeouts and mission attention/event wakeups", () 
         diagnostic: "provider crashed",
       });
       const wokeFail = await waitFail;
-      // Failed worker turns now block the member, open a worker-turn-failure incident (attention),
-      // and post a cited forensics alert on the board.
-      expect(wokeFail).toMatchObject({ mission, state: "attention", items: [], through: 2, head: 2 });
-      if ("events" in wokeFail) {
-        expect(
-          wokeFail.events?.some((e) => e.kind === "worker-stalled" || e.kind === "session-ended"),
-        ).toBe(true);
-      }
-
-      // Wait for the async worker-failure forensics alert to land so step 3 observes SessionEnded cleanly.
-      const afterFail = await host.call(swarmWait, { mission, since: 2, timeoutMs: 5_000 });
-      const headAfterFail = "head" in afterFail ? afterFail.head : 2;
+      // Failed worker turns now block the member, open a worker-turn-failure incident,
+      // and durably post the cited forensics alert atomically with the journal cursor.
+      const headAfterFail = "head" in wokeFail ? wokeFail.head : 0;
       expect(headAfterFail).toBe(3);
+      expect(wokeFail).toMatchObject({ mission, state: "messages", through: 3, head: 3 });
+      if ("items" in wokeFail) {
+        expect(wokeFail.items[0]?.body).toContain("[worker-failure]");
+      }
 
       // 3. Unexpected SessionEnded wakes waiter with state: "event" AND projector marks member stopped
       //    (ignoreAttention skips the unresolved worker-turn-failure incident opened in step 2).

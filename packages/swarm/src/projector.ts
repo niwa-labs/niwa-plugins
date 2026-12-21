@@ -194,6 +194,13 @@ export class SwarmProjector {
   private async runFailureForensics(task: FailureForensicsTask): Promise<void> {
     const digestTail = await buildSessionReadDigestTail(this.api, task.session);
     if (!this.api.db.open) return;
+    if (
+      digestTail === "session unavailable" ||
+      digestTail === "session.read unavailable" ||
+      digestTail.startsWith("digest unavailable:")
+    ) {
+      return;
+    }
 
     this.api.db.transaction((tx) => {
       const mission = tx
@@ -247,7 +254,6 @@ export class SwarmProjector {
               eq(swarmAssignmentsTable.member, task.memberName),
               eq(swarmAssignmentsTable.gen, task.gen),
               eq(swarmAssignmentsTable.state, "failed"),
-              isNull(swarmAssignmentsTable.resultRef),
             ),
           )
           .run();
@@ -268,26 +274,6 @@ export class SwarmProjector {
             .run();
         }
       }
-
-      const seqList = task.citedSeqs.length > 0 ? ` refs: ${task.citedSeqs.map((s) => `#${s}`).join(", ")}.` : "";
-      const body = [
-        `@coordinator [worker-failure] member=\`${task.memberName}\` failure.kind=${task.failureKind} git_state_hint=${task.gitStateHint} artifact=${art.ref}`,
-        `detail: ${task.diagnostic}${seqList}`,
-      ].join("\n");
-
-      makePostInTx({
-        tx,
-        artifacts: this.artifacts,
-        missionId: task.missionId,
-        actor: { kind: "internal", principalId: "handler:swarm/projector", badge: "system" },
-        key: `turn-failure:${task.incidentKey}`,
-        channel: "main",
-        body,
-        kind: "alert",
-        refs: task.citedSeqs,
-        now: task.at,
-        bypassMemberCheck: true,
-      });
     });
   }
 
@@ -1493,6 +1479,40 @@ export class SwarmProjector {
           .where(and(eq(swarmSegmentsTable.m, mission.id), eq(swarmSegmentsTable.op, op), isNull(swarmSegmentsTable.ended)))
           .run();
       }
+      if (member.state !== "stopped") {
+        const prevState = member.state as MemberState;
+        tx.update(swarmMembersTable)
+          .set({ state: "stopped", wait: null, stoppedByUser: 1, lastActive: at, rev: member.rev + 1 })
+          .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
+          .run();
+        emitSwarmRecord(
+          tx,
+          SwarmMemberChanged,
+          {
+            v: 1,
+            mission: mission.id,
+            rev: mission.rev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            member: member.name,
+            gen: member.gen,
+            from: prevState,
+            to: "stopped",
+            reason: member.reason ?? "Stopped by user",
+          },
+          {
+            mission: mission.id,
+            rev: mission.rev,
+            at,
+            actorId: "handler:swarm/projector",
+            epoch: mission.epoch,
+            sections: ["roster", "overview"],
+            entityIds: [`member:${member.name}`],
+            actionable: true,
+          },
+        );
+      }
       return;
     }
     const result = data.result as { status?: string; how?: string; diagnostic?: string } | undefined;
@@ -1599,7 +1619,22 @@ export class SwarmProjector {
     }
 
     // Explicit user interrupt stops the member and prevents auto-revive until owner resumes.
-    if (how === "interrupted" && isUserStopRecord(data, actor)) {
+    const hasOwnerInterruptCmd =
+      how === "interrupted" &&
+      tx
+        .select({ id: swarmCommandsTable.id })
+        .from(swarmCommandsTable)
+        .where(
+          and(
+            eq(swarmCommandsTable.m, mission.id),
+            eq(swarmCommandsTable.member, member.name),
+            eq(swarmCommandsTable.gen, generation.gen),
+            eq(swarmCommandsTable.kind, "interrupt"),
+            eq(swarmCommandsTable.actor, "owner"),
+          ),
+        )
+        .get() !== undefined;
+    if (how === "interrupted" && (hasOwnerInterruptCmd || isUserStopRecord(data, actor))) {
       if (assignment !== undefined && (assignment.state === "queued" || assignment.state === "running")) {
         tx.update(swarmAssignmentsTable)
           .set({ state: "cancelled", ended: at })
@@ -1781,6 +1816,87 @@ export class SwarmProjector {
       });
 
       if (inc.opened) {
+        // Persist initial forensic evidence artifact and alert atomically with journal cursor
+        // so a restart/interruption right after commit can never lose the alert.
+        const initialPayload = [
+          `member: ${member.name} (gen ${generation.gen})`,
+          `failure.kind: ${classified.kind}`,
+          `how: ${classified.how}`,
+          `git_state_hint: ${gitStateHint}`,
+          `diagnostic: ${classified.diagnostic}`,
+          ...(op ? [`op: ${op}`] : []),
+          "",
+          "--- session.read digest tail ---",
+          "pending async transcript digest",
+        ].join("\n");
+        const initialArt = this.artifacts.storeTextInTx(tx, {
+          mission: mission.id,
+          owner: "handler:swarm/projector",
+          rootId: mission.rootId,
+          purpose: "evidence",
+          text: initialPayload,
+          mime: "text/plain; charset=utf-8",
+          now: at,
+        });
+        if (assignment !== undefined) {
+          tx.update(swarmAssignmentsTable)
+            .set({ resultRef: initialArt.ref })
+            .where(
+              and(
+                eq(swarmAssignmentsTable.m, mission.id),
+                eq(swarmAssignmentsTable.node, assignment.node),
+                eq(swarmAssignmentsTable.attempt, assignment.attempt),
+              ),
+            )
+            .run();
+        } else {
+          tx.update(swarmAssignmentsTable)
+            .set({ resultRef: initialArt.ref })
+            .where(
+              and(
+                eq(swarmAssignmentsTable.m, mission.id),
+                eq(swarmAssignmentsTable.member, member.name),
+                eq(swarmAssignmentsTable.gen, generation.gen),
+                eq(swarmAssignmentsTable.state, "failed"),
+                isNull(swarmAssignmentsTable.resultRef),
+              ),
+            )
+            .run();
+        }
+        const incRow = tx
+          .select({ evidence: swarmIncidentsTable.evidence })
+          .from(swarmIncidentsTable)
+          .where(and(eq(swarmIncidentsTable.m, mission.id), eq(swarmIncidentsTable.key, inc.key)))
+          .get();
+        if (incRow !== undefined) {
+          const refsList = JSON.parse(incRow.evidence) as string[];
+          if (!refsList.includes(initialArt.ref)) {
+            refsList.push(initialArt.ref);
+            tx.update(swarmIncidentsTable)
+              .set({ evidence: JSON.stringify(refsList) })
+              .where(and(eq(swarmIncidentsTable.m, mission.id), eq(swarmIncidentsTable.key, inc.key)))
+              .run();
+          }
+        }
+        const seqList = citedSeqs.length > 0 ? ` refs: ${citedSeqs.map((s) => `#${s}`).join(", ")}.` : "";
+        const body = [
+          `@coordinator [worker-failure] member=\`${member.name}\` failure.kind=${classified.kind} git_state_hint=${gitStateHint} artifact=${initialArt.ref}`,
+          `detail: ${classified.diagnostic}${seqList}`,
+        ].join("\n");
+        makePostInTx({
+          tx,
+          artifacts: this.artifacts,
+          missionId: mission.id,
+          actor: { kind: "internal", principalId: "handler:swarm/projector", badge: "system" },
+          key: `turn-failure:${inc.key}`,
+          channel: "main",
+          body,
+          kind: "alert",
+          refs: citedSeqs,
+          now: at,
+          bypassMemberCheck: true,
+        });
+
         forensicsTasks.push({
           missionId: mission.id,
           rootId: mission.rootId,
@@ -1848,6 +1964,15 @@ export class SwarmProjector {
         .where(and(eq(swarmMembersTable.m, mission.id), eq(swarmMembersTable.id, member.id)))
         .run();
       effectiveMember = { ...member, wakeStreak: 0, wakeTripped: 0, wakeFingerprint: progressFp };
+      // Only allow progress to lift a circuit-breaker block; MCP/failure/other blocks stay sticky.
+      if (prevState === "blocked") {
+        if (member.wakeTripped !== 1 || !member.reason?.startsWith("circuit-breaker:")) {
+          return;
+        }
+      }
+    } else if (prevState === "blocked" || member.wakeTripped === 1) {
+      // Never clear MCP/failure/circuit-breaker blocked state on late or paired settlements.
+      return;
     } else if (
       member.wakeTripped === 0 &&
       member.wakeFingerprint !== null &&
@@ -2025,6 +2150,7 @@ export class SwarmProjector {
       member.gen === generation.gen &&
       member.state !== "killed" &&
       member.state !== "retiring" &&
+      member.state !== "blocked" &&
       !isMemberStoppedByUser(member)
     ) {
       tx.update(swarmMembersTable)

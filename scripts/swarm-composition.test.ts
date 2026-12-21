@@ -165,16 +165,26 @@ describe("Unmocked dev + swarm + real supervisor + fake harness composition chao
         });
       }
 
-      await eventually(
-        () =>
-          host.db.client
-            .select()
-            .from(swarmGenerationsTable)
-            .all()
-            .filter((g) => g.m === mission.id && g.status === "bound").length >= 4,
-        60_000,
-        "Workers did not bind via real supervisor",
-      );
+      // Deterministically advance the manual testClock while waiting so sibling launch gates
+      // (e.g. 15s PrefixCacheGate timers in cross-slice integration) fire without weakening assertions.
+      const boundDeadline = Date.now() + 60_000;
+      let nextClockStep = Date.now() + 400;
+      while (
+        host.db.client
+          .select()
+          .from(swarmGenerationsTable)
+          .all()
+          .filter((g) => g.m === mission.id && g.status === "bound").length < 4
+      ) {
+        if (Date.now() > boundDeadline) {
+          throw new Error("Workers did not bind via real supervisor");
+        }
+        if (Date.now() >= nextClockStep) {
+          await clock.advance(5_000);
+          nextClockStep = Date.now() + 400;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
 
       const getMember = (name: string) =>
         host.db.client
