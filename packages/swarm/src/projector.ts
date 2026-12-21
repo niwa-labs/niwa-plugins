@@ -605,6 +605,12 @@ export class SwarmProjector {
 
     const rawState = type === "session.operation.queued" ? "queued" : String(data.state ?? "");
     const prevState = member.state as MemberState;
+    if (prevState === "blocked" || member.wakeTripped === 1) {
+      if (rawState === "failed" || rawState === "expired") {
+        this.handleAdmissionFailed(tx, mission, member, generation, data, at);
+      }
+      return;
+    }
 
     if (rawState === "queued" || rawState === "retry_due" || rawState === "reserved") {
       const genericWait: GenericWait = {
@@ -722,7 +728,7 @@ export class SwarmProjector {
         ),
       )
       .run();
-    if (isMemberStoppedByUser(member)) return;
+    if (isMemberStoppedByUser(member) || member.state === "blocked" || member.wakeTripped === 1) return;
 
     const prevState = member.state as MemberState;
     const reason = (
@@ -939,6 +945,8 @@ export class SwarmProjector {
       member.state === "killed" ||
       member.state === "retiring" ||
       member.state === "switching" ||
+      member.state === "blocked" ||
+      member.wakeTripped === 1 ||
       isMemberStoppedByUser(member)
     ) {
       return;

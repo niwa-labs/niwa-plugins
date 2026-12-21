@@ -6,11 +6,14 @@ import { action } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { PluginApi } from "@niwa-labs/niwa/plugin";
 import {
+  SessionAdmissionChanged,
   SessionEnded,
   SessionMcpStatus,
+  SessionOperationQueued,
   SessionRefSchema,
   SessionTurnEnded,
   SessionTurnSettled,
+  SessionTurnStarted,
   sessionRead,
 } from "@niwa-labs/niwa/sessions/records";
 import {
@@ -1338,5 +1341,251 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
       .get()!;
     const l2ProvPayload = JSON.parse(l2Prov.payloadJson) as { wakeSeqs?: number[] };
     expect(l2ProvPayload.wakeSeqs).toEqual([m2.seq]);
+  });
+
+  test("queued turn starting after MCP failure or circuit-breaker trip never clears blocked state, while normal startup and owner resume work", async () => {
+    const home = await tempHome();
+    homes.push(home);
+    const repo = initGitRepo(join(home.path, "repo"));
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    hosts.push(host);
+    host.use(
+      plugin("sessions", (api) => {
+        api.declare(
+          SessionAdmissionChanged,
+          SessionOperationQueued,
+          SessionTurnStarted,
+          SessionTurnSettled,
+          SessionMcpStatus,
+        );
+      }),
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({ id: pin.id, rev: pin.rev, label: "repo", local: repo, base: "main" }),
+      }),
+    );
+    await host.serve();
+
+    const { mission } = await host.call(swarmLaunch, {
+      rootPin: { id: "repo", rev: 1 },
+      profile: "standard",
+      goal: "Late turn-started regression",
+      key: "launch-late-start",
+    });
+    await host.call(swarmAdd, { mission, key: "add-m", name: "m-mcp", brief: "MCP late start" });
+    await host.call(swarmAdd, { mission, key: "add-b", name: "m-brk", brief: "Breaker late start" });
+    await host.call(swarmAdd, { mission, key: "add-ok", name: "m-ok", brief: "Normal startup" });
+    bindMemberSession(host, mission, "coordinator", "fake coord-ls", "waiting");
+    bindMemberSession(host, mission, "m-mcp", "fake mcp-ls", "working");
+    bindMemberSession(host, mission, "m-brk", "fake brk-ls", "waiting");
+    bindMemberSession(host, mission, "m-ok", "fake ok-ls", "waiting");
+    host.db.client
+      .update(swarmMembersTable)
+      .set({ state: "provisioning" })
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "m-ok")))
+      .run();
+
+    // 1. Normal startup path still transitions provisioning -> working on turn-started
+    await host.emit(SessionTurnStarted, {
+      session: SessionRefSchema.parse("fake ok-ls"),
+      turn: 1,
+    });
+    await eventually(
+      () =>
+        host.db.client
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "m-ok")))
+          .get()?.state === "working",
+      10_000,
+      "Normal startup did not transition to working",
+    );
+
+    // 2. Queued-before-MCP -> MCP fails -> late admission queued/running -> late turn-started -> late completed settle
+    await host.emit(SessionOperationQueued, {
+      v: 1,
+      id: "ev-q-1",
+      at: START,
+      rev: 1,
+      op: "op-queued-before-mcp",
+      session: SessionRefSchema.parse("fake mcp-ls"),
+      action: "session.turn-submit",
+      routeLabel: "fake",
+      ticket: 1,
+    });
+    await host.emit(SessionMcpStatus, {
+      session: SessionRefSchema.parse("fake mcp-ls"),
+      server: "niwa",
+      status: "failed",
+      error: "mcp dropped",
+    });
+    await eventually(
+      () =>
+        host.db.client
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "m-mcp")))
+          .get()?.state === "blocked",
+      10_000,
+      "m-mcp did not block on MCP failure",
+    );
+    await host.call(swarmPost, { mission, key: "mcp-pending", body: "@m-mcp wait for resume" });
+    await host.emit(SessionAdmissionChanged, {
+      v: 1,
+      id: "ev-a-1",
+      at: START + 1,
+      rev: 2,
+      op: "op-queued-before-mcp",
+      attempt: 1,
+      state: "queued",
+      scopeIds: [],
+      fence: 1,
+    });
+    await host.emit(SessionAdmissionChanged, {
+      v: 1,
+      id: "ev-a-2",
+      at: START + 2,
+      rev: 3,
+      op: "op-queued-before-mcp",
+      attempt: 1,
+      state: "running",
+      scopeIds: [],
+      fence: 2,
+    });
+    await host.emit(SessionTurnStarted, {
+      session: SessionRefSchema.parse("fake mcp-ls"),
+      turn: 2,
+    });
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake mcp-ls"),
+      operation: "op-queued-before-mcp",
+      result: { status: "completed", usage: { input: 10, output: 10 } },
+    });
+
+    const mcpRow = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "m-mcp")))
+      .get()!;
+    expect(mcpRow.state).toBe("blocked");
+    expect(mcpRow.reason).toContain("mcp-failed:failed");
+    expect(
+      host.db.client
+        .select()
+        .from(swarmCommandsTable)
+        .where(
+          and(
+            eq(swarmCommandsTable.m, mission),
+            eq(swarmCommandsTable.member, "m-mcp"),
+            eq(swarmCommandsTable.kind, "wake"),
+          ),
+        )
+        .all(),
+    ).toHaveLength(0);
+
+    // Explicit owner resume still clears MCP block and advances to gen 2
+    const stMcp = await host.call(swarmStatus, { mission });
+    await host.call(swarmResume, {
+      mission,
+      member: "m-mcp",
+      key: "resume-m-mcp",
+      expectedRev: stMcp.rev,
+      reason: "Owner resumed after MCP reconnect",
+    });
+    const mcpResumed = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "m-mcp")))
+      .get()!;
+    expect(mcpResumed.gen).toBe(2);
+    expect(mcpResumed.state).toBe("provisioning");
+    expect(mcpResumed.reason).toBeNull();
+
+    // 3. Breaker tripped -> late admission + late turn-started + late settle MUST stay blocked (never stranded working)
+    for (let i = 1; i <= WAKE_CIRCUIT_BREAKER_LIMIT; i += 1) {
+      await host.call(swarmPost, { mission, key: `brk-w-${i}`, body: `@m-brk ping ${i}` });
+      host.db.client
+        .update(swarmCommandsTable)
+        .set({ state: "acknowledged" })
+        .where(
+          and(
+            eq(swarmCommandsTable.m, mission),
+            eq(swarmCommandsTable.member, "m-brk"),
+            eq(swarmCommandsTable.kind, "wake"),
+          ),
+        )
+        .run();
+      await host.emit(SessionTurnSettled, {
+        session: SessionRefSchema.parse("fake brk-ls"),
+        operation: `op-brk-${i}`,
+        result: { status: "completed", usage: { input: 5, output: 5 } },
+      });
+      if (i < WAKE_CIRCUIT_BREAKER_LIMIT) {
+        await eventually(
+          () =>
+            host.db.client
+              .select()
+              .from(swarmMembersTable)
+              .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "m-brk")))
+              .get()?.state === "waiting",
+          10_000,
+        );
+      }
+    }
+    await eventually(
+      () => {
+        const r = host.db.client
+          .select()
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "m-brk")))
+          .get();
+        return r?.state === "blocked" && r?.wakeTripped === 1;
+      },
+      10_000,
+      "m-brk did not trip breaker",
+    );
+
+    await host.emit(SessionOperationQueued, {
+      v: 1,
+      id: "ev-qb-1",
+      at: START + 10,
+      rev: 1,
+      op: "op-brk-late",
+      session: SessionRefSchema.parse("fake brk-ls"),
+      action: "session.turn-submit",
+      routeLabel: "fake",
+      ticket: 2,
+    });
+    await host.emit(SessionAdmissionChanged, {
+      v: 1,
+      id: "ev-ab-1",
+      at: START + 11,
+      rev: 2,
+      op: "op-brk-late",
+      attempt: 1,
+      state: "queued",
+      scopeIds: [],
+      fence: 1,
+    });
+    await host.emit(SessionTurnStarted, {
+      session: SessionRefSchema.parse("fake brk-ls"),
+      turn: 9,
+    });
+    await host.emit(SessionTurnSettled, {
+      session: SessionRefSchema.parse("fake brk-ls"),
+      operation: "op-brk-late",
+      result: { status: "completed", usage: { input: 5, output: 5 } },
+    });
+
+    const brkRow = host.db.client
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "m-brk")))
+      .get()!;
+    expect(brkRow.state).toBe("blocked");
+    expect(brkRow.wakeTripped).toBe(1);
+    expect(brkRow.reason).toContain("circuit-breaker:");
   });
 });
