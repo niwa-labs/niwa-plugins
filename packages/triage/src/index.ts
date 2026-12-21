@@ -17,11 +17,11 @@ import { and, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { DeniedError, action, actionName, actionRef, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
+import { DeniedError, ValidationError, action, actionName, actionRef, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
 import type { StoredRecord } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
-import { SessionMarked } from "@niwa-labs/niwa/sessions/records";
+import { SessionMarked, sessionTurnSubmit } from "@niwa-labs/niwa/sessions/records";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 import { WatchStuck, runSubject } from "@niwa-labs/niwa-watch/records";
 import type { Subject } from "@niwa-labs/niwa-watch/records";
@@ -398,8 +398,10 @@ export function triage(options: TriageOptions = {}): Plugin {
     };
 
     const resolveCallerActions = (caller: Parameters<typeof api.narrow>[0]): string[] => {
-      const granted = configuredActions.filter((name) => !("refused" in api.narrow(caller, [name])));
-      return granted.length > 0 ? granted : [...TRIAGE_READ_ONLY_ACTIONS];
+      // Internal automatic triage runs as a handler; every other caller is held to its own grant
+      // and fails closed when none of the configured read-only actions are permitted.
+      if (caller.kind === "handler") return [...configuredActions];
+      return configuredActions.filter((name) => !("refused" in api.narrow(caller, [name])));
     };
 
     api.action(
@@ -417,9 +419,17 @@ export function triage(options: TriageOptions = {}): Plugin {
           }
           const decision = guard.decide(input.action, input.input);
           if (!decision.allowed) throw new DeniedError(`${decision.reason}: ${decision.message}`);
-          return await api.call(actionName(input.action), input.input ?? {}, {
-            ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
-          });
+          try {
+            // Host/handler diagnostics keep host scope; a client caller's proxy executes as that
+            // exact principal so target ACLs, deny rules, and scopes still apply.
+            return await api.call(actionName(input.action), input.input ?? {}, {
+              ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+              ...(guard.callerPrincipal === undefined ? {} : { as: guard.callerPrincipal }),
+            });
+          } catch (error) {
+            if (error instanceof ValidationError) guard.refund(input.action, input.input);
+            throw error;
+          }
         },
       }),
     );
@@ -477,7 +487,15 @@ export function triage(options: TriageOptions = {}): Plugin {
           } else {
             const maxToolCalls = input.maxToolCalls ?? defaultMaxToolCalls;
             const allowedActions = resolveCallerActions(ctx.caller);
+            if (allowedActions.length === 0) {
+              throw new DeniedError("triage diagnostics require at least one permitted read-only action");
+            }
+            const callerPrincipal = ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
+            if (ctx.caller.kind === "client" && callerPrincipal === undefined) {
+              throw new DeniedError("triage diagnostics require an identified caller principal");
+            }
             const guard = new DiagnosticToolCallGuard(maxToolCalls, allowedActions);
+            guard.callerPrincipal = callerPrincipal;
             try {
               const agentResult = await runDiagnosticAgent({
                 ctx,
@@ -491,6 +509,10 @@ export function triage(options: TriageOptions = {}): Plugin {
                 onSessionStarted: (info) => {
                   rememberOwnSession(info);
                   bindGuardToSession(info, guard);
+                },
+                submitTurn: async (session, message, operation) => {
+                  const submitted = await api.call(sessionTurnSubmit, { session, operation, message });
+                  return submitted.handle;
                 },
               });
               const finishedAt = now();

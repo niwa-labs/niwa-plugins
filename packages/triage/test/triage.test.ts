@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
 
-import { action, actionRef, record } from "@niwa-labs/niwa/core";
+import { action, actionName, actionRef, grant, principalOf, record } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin } from "@niwa-labs/niwa/plugin";
-import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
+import { sessionEnd, sessionStart, sessionTurnSubmit, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
 import { actorHarness, baseStack, createNiwa, eventually, fakeHarness, openBoxes, sessions, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import type { TestClock } from "@niwa-labs/niwa/testing";
 import { WatchStuck, runSubject, sessionSubject } from "@niwa-labs/niwa-watch/records";
@@ -100,6 +100,7 @@ interface MockStartCall {
 interface MockSessionsHarness {
   readonly plugin: Plugin;
   readonly starts: MockStartCall[];
+  readonly prompts: string[];
   readonly ended: string[];
   setResult(result: { status: "completed"; value: TriageVerdict } | { status: "timed-out" } | { status: "ended"; how: "failed"; diagnostic?: string }): void;
 }
@@ -107,6 +108,7 @@ interface MockSessionsHarness {
 function mockSessionsHarness(initialVerdict?: TriageVerdict, options: { emitMark?: boolean } = {}): MockSessionsHarness {
   const emitMark = options.emitMark ?? true;
   const starts: MockStartCall[] = [];
+  const prompts: string[] = [];
   const ended: string[] = [];
   let counter = 0;
   let nextResult:
@@ -177,6 +179,18 @@ function mockSessionsHarness(initialVerdict?: TriageVerdict, options: { emitMark
     );
 
     api.action(
+      action(sessionTurnSubmit, {
+        recovery: "repeat",
+        effect: "write",
+        world: "local",
+        run: (input) => {
+          prompts.push(input.message);
+          return { handle: { session: input.session as string, operation: input.operation, turn: 1 } };
+        },
+      }),
+    );
+
+    api.action(
       action(sessionTurnWait, {
         recovery: "repeat",
         effect: "read",
@@ -201,6 +215,7 @@ function mockSessionsHarness(initialVerdict?: TriageVerdict, options: { emitMark
   return {
     plugin: mockPlugin,
     starts,
+    prompts,
     ended,
     setResult(result) {
       nextResult = result;
@@ -356,7 +371,8 @@ test("Tier 2 escalates grey-zone silent stall with niwa-only read-only tools and
     expect(actionNames).not.toContain("workflow.cancel");
     // ncode does not support disabledTools; the read-only box still confines the session.
     expect(launch.visible?.disabledTools).toBeUndefined();
-    const promptText = JSON.stringify(launch.prompt);
+    expect(JSON.stringify(launch.prompt)).not.toContain("READ-ONLY");
+    const promptText = JSON.stringify(mock.prompts.at(-1) ?? "");
     expect(promptText).toContain("s-dddddd");
     expect(promptText).toContain("triage_diagnostic_call");
     expect(promptText).not.toContain("HARD BUDGET");
@@ -639,6 +655,11 @@ test("DiagnosticToolCallGuard normalizes arguments and mechanically enforces all
   expect(exhausted.allowed).toBe(false);
   if (!exhausted.allowed) expect(exhausted.reason).toBe("budget-exhausted");
   expect(guard.remaining).toBe(0);
+  const refunding = new DiagnosticToolCallGuard(1, ["session.running"]);
+  expect(refunding.decide("session.running", { limit: 1 }).allowed).toBe(true);
+  refunding.refund("session.running", { limit: 1 });
+  expect(refunding.callCount).toBe(0);
+  expect(refunding.decide("session.running", { limit: 1 }).allowed).toBe(true);
 });
 
 test("Tier 2 mechanically denies repeated and over-budget tool calls through the bound proxy", async () => {
@@ -864,4 +885,85 @@ test("Tier 2 fails closed when the diagnostic session mark cannot be bound and s
     undefined,
     { emitMark: false },
   );
+});
+
+
+test("restricted callers cannot escalate read-only actions through the diagnostic proxy", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  const outcomes: Array<{ tool: string; ok: boolean; message?: string }> = [];
+  const actor = actorHarness({
+    id: "actor-harness",
+    host,
+    actor: async (ctx) => {
+      for (const action of ["session.running", "session.list"]) {
+        try {
+          await ctx.callTool(TRIAGE_DIAGNOSTIC_ACTION, { action, input: { limit: 1 } });
+          outcomes.push({ tool: action, ok: true });
+        } catch (error) {
+          outcomes.push({ tool: action, ok: false, message: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return {
+        text: JSON.stringify({
+          category: "unknown",
+          confidence: "low",
+          summary: "Restricted caller diagnostic.",
+          recommendedAction: "none",
+          evidence: ["restricted caller probe"],
+        }),
+      };
+    },
+  });
+  const stack = baseStack({ harnesses: [actor.binding], sandbox: openBoxes() });
+  host.use(
+    ...stack.plugins.filter((plugin) => plugin.name !== "sessions"),
+    sessions({
+      harnesses: [actor.binding],
+      sandbox: openBoxes(),
+      niwaMcp: { command: "echo", args: [] },
+    }),
+    triage({ harness: "actor-harness", auto: false }),
+  );
+  await host.serve();
+  try {
+    const restrictedRules = [
+      "triage.analyze",
+      "triage.diagnostic.call",
+      "session.start@actor-harness",
+      "session.turn-wait",
+      "session.end",
+      "session.overview",
+    ];
+    const restrictedPrincipal = principalOf("client", "restricted-roles-reviewer");
+    host.issueToken(restrictedPrincipal, { grant: grant(restrictedRules) });
+    const restricted = host.scope(restrictedPrincipal, () => grant(restrictedRules));
+    await expect(restricted.call(actionName("session.list"), { limit: 1 })).rejects.toThrow(/not in the grant|denied/i);
+    await expect(
+      restricted.call(triageAnalyze, { subject: "session:actor-harness restricted", mode: "agent" }),
+    ).rejects.toThrow(/triage diagnostics require at least one permitted read-only action|denied|no permitted/i);
+    expect(outcomes).toHaveLength(0);
+
+    const readerRules = [
+      "triage.analyze",
+      "triage.diagnostic.call",
+      "session.start@actor-harness",
+      "session.turn-wait",
+      "session.end",
+      "session.overview",
+      "session.running",
+    ];
+    const readerPrincipal = principalOf("client", "restricted-roles-reader");
+    host.issueToken(readerPrincipal, { grant: grant(readerRules) });
+    const reader = host.scope(readerPrincipal, () => grant(readerRules));
+    const report = await reader.call(triageAnalyze, { subject: "session:actor-harness reader", mode: "agent" });
+    expect(report.tier).toBe("agent");
+    expect(outcomes.find((o) => o.tool === "session.running")?.ok).toBe(true);
+    expect(outcomes.find((o) => o.tool === "session.list")?.ok).toBe(false);
+    expect(outcomes.find((o) => o.tool === "session.list")?.message ?? "").toMatch(/allowlist|not allowed|denied|refused/i);
+  } finally {
+    await actor.dispose();
+    await host.close();
+    await home.cleanup();
+  }
 });

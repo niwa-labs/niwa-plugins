@@ -10,8 +10,8 @@
 import { z } from "zod";
 
 import { actionName } from "@niwa-labs/niwa/core";
-import type { ActionContext, JsonSchema } from "@niwa-labs/niwa/core";
-import { sessionEnd, sessionOverview, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
+import type { ActionContext, JsonSchema, Principal } from "@niwa-labs/niwa/core";
+import { sessionEnd, sessionOverview, sessionStart, sessionTurnSubmit, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
 
 import type { EvidencePacket } from "./deterministic.ts";
 import { TRIAGE_READ_ONLY_ACTIONS, TriageVerdictSchema } from "./records.ts";
@@ -110,6 +110,8 @@ export type ToolCallGuardDecision =
 export class DiagnosticToolCallGuard {
   readonly maxCalls: number;
   readonly allowedActions: ReadonlySet<string>;
+  /** Principal of the caller that started the diagnostic; proxied reads run as this caller. */
+  callerPrincipal: Principal | undefined;
   readonly #seen = new Set<string>();
   readonly principalIds = new Set<string>();
   #calls = 0;
@@ -162,6 +164,12 @@ export class DiagnosticToolCallGuard {
   /** Convenience boolean form of {@link decide}. */
   allow(name: string, input: unknown): boolean {
     return this.decide(name, input).allowed;
+  }
+
+  /** Refund a recorded call when the action rejected its input before doing any work. */
+  refund(name: string, input: unknown): void {
+    const key = `${name}:${normalizeToolCallArgs(input)}`;
+    if (this.#seen.delete(key)) this.#calls = Math.max(0, this.#calls - 1);
   }
 }
 
@@ -238,8 +246,8 @@ export function verdictJsonSchema(): JsonSchema {
 
 /**
  * Build a concise, bounded diagnostic prompt containing Tier 1's evidence packet and verdict JSON
- * Schema. The Tier 2 call budget and repeat ban are enforced mechanically through ask rules, so
- * the prompt carries no redundant budget rule.
+ * Schema. The Tier 2 call budget and repeat ban are enforced mechanically through the bound
+ * diagnostic proxy, so the prompt carries no redundant budget rule.
  */
 export function buildDiagnosticPrompt(packet: EvidencePacket, _maxToolCalls?: number): string {
   const toolHint = `Call ONLY \`triage_diagnostic_call\` with \`{ "action": "<read-only action>", "input": <arguments> }\`.`;
@@ -351,6 +359,12 @@ export interface RunDiagnosticAgentInput {
   readonly maxToolCalls: number;
   readonly timeoutMs: number;
   readonly onSessionStarted: (info: { id: string; ref: string }) => void;
+  /** Host-scoped turn submission used after the idle session's guard is bound. */
+  readonly submitTurn?: (
+    session: string,
+    message: string,
+    operation: string,
+  ) => Promise<{ readonly operation: string; readonly turn?: number }>;
 }
 
 export interface RunDiagnosticAgentResult {
@@ -389,7 +403,8 @@ export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promis
 
   // Omit `schema` on `session.start` so multi-step tool narration before the final JSON verdict
   // is not discarded as `invalid-answer` by whole-turn JSON.parse; `parseVerdictValue` enforces
-  // `TriageVerdictSchema` strictly on the final JSON object returned by the turn.
+  // `TriageVerdictSchema` strictly on the final JSON object returned by the turn. Start idle so
+  // the guard is bound before any prompt can make the first tool call race it.
   const started = await input.ctx.step(sessionStart, {
     harness: input.harness,
     ...(input.model === undefined ? {} : { model: input.model }),
@@ -402,22 +417,28 @@ export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promis
       actions: [TRIAGE_DIAGNOSTIC_ACTION],
       ...(disabledTools === undefined ? {} : { disabledTools }),
     },
-    prompt,
+    prompt: "",
   });
 
   try {
-    // Register and bind the guard before the session can make any proxied call; a binding failure
-    // fails closed and the finally block still ends the session.
+    // Register and bind the guard before the prompt is submitted; a binding failure fails closed
+    // and the finally block still ends the session.
     input.onSessionStarted({ id: started.session, ref: started.ref });
 
-    if (started.handle === undefined) {
-      throw new DiagnosticAgentError("diagnostic session started without a tracked turn handle", started.session);
-    }
+    const operation = `triage:${started.session}`;
+    const handle =
+      input.submitTurn !== undefined
+        ? await input.submitTurn(started.session, prompt, operation)
+        : (await input.ctx.step(sessionTurnSubmit, {
+            session: started.session,
+            operation,
+            message: prompt,
+          })).handle;
 
     const settled = await input.ctx.step(sessionTurnWait, {
       session: started.session,
-      operation: started.handle.operation,
-      ...(started.handle.turn === undefined ? {} : { turn: started.handle.turn }),
+      operation: handle.operation,
+      ...(handle.turn === undefined ? {} : { turn: handle.turn }),
       timeoutMs: input.timeoutMs,
     });
 
