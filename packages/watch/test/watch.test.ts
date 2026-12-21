@@ -21,7 +21,7 @@ const me = sessionSubject("claude", "abc");
 const Started = record("session.started", z.object({ session: z.string(), id: z.string() }));
 const TurnStarted = record("session.turn-started", z.object({ session: z.string(), turn: z.number() }));
 const TurnEnded = record("session.turn-ended", z.object({ session: z.string(), turn: z.number() }));
-const Activity = record("session.activity", z.object({ session: z.string(), tool: z.string().optional() }));
+const Activity = record("session.activity", z.object({ session: z.string(), tool: z.string().optional(), sig: z.string().optional() }));
 const Asked = record(
   "request.created",
   z.object({ id: z.string(), to: z.object({ kind: z.string() }), from: z.object({ kind: z.string(), harness: z.string(), id: z.string() }) }),
@@ -168,7 +168,7 @@ test("a session looping on the same activity is flagged as looping", async () =>
     await beginTurn(niwa);
     for (let n = 0; n < 3; n += 1) {
       await clock.advance(1000);
-      await niwa.emit(Activity, { session: ME, tool: "Edit" });
+      await niwa.emit(Activity, { session: ME, tool: "Edit", sig: "same" });
     }
     await clock.advance(20_000);
     const flags = await flagsOf(niwa);
@@ -182,7 +182,7 @@ test("a condition that comes back after a recovery is flagged again, though noth
     await beginTurn(niwa);
     for (let n = 0; n < 3; n += 1) {
       await clock.advance(1000);
-      await niwa.emit(Activity, { session: ME, tool: "Edit" });
+      await niwa.emit(Activity, { session: ME, tool: "Edit", sig: "same" });
     }
     await clock.advance(20_000);
     expect(typesOf(await flagsOf(niwa))).toEqual(["watch.stuck"]);
@@ -223,8 +223,8 @@ test("watch.get and watch.list read the states now, with records written since t
 test("a record is counted once however many looks read past it", async () => {
   await rig([watch({ sessionLoopRepeats: 3 })], async ({ niwa, clock }) => {
     await beginTurn(niwa);
-    await niwa.emit(Activity, { session: ME, tool: "Edit" });
-    await niwa.emit(Activity, { session: ME, tool: "Edit" });
+    await niwa.emit(Activity, { session: ME, tool: "Edit", sig: "same" });
+    await niwa.emit(Activity, { session: ME, tool: "Edit", sig: "same" });
     // Many looks pass over the two records; two repeats are not three.
     await clock.advance(5 * MINUTE);
     expect(await flagsOf(niwa)).toEqual([]);
@@ -305,7 +305,7 @@ test("watch.list prioritizes troubled states, returns aggregate counts, supports
     await niwa.emit(TurnStarted, { session: "claude s-loop", turn: 1 });
     for (let i = 0; i < 3; i += 1) {
       await clock.advance(1_000);
-      await niwa.emit(Activity, { session: "claude s-loop", tool: "Read" });
+      await niwa.emit(Activity, { session: "claude s-loop", tool: "Read", sig: "same" });
     }
 
     // 3. waiting-human session

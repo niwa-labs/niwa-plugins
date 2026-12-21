@@ -79,9 +79,12 @@ describe("sessions", () => {
     expect(read(model, me, 4 * MINUTE)).toMatchObject({ state: "working", since: 3 * MINUTE });
   });
 
-  test("the same activity over and over with no progress is looping, since the first of them", () => {
+  const activity = (tool: string | undefined, sig: unknown, at: number) =>
+    row("session.activity", { session: ME, ...(tool === undefined ? {} : { tool }), ...(sig === undefined ? {} : { sig }) }, at);
+
+  test("the same call over and over with no progress is looping, since the first of them", () => {
     const rows = [...turn(0)];
-    for (let n = 1; n <= 25; n += 1) rows.push(row("session.activity", { session: ME, tool: "Edit" }, n * 1000));
+    for (let n = 1; n <= 25; n += 1) rows.push(activity("Edit", "same", n * 1000));
     const model = modelOf(rows);
     expect(read(model, me, 26_000)).toEqual({ subject: me, state: "looping", kind: "looping", since: 1000, last: 25_000 });
     // Progress breaks the loop.
@@ -91,10 +94,53 @@ describe("sessions", () => {
 
   test("a different tool in between, or one fewer repeat, is not a loop", () => {
     const rows = [...turn(0)];
-    for (let n = 1; n <= 24; n += 1) rows.push(row("session.activity", { session: ME, tool: "Edit" }, n * 1000));
+    for (let n = 1; n <= 24; n += 1) rows.push(activity("Edit", "same", n * 1000));
     expect(read(modelOf(rows), me, 25_000)?.state).toBe("working");
-    rows.push(row("session.activity", { session: ME, tool: "Read" }, 25_000), row("session.activity", { session: ME, tool: "Edit" }, 26_000));
+    rows.push(activity("Read", "same", 25_000), activity("Edit", "same", 26_000));
     expect(read(modelOf(rows), me, 27_000)?.state).toBe("working");
+  });
+
+  test("25 bash calls without a signature never loop, and neither do calls whose signatures vary", () => {
+    const noSig = [...turn(0)];
+    for (let n = 1; n <= 25; n += 1) noSig.push(activity("Bash", undefined, n * 1000));
+    expect(read(modelOf(noSig), me, 26_000)).toMatchObject({ state: "working", last: 25_000 });
+
+    const varying = [...turn(0)];
+    for (let n = 1; n <= 25; n += 1) varying.push(activity("Bash", `call-${n}`, n * 1000));
+    expect(read(modelOf(varying), me, 26_000)).toMatchObject({ state: "working", last: 25_000 });
+  });
+
+  test("calls repeating with a period of one to five loop, and a period of six does not", () => {
+    for (let period = 1; period <= 5; period += 1) {
+      const rows = [...turn(0)];
+      for (let n = 1; n <= 25; n += 1) rows.push(activity("Bash", `sig-${n % period}`, n * 1000));
+      expect(read(modelOf(rows), me, 26_000), `period ${period}`).toEqual({
+        subject: me,
+        state: "looping",
+        kind: "looping",
+        since: 1000,
+        last: 25_000,
+      });
+    }
+    const six = [...turn(0)];
+    for (let n = 1; n <= 25; n += 1) six.push(activity("Bash", `sig-${n % 6}`, n * 1000));
+    expect(read(modelOf(six), me, 26_000)).toMatchObject({ state: "working", last: 25_000 });
+  });
+
+  test("a call without a signature breaks the cycle", () => {
+    const rows = [...turn(0)];
+    for (let n = 1; n <= 12; n += 1) rows.push(activity("Edit", "same", n * 1000));
+    rows.push(activity("Edit", undefined, 13_000));
+    for (let n = 14; n <= 25; n += 1) rows.push(activity("Edit", "same", n * 1000));
+    expect(read(modelOf(rows), me, 26_000)).toMatchObject({ state: "working", last: 25_000 });
+
+    // The same break ends a cycle already found.
+    const found = [...turn(0)];
+    for (let n = 1; n <= 25; n += 1) found.push(activity("Edit", "same", n * 1000));
+    const model = modelOf(found);
+    expect(read(model, me, 26_000)?.state).toBe("looping");
+    model.apply(activity("Edit", undefined, 26_000));
+    expect(read(model, me, 27_000)).toMatchObject({ state: "working", last: 26_000 });
   });
 
   test("activity that names no tool is a sign of life and not a repeated operation", () => {
@@ -103,13 +149,13 @@ describe("sessions", () => {
     expect(read(modelOf(rows), me, 41_000)).toMatchObject({ state: "working", last: 40_000 });
     // Between calls of one tool it neither adds to the repeats nor breaks them.
     const calls = [...turn(0)];
-    for (let n = 1; n <= 25; n += 1) calls.push(row("session.activity", { session: ME, tool: "Edit" }, n * 2000), row("session.activity", { session: ME }, n * 2000 + 1000));
+    for (let n = 1; n <= 25; n += 1) calls.push(activity("Edit", "same", n * 2000), row("session.activity", { session: ME }, n * 2000 + 1000));
     expect(read(modelOf(calls), me, 60_000)).toMatchObject({ state: "looping", since: 2000 });
   });
 
   test("a head that moved for the session counts as progress and breaks a loop", () => {
     const rows = [...turn(0)];
-    for (let n = 1; n <= 25; n += 1) rows.push(row("session.activity", { session: ME, tool: "Edit" }, n * 1000));
+    for (let n = 1; n <= 25; n += 1) rows.push(activity("Edit", "same", n * 1000));
     rows.push(row("git.head.moved", { session: ME, head: "abc123" }, 26_000));
     expect(read(modelOf(rows), me, 27_000)).toMatchObject({ state: "working", last: 26_000 });
   });
@@ -141,6 +187,80 @@ describe("sessions", () => {
     expect(read(model, me, 30 * MINUTE)).toMatchObject({ state: "waiting-human", since: MINUTE });
     model.apply(row("request.answered", { id: "req-1", answer: {} }, 31 * MINUTE));
     expect(read(model, me, 32 * MINUTE)).toMatchObject({ state: "working", since: 31 * MINUTE });
+  });
+
+  test("a reverse question is waiting-human until every pending question is answered or cancelled", () => {
+    const named = { harness: "claude", native: "abc" };
+    const model = modelOf([...turn(0), row("session.reverse.asked", { id: "rev-1", session: named }, MINUTE)]);
+    expect(read(model, me, 30 * MINUTE)).toMatchObject({ state: "waiting-human", since: MINUTE });
+    model.apply(row("session.reverse.asked", { id: "rev-2", session: named }, 2 * MINUTE));
+    expect(read(model, me, 30 * MINUTE)).toMatchObject({ state: "waiting-human", since: MINUTE });
+    // Answering one leaves the other pending.
+    model.apply(row("session.reverse.answered", { id: "rev-1", session: named, by: "starter" }, 3 * MINUTE));
+    expect(read(model, me, 30 * MINUTE)).toMatchObject({ state: "waiting-human" });
+    model.apply(row("session.reverse.answered", { id: "rev-2", session: named, by: "starter" }, 4 * MINUTE));
+    expect(read(model, me, 5 * MINUTE)).toMatchObject({ state: "working", last: 4 * MINUTE });
+    // A cancelled question ends the wait too.
+    model.apply(row("session.reverse.asked", { id: "rev-3", session: named }, 6 * MINUTE));
+    expect(read(model, me, 7 * MINUTE)).toMatchObject({ state: "waiting-human" });
+    model.apply(row("session.reverse.cancelled", { id: "rev-3", session: named }, 8 * MINUTE));
+    expect(read(model, me, 9 * MINUTE)).toMatchObject({ state: "working" });
+  });
+
+  test("a child session's stuck condition bubbles to its parent and is not alerted on its own", () => {
+    const childRef = { harness: "claude", native: "child" };
+    const child = sessionSubject("claude", "child");
+    const parentRef = { harness: "claude", native: "abc" };
+    const model = modelOf([
+      ...turn(0),
+      row("session.activity", { session: ME, tool: "Bash", sig: "still-here" }, 9 * MINUTE),
+      row("session.started", { session: childRef, id: "s-child", parentSession: parentRef }, 0),
+      row("session.turn-started", { session: childRef, turn: 1 }, 0),
+    ]);
+    expect(read(model, child, 11 * MINUTE)).toMatchObject({ state: "working" });
+    expect(read(model, child, 11 * MINUTE)?.kind).toBeUndefined();
+    expect(read(model, me, 11 * MINUTE)).toEqual({ subject: me, state: "stuck", kind: "silent", since: 10 * MINUTE, last: 0 });
+    expect(transitions(model.flags(), model.readings(11 * MINUTE))).toEqual([
+      { type: "stuck", data: { subject: me, since: 10 * MINUTE, last: 0, kind: "silent" } },
+    ]);
+    model.apply(row("watch.stuck", { subject: me, since: 10 * MINUTE, last: 0, kind: "silent" }, 10 * MINUTE));
+
+    model.apply(row("session.activity", { session: childRef, tool: "Bash", sig: "awake" }, 12 * MINUTE));
+    expect(read(model, me, 13 * MINUTE)).toMatchObject({ state: "working", last: 9 * MINUTE });
+    expect(transitions(model.flags(), model.readings(13 * MINUTE))).toEqual([
+      { type: "recovered", data: { subject: me, since: 10 * MINUTE, kind: "silent" } },
+    ]);
+  });
+
+  test("a child recovering releases its parent when the parent's own silence is not the condition", () => {
+    const childRef = { harness: "claude", native: "child" };
+    const child = sessionSubject("claude", "child");
+    const model = modelOf([
+      row("session.started", { session: ME, id: "s-1", stuckAfter: 60 * MINUTE }, 0),
+      row("session.turn-started", { session: ME, turn: 1 }, 0),
+      row("session.started", { session: childRef, id: "s-child", parentSession: { harness: "claude", native: "abc" } }, 0),
+      row("session.turn-started", { session: childRef, turn: 1 }, 0),
+    ]);
+    expect(read(model, me, 11 * MINUTE)).toEqual({ subject: me, state: "stuck", kind: "silent", since: 10 * MINUTE, last: 0 });
+    model.apply(row("watch.stuck", { subject: me, since: 10 * MINUTE, last: 0, kind: "silent" }, 10 * MINUTE));
+    model.apply(row("session.activity", { session: childRef, tool: "Bash", sig: "awake" }, 12 * MINUTE));
+    expect(read(model, me, 13 * MINUTE)).toMatchObject({ state: "working" });
+    expect(transitions(model.flags(), model.readings(13 * MINUTE))).toEqual([
+      { type: "recovered", data: { subject: me, since: 10 * MINUTE, kind: "silent" } },
+    ]);
+  });
+
+  test("a session started with a parent named as text is a child too", () => {
+    const childRef = "claude kid";
+    const child = sessionSubject("claude", "kid");
+    const model = modelOf([
+      ...turn(0),
+      row("session.activity", { session: ME, tool: "Bash", sig: "still-here" }, 9 * MINUTE),
+      row("session.started", { session: childRef, id: "s-kid", parentSession: ME }, 0),
+      row("session.turn-started", { session: childRef, turn: 1 }, 0),
+    ]);
+    expect(read(model, child, 11 * MINUTE)?.kind).toBeUndefined();
+    expect(read(model, me, 11 * MINUTE)).toMatchObject({ state: "stuck", kind: "silent" });
   });
 
   test("a session of another harness is unknown when first seen, working with its progress, idle when it pauses", () => {
@@ -577,6 +697,8 @@ describe("what the service reads", () => {
     const query = resolveQuery({ types: SOURCES });
     for (const type of [
       "session.activity",
+      "session.reverse.asked",
+      "session.reverse.answered",
       "history.session.unwatched",
       "workflow.run.pause-requested",
       "workflow.run.continued",
