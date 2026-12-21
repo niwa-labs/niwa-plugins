@@ -2437,4 +2437,168 @@ describe("End-to-end host-verified rebase chain (A -> B -> C) and pinned target 
       rmSync(wtSurvey, { recursive: true, force: true });
     }
   });
+
+  test("executeLandCommand propagates intent persistence failure and unmatched update before mutating Git (#124/#127)", async () => {
+    const repo = makeTempDir("swarm-intent-fail-repo");
+    const wt = makeTempDir("swarm-intent-fail-wt");
+    const { baseSha } = initRepo(repo);
+    addWorktree(repo, wt, "feat-intent-fail");
+    const { host, rootPin, cleanup } = await makeTestHost(repo);
+    try {
+      const launched = await host.call(swarmLaunch, {
+        rootPin,
+        profile: "land-preset",
+        goal: "Verify pre-mutation intent persistence failure",
+        key: "launch-intent-fail",
+      });
+      const mission = launched.mission;
+      const db = host.db;
+
+      await host.call(swarmAdd, {
+        mission,
+        key: "add-intent-fail-w",
+        name: "writer",
+        brief: "Implement alpha",
+        ownedPaths: ["src/alpha.ts"],
+      });
+      db.client
+        .insert(swarmWorkspacesTable)
+        .values({
+          m: mission,
+          id: "ws_intent_fail",
+          physicalKey: `${repo}:ws_intent_fail`,
+          mode: "branch",
+          rootPin: JSON.stringify(rootPin),
+          base: baseSha,
+          treeId: "wt-if01ab",
+          pathRef: wt,
+          cacheId: null,
+          holder: null,
+          initialManifest: "{}",
+          state: "active",
+          landedRef: null,
+        })
+        .run();
+      db.client
+        .update(swarmMembersTable)
+        .set({ workspace: "ws_intent_fail" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "writer")))
+        .run();
+
+      writeFileSync(join(wt, "src", "alpha.ts"), "export const alpha = 777;\n");
+      git(wt, "add", "src/alpha.ts");
+      git(wt, "commit", "-m", "Alpha 777");
+      const sourceSha = git(wt, "rev-parse", "HEAD");
+      const preLandHead = git(repo, "rev-parse", "HEAD");
+      const preLandAlpha = readFileSync(join(repo, "src", "alpha.ts"), "utf8");
+
+      // Insert a claimed land command with pinnedTargetRef but NO intentTargetSha yet so
+      // `swarm.land-exec` hits `executeLandCommand`'s pre-mutation intent persistence path directly.
+      const intentPayload = {
+        workspace: "ws_intent_fail",
+        base: baseSha,
+        digest: sourceSha,
+        approval: "owner-ok",
+        targetRef: "main",
+      };
+      const intentDigest = canonicalDigest({
+        kind: "land",
+        member: null,
+        gen: null,
+        payload: intentPayload,
+      });
+      db.client
+        .insert(swarmCommandsTable)
+        .values({
+          m: mission,
+          id: "cmd_intent_persist_1",
+          actor: "owner",
+          key: "intent-persist-key-1",
+          digest: intentDigest,
+          kind: "land",
+          payloadRef: "art_intent_persist_1",
+          payloadJson: JSON.stringify(intentPayload),
+          member: null,
+          gen: null,
+          expectedRev: null,
+          state: "claimed",
+          epoch: 1,
+          fence: 1,
+          claimBatch: null,
+          due: START,
+          resultRef: null,
+          resultJson: JSON.stringify({ phase: "intent", pinnedTargetRef: "main" }),
+          reason: null,
+        })
+        .run();
+
+      // Case 1: DB write error (RAISE(ABORT)) must propagate BEFORE Git mutates target or workspace.
+      db.client.run(
+        "CREATE TRIGGER fail_intent_abort BEFORE UPDATE ON swarm_commands WHEN NEW.kind = 'land' AND NEW.result_json LIKE '%\"intentTargetSha\"%' BEGIN SELECT RAISE(ABORT, 'simulated-intent-persist-failure'); END",
+      );
+      await expect(
+        host.call(swarmLandExec, {
+          mission,
+          epoch: 1,
+          id: "cmd_intent_persist_1",
+          fence: 1,
+        }),
+      ).rejects.toThrow(/simulated-intent-persist-failure/i);
+      expect(git(repo, "rev-parse", "HEAD")).toBe(preLandHead);
+      expect(readFileSync(join(repo, "src", "alpha.ts"), "utf8")).toBe(preLandAlpha);
+      const wsAfterAbort = db.client
+        .select({ state: swarmWorkspacesTable.state, landedRef: swarmWorkspacesTable.landedRef })
+        .from(swarmWorkspacesTable)
+        .where(and(eq(swarmWorkspacesTable.m, mission), eq(swarmWorkspacesTable.id, "ws_intent_fail")))
+        .get()!;
+      expect(wsAfterAbort.state).toBe("active");
+      expect(wsAfterAbort.landedRef).toBeNull();
+      db.client.run("DROP TRIGGER fail_intent_abort");
+
+      // Case 2: Update matching 0 rows (RAISE(IGNORE)) must throw stale-land BEFORE Git mutates target or workspace.
+      db.client.run(
+        "CREATE TRIGGER fail_intent_ignore BEFORE UPDATE ON swarm_commands WHEN NEW.kind = 'land' AND NEW.result_json LIKE '%\"intentTargetSha\"%' BEGIN SELECT RAISE(IGNORE); END",
+      );
+      await expect(
+        host.call(swarmLandExec, {
+          mission,
+          epoch: 1,
+          id: "cmd_intent_persist_1",
+          fence: 1,
+        }),
+      ).rejects.toThrow(/command no longer matches/i);
+      expect(git(repo, "rev-parse", "HEAD")).toBe(preLandHead);
+      expect(readFileSync(join(repo, "src", "alpha.ts"), "utf8")).toBe(preLandAlpha);
+      const wsAfterIgnore = db.client
+        .select({ state: swarmWorkspacesTable.state, landedRef: swarmWorkspacesTable.landedRef })
+        .from(swarmWorkspacesTable)
+        .where(and(eq(swarmWorkspacesTable.m, mission), eq(swarmWorkspacesTable.id, "ws_intent_fail")))
+        .get()!;
+      expect(wsAfterIgnore.state).toBe("active");
+      expect(wsAfterIgnore.landedRef).toBeNull();
+      db.client.run("DROP TRIGGER fail_intent_ignore");
+
+      // Once persistence succeeds again, `swarm.land-exec` persists intent and lands cleanly.
+      const execOk = await host.call(swarmLandExec, {
+        mission,
+        epoch: 1,
+        id: "cmd_intent_persist_1",
+        fence: 1,
+      });
+      expect(execOk.landed).toBe(true);
+      expect(execOk.toSha).toBe(sourceSha);
+      expect(git(repo, "rev-parse", "HEAD")).toBe(sourceSha);
+      const wsAfterOk = db.client
+        .select({ state: swarmWorkspacesTable.state, landedRef: swarmWorkspacesTable.landedRef })
+        .from(swarmWorkspacesTable)
+        .where(and(eq(swarmWorkspacesTable.m, mission), eq(swarmWorkspacesTable.id, "ws_intent_fail")))
+        .get()!;
+      expect(wsAfterOk.state).toBe("landed");
+      expect(wsAfterOk.landedRef).toBe(sourceSha);
+    } finally {
+      cleanup();
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(wt, { recursive: true, force: true });
+    }
+  });
 });
