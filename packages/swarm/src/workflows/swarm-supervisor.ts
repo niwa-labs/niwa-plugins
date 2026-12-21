@@ -43,6 +43,36 @@ interface DrainedCommand {
   operationKey: string;
 }
 
+const PREFIX_CACHE_GATE_TIMEOUT_MS = 15_000;
+
+const SWARM_COMMAND_KINDS = [
+  "provision",
+  "wake",
+  "steer",
+  "interrupt",
+  "kill",
+  "decision",
+  "switch-model",
+  "land",
+  "pause",
+  "resume",
+  "cancel",
+  "cleanup",
+  "build",
+  "finish",
+] as const;
+
+type SwarmCommandKind = (typeof SWARM_COMMAND_KINDS)[number];
+
+const SWARM_COMMAND_KIND_SET: ReadonlySet<string> = new Set(SWARM_COMMAND_KINDS);
+
+function asSwarmCommandKind(kind: string): SwarmCommandKind {
+  if (!SWARM_COMMAND_KIND_SET.has(kind)) {
+    throw new Error(`Unknown Swarm command kind: ${kind}`);
+  }
+  return kind as SwarmCommandKind;
+}
+
 interface DrainBatch {
   mission: string;
   epoch: number;
@@ -53,6 +83,7 @@ interface DrainBatch {
   summaryRef?: string | null;
   rotate: boolean;
   more: boolean;
+  asOf?: number;
   nextDue?: number | null;
   requests: string[];
 }
@@ -263,16 +294,17 @@ export default workflow(
       )) as DrainBatch;
 
       if (batch.commands.length > 0) {
-        // Bounded parallel scope (max 8 concurrent disjoint short actions; never awaits provider completion!)
-        await niwa.parallel(
-          batch.commands.map((cmd) => async () => {
-            const baseKey = `cmd-${cmd.id}-f${cmd.fence}`;
-            let unboundSession: string | undefined;
-            let alreadyAcked = false;
-            try {
-              let result: Record<string, unknown> = {};
+        const executeCommand = async (cmd: DrainedCommand): Promise<{ session?: string; operation?: string }> => {
+          const baseKey = `cmd-${cmd.id}-f${cmd.fence}`;
+          let unboundSession: string | undefined;
+          let alreadyAcked = false;
+          let provisionMeta: { session?: string; operation?: string } = {};
+          try {
+            let result: Record<string, unknown> = {};
+            const kind = asSwarmCommandKind(cmd.kind);
 
-              if (cmd.kind === "provision") {
+            switch (kind) {
+              case "provision": {
                 const p = cmd.payload as {
                   memberName: string;
                   role: string;
@@ -287,6 +319,9 @@ export default workflow(
                   oldSessionReason?: string;
                   recovered?: boolean;
                   bundleRef?: string | null;
+                  forkedSession?: string;
+                  forkedMark?: string;
+                  forkedRef?: string;
                   cwd?: string;
                   visibleActions?: string[];
                   holder?: string;
@@ -328,37 +363,47 @@ export default workflow(
                   }
                 }
 
-                // Idle-open persistent isolated session (prompt: "", context: "isolated", persistent: true)
-                // `session.start` forbids combining `profile` with `model`, `effort`, or harness option
-                // blocks; use `profile` only when the catalog specifies one without explicit effort or
-                // harness options.
-                // Boxed Swarm sessions default to `mode: "full"` when supported by the harness while
-                // keeping the host OS sandbox strictly active (never disabling `box`).
-                const hasOptions = p.model.options !== undefined && Object.keys(p.model.options).length > 0;
-                const useProfile = p.model.sessionProfile !== undefined && p.model.effort === undefined && !hasOptions;
-                const mode = await resolveStartMode(p.model, `${baseKey}-mode`);
-                const started = (await niwa.call(
-                  "session.start",
-                  {
-                    // Harness-kind option blocks come first so they can never override core fields.
-                    ...(p.model.options ?? {}),
-                    ...(useProfile
-                      ? { profile: p.model.sessionProfile }
-                      : {
-                          harness: p.model.harness,
-                          ...(p.model.model === "default" ? {} : { model: p.model.model }),
-                          ...(p.model.effort ? { effort: p.model.effort } : {}),
-                        }),
-                    ...(mode ? { mode } : {}),
-                    prompt: "",
-                    context: "isolated",
-                    persistent: true,
-                    ...(cwd ? { cwd } : {}),
-                    ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
-                    operation: p.startKey,
-                  },
-                  { key: `${baseKey}-start` },
-                )) as { session: string; ref?: string; mark?: string };
+                // Prefer natively forked session when host already produced one; otherwise open a fresh isolated session.
+                let started: { session: string; ref?: string; mark?: string };
+                if (typeof p.forkedSession === "string" && p.forkedSession.length > 0) {
+                  started = {
+                    session: p.forkedSession,
+                    ...(p.forkedRef ? { ref: p.forkedRef } : {}),
+                    ...(p.forkedMark ? { mark: p.forkedMark } : {}),
+                  };
+                } else {
+                  // Idle-open persistent isolated session (prompt: "", context: "isolated", persistent: true)
+                  // `session.start` forbids combining `profile` with `model`, `effort`, or harness option
+                  // blocks; use `profile` only when the catalog specifies one without explicit effort or
+                  // harness options.
+                  // Boxed Swarm sessions default to `mode: "full"` when supported by the harness while
+                  // keeping the host OS sandbox strictly active (never disabling `box`).
+                  const hasOptions = p.model.options !== undefined && Object.keys(p.model.options).length > 0;
+                  const useProfile = p.model.sessionProfile !== undefined && p.model.effort === undefined && !hasOptions;
+                  const mode = await resolveStartMode(p.model, `${baseKey}-mode`);
+                  started = (await niwa.call(
+                    "session.start",
+                    {
+                      // Harness-kind option blocks come first so they can never override core fields.
+                      ...(p.model.options ?? {}),
+                      ...(useProfile
+                        ? { profile: p.model.sessionProfile }
+                        : {
+                            harness: p.model.harness,
+                            ...(p.model.model === "default" ? {} : { model: p.model.model }),
+                            ...(p.model.effort ? { effort: p.model.effort } : {}),
+                          }),
+                      ...(mode ? { mode } : {}),
+                      prompt: "",
+                      context: "isolated",
+                      persistent: true,
+                      ...(cwd ? { cwd } : {}),
+                      ...(p.visibleActions ? { visible: { actions: p.visibleActions } } : {}),
+                      operation: p.startKey,
+                    },
+                    { key: `${baseKey}-start` },
+                  )) as { session: string; ref?: string; mark?: string };
+                }
 
                 // No model turn can race ahead of the session principal and generation binding.
                 unboundSession = started.session;
@@ -393,6 +438,7 @@ export default workflow(
                   { key: `${baseKey}-submit` },
                 )) as { handle: { session: string; operation: string; turn?: number } };
 
+                provisionMeta = { session: started.session, operation: submitted.handle.operation };
                 result = {
                   session: started.session,
                   ...(started.ref ? { ref: started.ref } : {}),
@@ -400,7 +446,10 @@ export default workflow(
                   ...(treeId ? { treeId, cwd } : {}),
                   handle: submitted.handle,
                 };
-              } else if (cmd.kind === "wake" || cmd.kind === "steer") {
+                break;
+              }
+              case "wake":
+              case "steer": {
                 const p = cmd.payload as {
                   session?: string;
                   message?: string;
@@ -425,13 +474,17 @@ export default workflow(
                   )) as { handle: { session: string; operation: string; turn?: number } };
                   result = { handle: submitted.handle };
                 }
-              } else if (cmd.kind === "interrupt") {
+                break;
+              }
+              case "interrupt": {
                 const p = cmd.payload as { session?: string };
                 if (p.session !== undefined) {
                   await niwa.call("session.interrupt", { session: p.session }, { key: `${baseKey}-int` });
                   result = { interrupted: true };
                 }
-              } else if (cmd.kind === "kill") {
+                break;
+              }
+              case "kill": {
                 const p = cmd.payload as { session?: string; reason?: string };
                 if (p.session !== undefined) {
                   await niwa.call(
@@ -441,7 +494,9 @@ export default workflow(
                   );
                 }
                 result = { killed: true };
-              } else if (cmd.kind === "decision") {
+                break;
+              }
+              case "decision": {
                 const p = cmd.payload as {
                   decisionId: string;
                   question: string;
@@ -464,7 +519,9 @@ export default workflow(
                   { key: `${baseKey}-req` },
                 )) as { id: string };
                 result = { request: created.id };
-              } else if (cmd.kind === "switch-model") {
+                break;
+              }
+              case "switch-model": {
                 const p = cmd.payload as {
                   memberName?: string;
                   toGen?: number;
@@ -553,34 +610,59 @@ export default workflow(
                     // Best-effort warm-context delivery must not fail an already-committed generation switch.
                   }
                 }
+                break;
               }
-
-              if (!alreadyAcked) {
-                await niwa.call(
-                  "swarm.ack",
-                  {
-                    mission,
-                    epoch,
-                    id: cmd.id,
-                    fence: cmd.fence,
-                    status: "acknowledged",
-                    result,
-                  },
-                  { key: `${baseKey}-ack` },
-                );
-              }
-            } catch (err) {
-              if (alreadyAcked) return;
-              let message = err instanceof Error ? err.message : String(err);
-              if (unboundSession) {
-                try {
-                  await niwa.call("session.end", {
-                    session: unboundSession, reason: "Swarm provision binding failed",
-                  }, { key: `${baseKey}-end-unbound` });
-                } catch (cleanupError) {
-                  message += `; closing ${unboundSession} failed: ${String(cleanupError)}`;
+              case "land": {
+                const p = cmd.payload as {
+                  workspace?: string;
+                  base?: string;
+                  digest?: string;
+                  approval?: string;
+                  executedByHost?: boolean;
+                  landedRef?: string;
+                  mode?: string;
+                  applied?: boolean;
+                  fromSha?: string;
+                  toSha?: string;
+                  files?: string[];
+                  patchId?: string | null;
+                  waivedRebase?: boolean;
+                };
+                if (p.executedByHost !== true || typeof p.landedRef !== "string" || p.landedRef.length === 0) {
+                  throw new Error("land command missing verified host landing receipt");
                 }
+                result = {
+                  landed: true,
+                  workspace: p.workspace ?? null,
+                  base: p.base ?? null,
+                  mode: p.mode ?? null,
+                  applied: p.applied === true,
+                  fromSha: p.fromSha ?? null,
+                  toSha: p.toSha ?? null,
+                  files: Array.isArray(p.files) ? p.files : [],
+                  patchId: p.patchId ?? null,
+                  waivedRebase: p.waivedRebase === true,
+                  landedRef: p.landedRef,
+                };
+                break;
               }
+              case "pause":
+              case "resume":
+              case "cancel":
+              case "cleanup":
+              case "build":
+              case "finish": {
+                // Host-executed synchronous control actions; acknowledge explicitly so no command is dropped.
+                result = { handledBy: "host", kind };
+                break;
+              }
+              default: {
+                const _exhaustive: never = kind;
+                throw new Error(`Unhandled Swarm command kind: ${String(_exhaustive)}`);
+              }
+            }
+
+            if (!alreadyAcked) {
               await niwa.call(
                 "swarm.ack",
                 {
@@ -588,15 +670,110 @@ export default workflow(
                   epoch,
                   id: cmd.id,
                   fence: cmd.fence,
-                  status: "failed",
-                  error: message.slice(0, 900),
+                  status: "acknowledged",
+                  result,
                 },
-                { key: `${baseKey}-ack-err` },
+                { key: `${baseKey}-ack` },
               );
             }
-          }),
-          { concurrency: 8 },
-        );
+          } catch (err) {
+            if (alreadyAcked) return provisionMeta;
+            let message = err instanceof Error ? err.message : String(err);
+            if (unboundSession) {
+              try {
+                await niwa.call("session.end", {
+                  session: unboundSession, reason: "Swarm provision binding failed",
+                }, { key: `${baseKey}-end-unbound` });
+              } catch (cleanupError) {
+                message += `; closing ${unboundSession} failed: ${String(cleanupError)}`;
+              }
+            }
+            await niwa.call(
+              "swarm.ack",
+              {
+                mission,
+                epoch,
+                id: cmd.id,
+                fence: cmd.fence,
+                status: "failed",
+                error: message.slice(0, 900),
+              },
+              { key: `${baseKey}-ack-err` },
+            );
+          }
+          return provisionMeta;
+        };
+
+        // PrefixCacheGate: group sibling `provision` commands by harness/model so one leader pays
+        // TTFT (capped at 15s) before followers dispatch in parallel. Different groups run concurrently.
+        const ungrouped: DrainedCommand[] = [];
+        const siblingGroups = new Map<string, DrainedCommand[]>();
+        for (const cmd of batch.commands) {
+          if (cmd.kind === "provision") {
+            const m = (cmd.payload as { model?: ModelSpecPayload }).model;
+            if (m && typeof m.harness === "string" && typeof m.model === "string") {
+              const gKey = `${m.harness}/${m.model}`;
+              const list = siblingGroups.get(gKey);
+              if (list) list.push(cmd);
+              else siblingGroups.set(gKey, [cmd]);
+              continue;
+            }
+          }
+          ungrouped.push(cmd);
+        }
+
+        const tasks: Array<() => Promise<void>> = ungrouped.map((cmd) => async () => {
+          await executeCommand(cmd);
+        });
+        for (const [, siblings] of siblingGroups) {
+          if (siblings.length <= 1) {
+            const solo = siblings[0]!;
+            tasks.push(async () => {
+              await executeCommand(solo);
+            });
+            continue;
+          }
+          tasks.push(async () => {
+            const [leader, ...followers] = siblings;
+            const leaderMeta = await executeCommand(leader!);
+            if (leaderMeta.session && typeof batch.asOf === "number") {
+              try {
+                await niwa.wait.any(`pcgate-${leader!.id}-f${leader!.fence}`, [
+                  {
+                    kind: "event",
+                    type: "session.activity",
+                    filter: { session: leaderMeta.session },
+                    after: batch.journalSeq,
+                    tag: "ttft",
+                  },
+                  {
+                    kind: "event",
+                    type: "session.turn.settled",
+                    filter: { session: leaderMeta.session },
+                    after: batch.journalSeq,
+                    tag: "settled",
+                  },
+                  {
+                    kind: "timer",
+                    at: batch.asOf + PREFIX_CACHE_GATE_TIMEOUT_MS,
+                    tag: "cap",
+                  },
+                ]);
+              } catch {
+                // Fail open so sibling followers always dispatch even if gate wait errors.
+              }
+            }
+            await niwa.parallel(
+              followers.map((f) => async () => {
+                await executeCommand(f);
+              }),
+              { concurrency: 8 },
+            );
+          });
+        }
+
+        // Bounded parallel scope (max 8 concurrent disjoint short actions; never awaits provider completion!)
+        await niwa.parallel(tasks, { concurrency: 8 });
       }
 
       if (batch.terminal && batch.commands.length === 0) {

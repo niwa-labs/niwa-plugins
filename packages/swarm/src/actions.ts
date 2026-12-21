@@ -26,6 +26,7 @@ import {
   MetricsSnapshotSchema,
   MissionIdSchema,
   MissionBudgetSchema,
+  MissionKindSchema,
   MissionRowSchema,
   MissionStateSchema,
   ModelSpecSchema,
@@ -103,6 +104,7 @@ export const swarmLaunch = actionRef("swarm.launch", {
       goalRef: z.string().min(1).max(256).optional(),
       policyRev: z.number().int().positive().optional(),
       budget: MissionBudgetSchema.optional(),
+      missionKind: MissionKindSchema.optional(),
       cleanup: WorktreeCleanupPolicy.optional(),
       /** Trusted host-only binding to an admitted dev/start workflow run. */
       devStartRun: z.string().min(1).max(128).optional(),
@@ -891,6 +893,7 @@ export const swarmDrain = actionRef("swarm.drain", {
     summaryRef: z.string().min(1).max(256).nullable().optional(),
     rotate: z.boolean(),
     more: z.boolean(),
+    asOf: z.number().int().nonnegative().optional(),
     nextDue: z.number().int().nonnegative().nullable().optional(),
     requests: z.array(z.string()),
   }),

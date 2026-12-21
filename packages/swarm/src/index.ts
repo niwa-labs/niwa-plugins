@@ -95,20 +95,25 @@ import {
   RETRIEVAL_POINTERS,
   SUPERVISOR_ROTATE_COMMANDS,
   SWARM_BUILTIN_WORKFLOW_NAME,
+  SWARM_COMMAND_KINDS,
   SwarmDeniedError,
   SwarmDomainError,
   TERMINAL_MISSION_STATES,
+  assertNever,
 } from "./contracts.ts";
 import type {
   CatalogModel,
   CommandState,
+  EvidenceEntry,
   Goal,
   GoalInput,
   MissionBudget,
+  MissionKind,
   MissionState,
   ModelSpec,
   PresetView,
   RootPin,
+  SwarmCommandKind,
   WorkspaceMode,
 } from "./contracts.ts";
 import {
@@ -139,6 +144,24 @@ import {
 import { canonicalDigest, grantExternalAccess, revokeExternalAccess } from "./external.ts";
 import { ExternalWaitTracker, executeExternalWait } from "./external-wait.ts";
 import { applyPlanPatchInTx, checkFinishGates, getPlanView, reportWorkInTx } from "./graph.ts";
+import {
+  computeGitPatchId,
+  executeRealGitLand,
+  findRunningJobsInTx,
+  findRunningSubagentsInJournal,
+  findUnreadNonChannelMentionsInTx,
+  isGitWorktree,
+  listGitDiffPaths,
+  verifyCleanRebaseWaiver,
+  verifyGitScope,
+} from "./landing.ts";
+import {
+  PREFIX_CACHE_GATE_TIMEOUT_MS,
+  PrefixCacheGate,
+  partitionSiblingProvisionBatches,
+  prefixCacheGroupKey,
+  tryNativeSessionForkOrFallback,
+} from "./prefix-cache.ts";
 import { computeMetricsSnapshot } from "./metrics.ts";
 import { callerRun, checkDevStartMission, checkDevStartRoot, devStartActor, supervisorCanBind } from "./launch-policy.ts";
 import type { DevStartPolicy } from "./launch-policy.ts";
@@ -183,6 +206,7 @@ import {
   addMembersInTx,
   commitGenerationSwitchInTx,
   filterCatalogByBudget,
+  missionKindOf,
   modelAllowedByPolicy,
   finalizeKillInTx,
   requestKillInTx,
@@ -234,7 +258,40 @@ export { executeRestrictedEdit, EMPTY_FILE_DIGEST } from "./edit-broker.ts";
 export { hasCycle } from "./graph.ts";
 export { runMissionCleanup } from "./cleanup.ts";
 export type { CleanupResult } from "./cleanup.ts";
-export { missionCleanupPolicy } from "./roster.ts";
+export { missionCleanupPolicy, missionKindOf } from "./roster.ts";
+export { SWARM_COMMAND_KINDS, assertNever } from "./contracts.ts";
+export type { MissionKind, SwarmCommandKind } from "./contracts.ts";
+export {
+  computeGitPatchId,
+  executeRealGitLand,
+  findRunningJobsInTx,
+  findRunningSubagentsInJournal,
+  findUnreadNonChannelMentionsInTx,
+  isGitWorktree,
+  listGitDiffPaths,
+  verifyCleanRebaseWaiver,
+  verifyGitScope,
+} from "./landing.ts";
+export type {
+  CleanRebaseWaiverResult,
+  ExecuteLandParams,
+  ExecuteLandResult,
+  GitScopeCheckResult,
+} from "./landing.ts";
+export {
+  PREFIX_CACHE_GATE_TIMEOUT_MS,
+  PrefixCacheGate,
+  partitionSiblingProvisionBatches,
+  prefixCacheGroupKey,
+  tryNativeSessionForkOrFallback,
+} from "./prefix-cache.ts";
+export type {
+  ForkAttemptResult,
+  NativeForkSuccess,
+  PrefixCacheBatchResult,
+  PrefixCacheGateOptions,
+  WarmBundleForkFallback,
+} from "./prefix-cache.ts";
 export { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
 export { createSwarmSurface, swarmDecisionKey, swarmUiModule } from "./surface.ts";
 export {
@@ -738,6 +795,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               goalRef: input.goalRef ?? null,
               policyRev: input.policyRev ?? null,
               budget: input.budget ?? null,
+              ...(input.missionKind === undefined ? {} : { missionKind: input.missionKind }),
               cleanup: input.cleanup ?? null,
             });
 
@@ -833,6 +891,11 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               ...basePolicy,
               coordinatorModel,
               cleanup: input.cleanup ?? basePolicy.cleanup ?? "on-land",
+              ...(input.missionKind !== undefined
+                ? { missionKind: input.missionKind }
+                : basePolicy.missionKind !== undefined
+                  ? { missionKind: basePolicy.missionKind }
+                  : {}),
               ...(budget === undefined
                 ? {}
                 : {
@@ -2102,6 +2165,56 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "add", { mission: input.mission });
             const catalog = await loadCatalog(ctx);
+            let nativeFork: { session: string; mark?: string; ref?: string } | undefined;
+            if (input.fork !== undefined) {
+              const source = db.client
+                .select()
+                .from(swarmMembersTable)
+                .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, input.fork)))
+                .get();
+              const sourceGen =
+                source === undefined
+                  ? undefined
+                  : db.client
+                      .select({ session: swarmGenerationsTable.session })
+                      .from(swarmGenerationsTable)
+                      .where(
+                        and(
+                          eq(swarmGenerationsTable.m, missionId),
+                          eq(swarmGenerationsTable.member, source.id),
+                          eq(swarmGenerationsTable.gen, source.gen),
+                          eq(swarmGenerationsTable.isCurrent, 1),
+                        ),
+                      )
+                      .get();
+              const sourceSettled =
+                source !== undefined &&
+                source.state !== "working" &&
+                source.state !== "queued" &&
+                source.state !== "operation-wait" &&
+                source.state !== "switching";
+              const forkMeta = api.actionMeta("session.fork");
+              const forkAttempt = await tryNativeSessionForkOrFallback({
+                sourceSession: sourceGen?.session ?? null,
+                sourceSettled,
+                hasNativeForkAction: forkMeta !== undefined,
+                callNativeFork:
+                  forkMeta === undefined
+                    ? undefined
+                    : async (srcSession) =>
+                        (await api.call("session.fork" as never, { session: srcSession } as never)) as
+                          | { session?: string; mark?: string; ref?: string }
+                          | undefined,
+                buildFallbackBundle: () => "",
+              });
+              if (forkAttempt.mode === "native") {
+                nativeFork = {
+                  session: forkAttempt.session,
+                  ...(forkAttempt.mark ? { mark: forkAttempt.mark } : {}),
+                  ...(forkAttempt.ref ? { ref: forkAttempt.ref } : {}),
+                };
+              }
+            }
             return db.transaction((tx) =>
               addMembersInTx({
                 tx,
@@ -2117,6 +2230,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 workspace: input.workspace,
                 cohort: input.cohort,
                 fork: input.fork,
+                ...(nativeFork ? { nativeFork } : {}),
                 channels: input.channels,
                 ownedPaths: input.ownedPaths,
                 n: input.n,
@@ -2361,6 +2475,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 baseRev: input.baseRev,
                 ops: input.ops,
                 reason: input.reason,
+                journal: api.journal?.(),
                 now: now(),
               });
               emitMissionRollupInTx({ tx, db, missionId, actorId: actor.principalId, now: now() });
@@ -2390,6 +2505,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 note: input.note,
                 reviewer: input.reviewer,
                 creditedRounds: input.creditedRounds,
+                journal: api.journal?.(),
                 now: now(),
               });
               return { mission: missionId, ...res };
@@ -2965,6 +3081,15 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "land", { mission: input.mission });
             return db.transaction((tx) => {
+              const mission = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get();
+              if (mission === undefined) {
+                throw new SwarmDeniedError("mission-not-found", "Access denied");
+              }
+              const kind = missionKindOf(mission);
               const ws = tx
                 .select()
                 .from(swarmWorkspacesTable)
@@ -2984,6 +3109,115 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   message: `Workspace base is "${ws.base}", expected "${input.base}"`,
                 });
               }
+
+              // Idempotency check BEFORE running any git mutations so duplicate keys return original command cleanly.
+              const existing = tx
+                .select()
+                .from(swarmCommandsTable)
+                .where(
+                  and(
+                    eq(swarmCommandsTable.m, missionId),
+                    eq(swarmCommandsTable.actor, actor.principalId),
+                    eq(swarmCommandsTable.key, input.key),
+                  ),
+                )
+                .get();
+              if (existing !== undefined) {
+                const dupCmd = enqueueCommandInTx({
+                  tx,
+                  artifacts,
+                  missionId,
+                  actor,
+                  key: input.key,
+                  expectedRev: input.expectedRev,
+                  kind: "land",
+                  payload: JSON.parse(existing.payloadJson) as Record<string, unknown>,
+                  now: now(),
+                  sections: ["overview"],
+                  entityIds: [`workspace:${input.workspace}`],
+                });
+                return { mission: dupCmd.mission, command: dupCmd.command, state: dupCmd.state, rev: dupCmd.rev };
+              }
+
+              // Enforce expectedRev CAS before executing real git landing.
+              if (mission.rev !== input.expectedRev) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "revision-mismatch",
+                  message: `Control revision mismatch: expected ${input.expectedRev}, current is ${mission.rev}`,
+                  currentRev: mission.rev,
+                });
+              }
+
+              // Gather workspace owners' ownedPaths, active node paths, and recorded evidence (for chained patch-id waivers).
+              const wsMembers = tx
+                .select()
+                .from(swarmMembersTable)
+                .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.workspace, input.workspace)))
+                .all();
+              const ownedPaths: string[] = [];
+              const wsMemberNames = new Set(wsMembers.map((m) => m.name));
+              for (const m of wsMembers) {
+                try {
+                  const pol = JSON.parse(m.policy) as { ownedPaths?: unknown };
+                  if (Array.isArray(pol.ownedPaths)) {
+                    for (const p of pol.ownedPaths) {
+                      if (typeof p === "string") ownedPaths.push(p);
+                    }
+                  }
+                } catch {
+                  // Ignore malformed legacy policy
+                }
+              }
+              const missionNodes = tx
+                .select()
+                .from(swarmNodesTable)
+                .where(eq(swarmNodesTable.m, missionId))
+                .all()
+                .filter((n) => n.kind !== "coordination" && n.state !== "superseded" && n.state !== "dropped");
+              const relevantNodes =
+                wsMemberNames.size > 0
+                  ? missionNodes.filter((n) => n.owner !== null && wsMemberNames.has(n.owner))
+                  : missionNodes;
+              const nodePaths = [
+                ...new Set(relevantNodes.flatMap((n) => JSON.parse(n.paths) as string[])),
+              ];
+              const collectedEvidence = relevantNodes.flatMap(
+                (n) => JSON.parse(n.evidence) as EvidenceEntry[],
+              );
+
+              // Block landing while any job for this workspace/mission is still running.
+              const runningJobs = findRunningJobsInTx(tx, missionId);
+              if (runningJobs.length > 0) {
+                throw new SwarmDomainError({
+                  status: "blocked",
+                  code: "running-jobs-block-land",
+                  message: `Cannot land workspace "${input.workspace}" while job(s) are running: ${runningJobs.join(", ")}`,
+                  evidenceRefs: runningJobs,
+                });
+              }
+
+              const rootWs = tx
+                .select()
+                .from(swarmWorkspacesTable)
+                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, "ws_root")))
+                .get();
+              const repoPath = rootWs?.pathRef ?? ws.pathRef;
+
+              // Execute REAL git land (ff-only if base unchanged, 3-way ONLY if strictly path-disjoint base delta; fail closed).
+              const landResult = executeRealGitLand({
+                repoPath,
+                worktreePath: ws.pathRef,
+                baseRef: ws.base,
+                expectedBase: input.base,
+                expectedDigest: input.digest,
+                evidence: collectedEvidence,
+                ownedPaths,
+                nodePaths,
+                missionKind: kind,
+              });
+
+              const at = now();
               const cmd = enqueueCommandInTx({
                 tx,
                 artifacts,
@@ -2997,16 +3231,54 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                   base: input.base,
                   digest: input.digest,
                   approval: input.approval,
+                  executedByHost: true,
+                  landedRef: input.approval,
+                  mode: landResult.mode,
+                  applied: landResult.applied,
+                  fromSha: landResult.fromSha,
+                  toSha: landResult.toSha,
+                  sourceSha: landResult.sourceSha,
+                  files: landResult.files,
+                  baseDeltaFiles: landResult.baseDeltaFiles,
+                  patchId: landResult.patchId,
+                  waivedRebase: landResult.waivedRebase,
                 },
-                now: now(),
+                now: at,
                 sections: ["overview"],
                 entityIds: [`workspace:${input.workspace}`],
               });
+
               if (!cmd.duplicate) {
                 tx.update(swarmWorkspacesTable)
-                  .set({ state: "landed", landedRef: input.approval })
+                  .set({ state: "landed", landedRef: landResult.toSha })
                   .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, input.workspace)))
                   .run();
+                emitSwarmRecord(
+                  tx,
+                  SwarmWorkspaceChanged,
+                  {
+                    v: 1,
+                    mission: missionId,
+                    rev: cmd.rev,
+                    at,
+                    actorId: actor.principalId,
+                    epoch: mission.epoch,
+                    workspace: input.workspace,
+                    mode: ws.mode as WorkspaceMode,
+                    state: "landed",
+                    ...(ws.treeId ? { treeId: ws.treeId } : {}),
+                  },
+                  {
+                    mission: missionId,
+                    rev: cmd.rev,
+                    at,
+                    actorId: actor.principalId,
+                    epoch: mission.epoch,
+                    sections: ["overview", "plan"],
+                    entityIds: [`workspace:${input.workspace}`],
+                    actionable: false,
+                  },
+                );
               }
               return { mission: cmd.mission, command: cmd.command, state: cmd.state, rev: cmd.rev };
             });
@@ -3323,6 +3595,7 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 summaryRef: refreshed.summaryRef,
                 rotate,
                 more,
+                asOf: at,
                 nextDue: refreshed.nextTick,
                 requests: openReqs,
               };

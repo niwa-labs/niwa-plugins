@@ -19,6 +19,7 @@ import type {
   MemberState,
   MemberView,
   MissionBudget,
+  MissionKind,
   MissionState,
   ModelSpec,
   RootPin,
@@ -62,8 +63,22 @@ export interface MissionPolicy {
   readonly allowedModels?: readonly string[];
   readonly buildProfileId?: string | null;
   readonly budget?: MissionBudget;
+  readonly missionKind?: MissionKind;
   readonly cleanup?: WorktreeCleanupPolicy;
   readonly coordinatorModel: ModelSpec;
+}
+
+/** Mission kind persisted on the mission policy (`"build" | "survey" | "artifact"`), defaulting to `"build"`. */
+export function missionKindOf(
+  mission: Pick<typeof swarmMissionsTable.$inferSelect, "policy">,
+): MissionKind {
+  try {
+    const k = (JSON.parse(mission.policy) as { missionKind?: unknown }).missionKind;
+    if (k === "build" || k === "survey" || k === "artifact") return k;
+  } catch {
+    // Fallback to default build mission on malformed/legacy JSON
+  }
+  return "build";
 }
 
 /** Cleanup policy persisted on the mission policy (`"on-land" | "always" | "keep"`), defaulting to `"on-land"`. */
@@ -216,6 +231,11 @@ export function addMembersInTx(params: {
   workspace?: WorkspaceMode;
   cohort?: string;
   fork?: string;
+  nativeFork?: {
+    readonly session: string;
+    readonly mark?: string;
+    readonly ref?: string;
+  };
   channels?: readonly string[];
   ownedPaths?: readonly string[];
   n?: number;
@@ -409,6 +429,7 @@ export function addMembersInTx(params: {
 
   // Validate fork source if requested (Section 3.5 step 4)
   let forkBundleRef: string | null = null;
+  let nativeForkResult: { session: string; mark?: string; ref?: string } | null = null;
   if (params.fork !== undefined) {
     const source = membersByName.get(params.fork);
     if (source === undefined) {
@@ -440,17 +461,21 @@ export function addMembersInTx(params: {
         currentRev: mission.rev,
       });
     }
-    const bundle = buildSanitizedHandoffBundleInTx({
-      tx,
-      artifacts,
-      missionId,
-      member: source,
-      ownerPrincipal: actor.principalId,
-      rootId: mission.rootId,
-      now,
-      forFork: true,
-    });
-    forkBundleRef = bundle.ref;
+    if (params.nativeFork) {
+      nativeForkResult = params.nativeFork;
+    } else {
+      const bundle = buildSanitizedHandoffBundleInTx({
+        tx,
+        artifacts,
+        missionId,
+        member: source,
+        ownerPrincipal: actor.principalId,
+        rootId: mission.rootId,
+        now,
+        forFork: true,
+      });
+      forkBundleRef = bundle.ref;
+    }
   }
 
   // Resolve workspace layout
@@ -628,7 +653,7 @@ export function addMembersInTx(params: {
         mark: null,
         model: JSON.stringify(approvedModel),
         status: "reserved",
-        handoffMode: forkBundleRef !== null ? "replayed" : null,
+        handoffMode: nativeForkResult !== null ? "native" : forkBundleRef !== null ? "replayed" : null,
         bundleRef: forkBundleRef,
         previous: null,
         launched: null,
@@ -747,6 +772,13 @@ export function addMembersInTx(params: {
         briefText: target.briefText,
         startKey,
         bundleRef: forkBundleRef,
+        ...(nativeForkResult !== null
+          ? {
+              forkedSession: nativeForkResult.session,
+              ...(nativeForkResult.mark ? { forkedMark: nativeForkResult.mark } : {}),
+              ...(nativeForkResult.ref ? { forkedRef: nativeForkResult.ref } : {}),
+            }
+          : {}),
       },
       now,
       sections: ["roster", "overview"],

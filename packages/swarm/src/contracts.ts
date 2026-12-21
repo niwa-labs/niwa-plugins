@@ -122,6 +122,33 @@ export const CommandStateSchema = z.enum([
 ]);
 export type CommandState = z.infer<typeof CommandStateSchema>;
 
+export const SWARM_COMMAND_KINDS = [
+  "provision",
+  "wake",
+  "steer",
+  "interrupt",
+  "kill",
+  "decision",
+  "switch-model",
+  "land",
+  "pause",
+  "resume",
+  "cancel",
+  "cleanup",
+  "build",
+  "finish",
+] as const;
+export const SwarmCommandKindSchema = z.enum(SWARM_COMMAND_KINDS);
+export type SwarmCommandKind = z.infer<typeof SwarmCommandKindSchema>;
+
+export const MissionKindSchema = z.enum(["build", "survey", "artifact"]);
+export type MissionKind = z.infer<typeof MissionKindSchema>;
+
+/** Exhaustive compile-time and runtime guard for discriminated unions (e.g. `SwarmCommandKind`). */
+export function assertNever(value: never, context = "Unexpected value"): never {
+  throw new Error(`${context}: ${String(value)}`);
+}
+
 export const NodeStateSchema = z.enum([
   "draft",
   "ready",
@@ -401,6 +428,9 @@ export const EvidenceEntrySchema = z.strictObject({
   kind: z.string().min(1).max(64),
   ref: z.string().min(1).max(256),
   digest: z.string().min(1).max(128).optional(),
+  patchId: z.string().min(1).max(128).optional(),
+  fromSha: z.string().min(1).max(128).optional(),
+  toSha: z.string().min(1).max(128).optional(),
   by: z.string().min(1).max(128).optional(),
   note: z.string().max(1000).optional(),
   at: z.number().int().nonnegative(),

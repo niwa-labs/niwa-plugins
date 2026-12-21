@@ -10,6 +10,7 @@ import type {
   EdgeView,
   EvidenceEntry,
   Goal,
+  MissionKind,
   NodeKind,
   NodeState,
   NodeView,
@@ -25,10 +26,20 @@ import {
   swarmPhasesTable,
   swarmPlansTable,
   swarmThreadsTable,
+  swarmWorkspacesTable,
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
+import {
+  findRunningJobsInTx,
+  findRunningSubagentsInJournal,
+  findUnreadNonChannelMentionsInTx,
+  isGitWorktree,
+  verifyCleanRebaseWaiver,
+  verifyGitScope,
+} from "./landing.ts";
+import type { CleanRebaseWaiverResult, SubagentJournalLike } from "./landing.ts";
 import { SwarmEvidenceAdded, SwarmNodeChanged, SwarmPlanChanged } from "./records.ts";
-import { DEFAULT_MISSION_POLICY } from "./roster.ts";
+import { DEFAULT_MISSION_POLICY, missionKindOf } from "./roster.ts";
 import type { MissionPolicy } from "./roster.ts";
 import { normalizeOwnedPath } from "./workspace.ts";
 
@@ -98,7 +109,75 @@ function generationVendor(
   return { found: true, vendor: spec.vendor?.trim().toLowerCase(), model: spec.model ?? "unknown" };
 }
 
-/** Validate independent review gate: writer != reviewer, matching candidate & reviewed digests, optional distinct model families. */
+function resolveWorkspaceGitContextInTx(
+  tx: SwarmTx,
+  missionId: string,
+  memberName: string | null,
+): { ownedPaths: string[]; workspacePath: string | null; baseRef: string | null; isGit: boolean } {
+  let ownedPaths: string[] = [];
+  let workspaceId = "ws_root";
+  if (memberName !== null) {
+    const memberRow = tx
+      .select()
+      .from(swarmMembersTable)
+      .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, memberName)))
+      .get();
+    if (memberRow !== undefined) {
+      workspaceId = memberRow.workspace;
+      try {
+        const pol = JSON.parse(memberRow.policy) as { ownedPaths?: unknown };
+        if (Array.isArray(pol.ownedPaths)) {
+          ownedPaths = pol.ownedPaths.filter((p): p is string => typeof p === "string");
+        }
+      } catch {
+        // Ignore malformed legacy policy
+      }
+    }
+  }
+  const ws = tx
+    .select()
+    .from(swarmWorkspacesTable)
+    .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, workspaceId)))
+    .get();
+  if (ws === undefined) {
+    return { ownedPaths, workspacePath: null, baseRef: null, isGit: false };
+  }
+  const isGit = isGitWorktree(ws.pathRef);
+  return {
+    ownedPaths,
+    workspacePath: ws.pathRef,
+    baseRef: ws.base,
+    isGit,
+  };
+}
+
+function getReviewerSessionInTx(
+  tx: SwarmTx,
+  missionId: string,
+  reviewer: AuthenticatedReviewer,
+): string | null {
+  if (reviewer.generation === null) return null;
+  const memberRow = tx
+    .select({ id: swarmMembersTable.id })
+    .from(swarmMembersTable)
+    .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, reviewer.name)))
+    .get();
+  if (memberRow === undefined) return null;
+  const genRow = tx
+    .select({ session: swarmGenerationsTable.session })
+    .from(swarmGenerationsTable)
+    .where(
+      and(
+        eq(swarmGenerationsTable.m, missionId),
+        eq(swarmGenerationsTable.member, memberRow.id),
+        eq(swarmGenerationsTable.gen, reviewer.generation),
+      ),
+    )
+    .get();
+  return genRow?.session ?? null;
+}
+
+/** Validate independent review gate: writer != reviewer, matching candidate & reviewed digests (or chained clean-rebase waiver via matching patch-id), optional distinct model families, and artifact owner-only acceptance. */
 export function assertIndependentReviewGate(params: {
   tx: SwarmTx;
   missionId: string;
@@ -106,20 +185,43 @@ export function assertIndependentReviewGate(params: {
   node: typeof swarmNodesTable.$inferSelect;
   /** Authenticated reviewer (see `authenticatedReviewer`); never a payload-supplied name. */
   reviewer: AuthenticatedReviewer;
+  /** Authenticated actor kind (used for `missionKind === "artifact"` owner-only acceptance). */
+  reviewerActorKind?: SwarmActor["kind"];
+  missionKind?: MissionKind;
   candidateDigest: string;
   reviewedDigest: string;
+  currentPatchId?: string | null;
   evidenceRefs: readonly string[];
-}): void {
+}): CleanRebaseWaiverResult {
   const { tx, missionId, policy, node, candidateDigest, reviewedDigest, evidenceRefs } = params;
   const reviewer = params.reviewer.name;
-  if (candidateDigest !== reviewedDigest) {
-    throw new SwarmDomainError({
-      status: "conflict",
-      code: "review-digest-mismatch",
-      message: `Reviewed digest (${reviewedDigest}) does not match candidate digest (${candidateDigest})`,
-    });
+  const missionKind = params.missionKind ?? policy.missionKind ?? "build";
+  if (
+    missionKind === "artifact" &&
+    params.reviewerActorKind !== undefined &&
+    params.reviewerActorKind !== "owner"
+  ) {
+    throw new SwarmDeniedError(
+      "artifact-owner-acceptance-only",
+      `Artifact mission node "${node.id}" requires explicit owner acceptance`,
+    );
   }
-  if (node.digest !== null && node.digest !== candidateDigest) {
+  const existingEvidence = JSON.parse(node.evidence) as EvidenceEntry[];
+  const waiver = verifyCleanRebaseWaiver({
+    evidence: existingEvidence,
+    candidateDigest,
+    reviewedDigest,
+    nodeDigest: node.digest,
+    currentPatchId: params.currentPatchId,
+  });
+  if (!waiver.matched) {
+    if (candidateDigest !== reviewedDigest) {
+      throw new SwarmDomainError({
+        status: "conflict",
+        code: "review-digest-mismatch",
+        message: `Reviewed digest (${reviewedDigest}) does not match candidate digest (${candidateDigest})`,
+      });
+    }
     throw new SwarmDomainError({
       status: "conflict",
       code: "stale-review-digest",
@@ -167,6 +269,7 @@ export function assertIndependentReviewGate(params: {
       }
     }
   }
+  return waiver;
 }
 
 /**
@@ -182,9 +285,10 @@ export function applyPlanPatchInTx(params: {
   baseRev: number;
   ops: readonly PlanPatchOp[];
   reason: string;
+  journal?: SubagentJournalLike;
   now: number;
 }): { rev: number; planRev: number; changes: string[] } {
-  const { tx, artifacts, missionId, actor, baseRev, ops, reason, now } = params;
+  const { tx, artifacts, missionId, actor, baseRev, ops, reason, journal, now } = params;
   const mission = tx
     .select()
     .from(swarmMissionsTable)
@@ -659,14 +763,60 @@ export function applyPlanPatchInTx(params: {
       case "accept": {
         const node = requireNodeInTx(tx, missionId, op.node, op.expectedRev);
         const reviewer = authenticatedReviewer(actor, op.reviewer);
-        assertIndependentReviewGate({
+        const missionKind = missionKindOf(mission);
+
+        // Block acceptance while reviewer or node has running jobs.
+        const runningJobs = findRunningJobsInTx(tx, missionId, {
+          member: reviewer.name,
+          nodeId: node.id,
+        });
+        if (runningJobs.length > 0) {
+          throw new SwarmDomainError({
+            status: "blocked",
+            code: "reviewer-job-running",
+            message: `Cannot accept node "${node.id}" while job(s) are running: ${runningJobs.join(", ")}`,
+            evidenceRefs: runningJobs,
+          });
+        }
+
+        // Block acceptance while reviewer session has running delegated subagents.
+        const reviewerSession = getReviewerSessionInTx(tx, missionId, reviewer);
+        const runningSubagents = findRunningSubagentsInJournal(journal, reviewerSession);
+        if (runningSubagents.length > 0) {
+          throw new SwarmDomainError({
+            status: "blocked",
+            code: "reviewer-subagent-running",
+            message: `Cannot accept node "${node.id}" while reviewer subagent(s) are running: ${runningSubagents.join(", ")}`,
+            evidenceRefs: runningSubagents,
+          });
+        }
+
+        // Host git diff --name-only scope enforcement & patch-id extraction for clean-rebase waivers.
+        const nodePaths = JSON.parse(node.paths) as string[];
+        const gitCtx = resolveWorkspaceGitContextInTx(tx, missionId, node.owner);
+        let currentPatchId: string | null = null;
+        if (gitCtx.isGit && gitCtx.workspacePath && gitCtx.baseRef) {
+          const scope = verifyGitScope({
+            worktreePath: gitCtx.workspacePath,
+            baseRef: gitCtx.baseRef,
+            ownedPaths: gitCtx.ownedPaths,
+            nodePaths,
+            missionKind,
+          });
+          currentPatchId = scope.patchId;
+        }
+
+        const waiver = assertIndependentReviewGate({
           tx,
           missionId,
           policy,
           node,
           reviewer,
+          reviewerActorKind: actor.kind,
+          missionKind,
           candidateDigest: op.candidateDigest,
           reviewedDigest: op.reviewedDigest,
+          currentPatchId,
           evidenceRefs: op.evidenceRefs,
         });
         const ev = JSON.parse(node.evidence) as EvidenceEntry[];
@@ -675,7 +825,21 @@ export function applyPlanPatchInTx(params: {
             kind: "acceptance",
             ref,
             digest: op.reviewedDigest,
+            ...(waiver.patchId ? { patchId: waiver.patchId } : {}),
             by: reviewer.name,
+            at: now,
+          });
+        }
+        if (waiver.viaWaiver && waiver.patchId && waiver.originSha) {
+          ev.push({
+            kind: "rebase-waiver",
+            ref: `waiver:rebase:${node.id}:${op.reviewedDigest.slice(0, 12)}`,
+            digest: op.reviewedDigest,
+            patchId: waiver.patchId,
+            fromSha: waiver.originSha,
+            toSha: op.reviewedDigest,
+            by: reviewer.name,
+            note: `Chained clean-rebase waiver (depth ${waiver.chainLength})`,
             at: now,
           });
         }
@@ -770,6 +934,7 @@ export function reportWorkInTx(params: {
   note?: string;
   reviewer?: string;
   creditedRounds?: number;
+  journal?: SubagentJournalLike;
   now: number;
 }): { rev: number; planRev: number; node: NodeView } {
   const { tx, missionId, actor, nodeId, state, now } = params;
@@ -785,6 +950,7 @@ export function reportWorkInTx(params: {
     ...DEFAULT_MISSION_POLICY,
     ...(JSON.parse(mission.policy) as Partial<MissionPolicy>),
   };
+  const missionKind = missionKindOf(mission);
 
   // ACL: workers can only report on their own assigned node or review a node they don't own
   if (actor.kind === "member" && actor.role !== "coordinator") {
@@ -798,9 +964,90 @@ export function reportWorkInTx(params: {
 
   // Reviewer identity comes from the authenticated caller only; a payload `reviewer` is never trusted.
   const reviewer = state === "accepted" ? authenticatedReviewer(actor, params.reviewer) : null;
+  const nodePaths = JSON.parse(node.paths) as string[];
+  let currentPatchId: string | null = null;
+  let acceptanceWaiver: CleanRebaseWaiverResult | null = null;
 
-  // Enforce independent review gate on acceptance!
+  // Enforce submit gates: unread non-channel mentions, running jobs, and host git diff scope.
+  if (state === "submitted") {
+    const submitter = actor.kind === "member" ? actor.memberName : node.owner;
+    if (submitter !== null) {
+      const unreadMentions = findUnreadNonChannelMentionsInTx(tx, missionId, submitter);
+      if (unreadMentions.length > 0) {
+        throw new SwarmDomainError({
+          status: "blocked",
+          code: "unread-mentions",
+          message: `Cannot submit node "${nodeId}" with unread non-channel mention(s): ${unreadMentions.map((s) => `#${s}`).join(", ")}`,
+          evidenceRefs: unreadMentions.map((s) => `post:${s}`),
+        });
+      }
+    }
+    const runningJobs = findRunningJobsInTx(tx, missionId, {
+      member: submitter,
+      nodeId,
+    });
+    if (runningJobs.length > 0) {
+      throw new SwarmDomainError({
+        status: "blocked",
+        code: "running-jobs-block-submit",
+        message: `Cannot submit node "${nodeId}" while job(s) are running: ${runningJobs.join(", ")}`,
+        evidenceRefs: runningJobs,
+      });
+    }
+    const gitCtx = resolveWorkspaceGitContextInTx(tx, missionId, submitter);
+    if (gitCtx.isGit && gitCtx.workspacePath && gitCtx.baseRef) {
+      const scope = verifyGitScope({
+        worktreePath: gitCtx.workspacePath,
+        baseRef: gitCtx.baseRef,
+        ownedPaths: gitCtx.ownedPaths,
+        nodePaths,
+        missionKind,
+      });
+      currentPatchId = scope.patchId;
+    }
+  }
+
+  // Enforce independent review gate, running reviewer jobs/subagents, and git diff scope on acceptance!
   if (reviewer !== null) {
+    if (missionKind === "artifact" && actor.kind !== "owner") {
+      throw new SwarmDeniedError(
+        "artifact-owner-acceptance-only",
+        `Artifact mission node "${node.id}" requires explicit owner acceptance`,
+      );
+    }
+    const runningJobs = findRunningJobsInTx(tx, missionId, {
+      member: reviewer.name,
+      nodeId,
+    });
+    if (runningJobs.length > 0) {
+      throw new SwarmDomainError({
+        status: "blocked",
+        code: "reviewer-job-running",
+        message: `Cannot accept node "${nodeId}" while job(s) are running: ${runningJobs.join(", ")}`,
+        evidenceRefs: runningJobs,
+      });
+    }
+    const reviewerSession = getReviewerSessionInTx(tx, missionId, reviewer);
+    const runningSubagents = findRunningSubagentsInJournal(params.journal, reviewerSession);
+    if (runningSubagents.length > 0) {
+      throw new SwarmDomainError({
+        status: "blocked",
+        code: "reviewer-subagent-running",
+        message: `Cannot accept node "${nodeId}" while reviewer subagent(s) are running: ${runningSubagents.join(", ")}`,
+        evidenceRefs: runningSubagents,
+      });
+    }
+    const gitCtx = resolveWorkspaceGitContextInTx(tx, missionId, node.owner);
+    if (gitCtx.isGit && gitCtx.workspacePath && gitCtx.baseRef) {
+      const scope = verifyGitScope({
+        worktreePath: gitCtx.workspacePath,
+        baseRef: gitCtx.baseRef,
+        ownedPaths: gitCtx.ownedPaths,
+        nodePaths,
+        missionKind,
+      });
+      currentPatchId = scope.patchId;
+    }
     const candidateDigest = node.digest ?? params.digest;
     const reviewedDigest = params.digest ?? node.digest;
     if (!candidateDigest || !reviewedDigest) {
@@ -810,26 +1057,55 @@ export function reportWorkInTx(params: {
         message: "Accepting a work node requires a verified candidate and reviewed digest",
       });
     }
-    assertIndependentReviewGate({
+    acceptanceWaiver = assertIndependentReviewGate({
       tx,
       missionId,
       policy,
       node,
       reviewer,
+      reviewerActorKind: actor.kind,
+      missionKind,
       candidateDigest,
       reviewedDigest,
+      currentPatchId,
       evidenceRefs: params.refs ?? (JSON.parse(node.evidence) as EvidenceEntry[]).map((e) => e.ref),
     });
   }
 
   const evidence = JSON.parse(node.evidence) as EvidenceEntry[];
+  const recordPatchId = acceptanceWaiver?.patchId ?? currentPatchId;
   for (const ref of params.refs ?? []) {
     evidence.push({
       kind: state,
       ref,
       ...(params.digest === undefined ? {} : { digest: params.digest }),
+      ...(recordPatchId ? { patchId: recordPatchId } : {}),
       by: actor.badge,
       ...(params.note === undefined ? {} : { note: params.note }),
+      at: now,
+    });
+  }
+  if ((params.refs === undefined || params.refs.length === 0) && state === "submitted" && currentPatchId) {
+    evidence.push({
+      kind: "submitted",
+      ref: `patch:${nodeId}:${currentPatchId.slice(0, 12)}`,
+      ...(params.digest === undefined ? {} : { digest: params.digest }),
+      patchId: currentPatchId,
+      by: actor.badge,
+      at: now,
+    });
+  }
+  if (acceptanceWaiver?.viaWaiver && acceptanceWaiver.patchId && acceptanceWaiver.originSha && reviewer !== null) {
+    const toSha = params.digest ?? node.digest ?? "";
+    evidence.push({
+      kind: "rebase-waiver",
+      ref: `waiver:rebase:${nodeId}:${toSha.slice(0, 12)}`,
+      digest: toSha,
+      patchId: acceptanceWaiver.patchId,
+      fromSha: acceptanceWaiver.originSha,
+      toSha,
+      by: reviewer.name,
+      note: `Chained clean-rebase waiver (depth ${acceptanceWaiver.chainLength})`,
       at: now,
     });
   }
