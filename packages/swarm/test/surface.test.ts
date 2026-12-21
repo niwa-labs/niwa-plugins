@@ -14,6 +14,7 @@ import {
   target,
   type Commit,
   type NiwaClient,
+  type ProgressNode,
   type ReadContext,
   type ReadSnapshot,
   type SliceContext,
@@ -45,6 +46,7 @@ import {
   swarmSegmentsTable,
   swarmTick,
   swarmUiModule,
+  swarmWorkReport,
   computeMetricsSnapshot,
 } from "../src/index.ts";
 import {
@@ -1272,6 +1274,7 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
       const metrics = computeMetricsSnapshot(db, missionId, clock.now());
       expect(metrics.totalWork).toBe(3);
       expect(metrics.criticalSteps).toBe(3);
+      expect(metrics.overheadWork).toBe(20); // coordinator ceiling only; worker pre-binding rounds are not off-plan
       expect(first.item.progress!.totalWork).toBe(3);
       expect(first.item.progress!.criticalSteps).toBe(3);
 
@@ -1299,6 +1302,206 @@ describe("@niwa-labs/swarm surface sources, slices, and trusted UI module", () =
       expect(directApi.toolCalls).toBe(69);
       expect(direct.item.progress!.toolCalls).toBe(189);
       expect(direct.item.progress!.totalWork).toBe(15);
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("surface floors credited rounds once across rejection/fix transfer, excludes ready coordinator overhead, and cleans short badges", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "credit-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const missionId = (
+        await host.call(swarmLaunch, {
+          rootPin: { id: "root_credit", rev: 1 },
+          profile: "standard",
+          goal: { title: "Fix it." },
+          key: "launch-credit",
+        })
+      ).mission;
+      const cleanMission = (
+        await host.call(swarmLaunch, {
+          rootPin: { id: "root_clean", rev: 1 },
+          profile: "standard",
+          goal: { title: "Clean up" },
+          key: "launch-clean",
+        })
+      ).mission;
+      await host.call(swarmAdd, { mission: missionId, key: "c-w", name: "writer-a", brief: "Core work" });
+      await host.call(swarmPlanPatch, {
+        mission: missionId,
+        key: "p-credit",
+        baseRev: 0,
+        reason: "Credit graph",
+        ops: [
+          { op: "phase", id: "build", ordinal: 0, title: "Build" },
+          { op: "thread", id: "t-build", phase: "build", ordinal: 0, title: "Core", goal: "Build core" },
+          { op: "addNode", id: "n-core", thread: "t-build", title: "Core", estimate: 2, owner: "writer-a" },
+          { op: "addNode", id: "n-ready", thread: "t-build", title: "Ready ops", estimate: 1, owner: "coordinator" },
+        ],
+      });
+      const db = host.db as unknown as PluginDb;
+      db.client
+        .update(swarmNodesTable)
+        .set({ state: "running" })
+        .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.id, "n-core")))
+        .run();
+      db.client
+        .update(swarmMembersTable)
+        .set({ state: "working" })
+        .where(and(eq(swarmMembersTable.m, missionId), inArray(swarmMembersTable.name, ["writer-a", "coordinator"])))
+        .run();
+      db.client
+        .insert(swarmSegmentsTable)
+        .values([
+          {
+            m: missionId,
+            id: "seg-credit",
+            node: "__coord:writer-a",
+            op: "op-credit",
+            attempt: 1,
+            member: "writer-a",
+            gen: 1,
+            predecessors: JSON.stringify([]),
+            started: START,
+            ended: null,
+            rounds: 2,
+            calls: 4,
+            turns: 1,
+            coverage: "exact",
+          },
+          {
+            m: missionId,
+            id: "seg-coord-ready",
+            node: "__coord:coordinator",
+            op: "op-coord-ready",
+            attempt: 1,
+            member: "coordinator",
+            gen: 1,
+            predecessors: JSON.stringify([]),
+            started: START,
+            ended: null,
+            rounds: 5,
+            calls: 10,
+            turns: 2,
+            coverage: "exact",
+          },
+        ])
+        .run();
+
+      // Rejection credits n-core with the same 2 rounds the host measured pre-binding.
+      await host.call(swarmWorkReport, {
+        mission: missionId,
+        key: "reject-core",
+        node: "n-core",
+        state: "rejected",
+        creditedRounds: 2,
+        note: "Needs follow-up",
+      });
+      const allNodes = db.client
+        .select()
+        .from(swarmNodesTable)
+        .where(eq(swarmNodesTable.m, missionId))
+        .all();
+      const fixId = allNodes.find((n) => n.id.startsWith("n-core-fix-"))!.id;
+
+      const surface = createSwarmSurface({ db, now: () => clock.now() });
+      const ownerAuth = makeReadContext({ isOwner: true, audience: "owner" });
+      const missionsSlice = surface.slices.find((s) => s.id === "swarm.missions")!;
+      const flatten = (nodes: readonly ProgressNode[]): ProgressNode[] =>
+        nodes.flatMap((node) => [node, ...(node.children === undefined ? [] : flatten(node.children))]);
+      const snapshotAt = async (seq: number) => {
+        const snap = await surface.missionsSource.snapshot("default", { seq, at: clock.now() });
+        const itemFor = (id: string) => {
+          const row = snap.rows.find((r) => r.mission === id)!;
+          return missionsSlice.project(
+            surface.missionsSource.visible(ownerAuth, row)!,
+            makeSliceContext(ownerAuth, clock.now()),
+          )!;
+        };
+        return { item: itemFor(missionId), clean: itemFor(cleanMission) };
+      };
+
+      const rejected = await snapshotAt(40);
+      expect(rejected.item.badge).toBe("Fix it");
+      expect(rejected.clean.badge).toBe("Clean up");
+      const rejectedNodes = flatten(rejected.item.progress!.tree);
+      const rejectedCore = rejectedNodes.find((n) => n.id === "n-core")!;
+      const rejectedFix = rejectedNodes.find((n) => n.id === fixId)!;
+      const readyCoord = rejectedNodes.find((n) => n.id === "n-ready")!;
+      expect(rejectedCore.rounds).toBe(2); // credited floor, not measured + credited (4)
+      expect(rejectedFix.rounds).toBeUndefined(); // pre-rejection work is not double-counted onto fix
+      expect(rejectedFix.toolCalls).toBe(4);
+      expect(readyCoord.rounds).toBeUndefined(); // coordinator overhead does not attach to a merely ready node
+      expect(readyCoord.toolCalls).toBeUndefined();
+      expect(readyCoord.state).toBe("waiting");
+      expect(computeMetricsSnapshot(db, missionId, clock.now()).overheadWork).toBe(5);
+
+      // Coordinator work attaches only once its owned node is actually active.
+      db.client
+        .update(swarmNodesTable)
+        .set({ state: "running" })
+        .where(and(eq(swarmNodesTable.m, missionId), eq(swarmNodesTable.id, "n-ready")))
+        .run();
+      const activeCoord = await snapshotAt(41);
+      const activeReady = flatten(activeCoord.item.progress!.tree).find((n) => n.id === "n-ready")!;
+      expect(activeReady.state).toBe("active");
+      expect(activeReady.rounds).toBe(5);
+      expect(activeReady.toolCalls).toBe(10);
+
+      // New pre-binding fix rounds transfer to the fix node, net of the already-credited rejection work.
+      db.client
+        .insert(swarmSegmentsTable)
+        .values({
+          m: missionId,
+          id: "seg-fix",
+          node: "__coord:writer-a",
+          op: "op-fix",
+          attempt: 1,
+          member: "writer-a",
+          gen: 1,
+          predecessors: JSON.stringify([]),
+          started: START + 100,
+          ended: null,
+          rounds: 3,
+          calls: 6,
+          turns: 1,
+          coverage: "exact",
+        })
+        .run();
+      const fixFallback = await snapshotAt(42);
+      const fixFallbackNodes = flatten(fixFallback.item.progress!.tree);
+      expect(fixFallbackNodes.find((n) => n.id === "n-core")!.rounds).toBe(2);
+      expect(fixFallbackNodes.find((n) => n.id === fixId)!.rounds).toBe(3);
+      expect(fixFallbackNodes.find((n) => n.id === fixId)!.toolCalls).toBe(10);
+
+      // Direct binding takes over cleanly without counting the remaining pre-binding segment twice.
+      db.client
+        .update(swarmSegmentsTable)
+        .set({ node: fixId })
+        .where(and(eq(swarmSegmentsTable.m, missionId), eq(swarmSegmentsTable.id, "seg-fix")))
+        .run();
+      const fixDirect = await snapshotAt(43);
+      const fixDirectNodes = flatten(fixDirect.item.progress!.tree);
+      expect(fixDirectNodes.find((n) => n.id === "n-core")!.rounds).toBe(2);
+      expect(fixDirectNodes.find((n) => n.id === fixId)!.rounds).toBe(3);
+      expect(fixDirectNodes.find((n) => n.id === fixId)!.toolCalls).toBe(10);
     } finally {
       await host.close();
       await home.cleanup();

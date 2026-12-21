@@ -154,70 +154,36 @@ const BADGE_UNSAFE_RE =
   /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const BADGE_EDGE_PUNCT_RE = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
 const BADGE_TRAILING_PUNCT_RE = /[.,:;!?…\-–—_/]+$/u;
-const BADGE_LEADING_FILLER = new Set([
+const BADGE_FILLER_VERBS = new Set(
+  "add adjust allow attribute avoid bound build change clean cleanup create deliver derive disable document drop enable ensure expose extend fix forward handle harden implement improve install introduce investigate make migrate move polish preserve prevent propagate rebuild reduce refactor remove rename repair replace resolve restore review rework route ship simplify split start stop support test tidy unify update upgrade use verify wire write".split(
+    " ",
+  ),
+);
+const BADGE_PRONOUNS = new Set(["it", "its", "this", "that", "these", "those", "them"]);
+const BADGE_STOP_WORDS = new Set([
   "a",
-  "add",
-  "adjust",
-  "allow",
   "an",
-  "attribute",
-  "avoid",
-  "bound",
-  "build",
-  "change",
-  "clean",
-  "cleanup",
-  "create",
-  "deliver",
-  "derive",
-  "disable",
-  "document",
-  "enable",
-  "ensure",
-  "expose",
-  "extend",
-  "fix",
-  "forward",
-  "handle",
-  "harden",
-  "implement",
-  "improve",
-  "install",
-  "introduce",
-  "investigate",
-  "make",
-  "migrate",
-  "move",
-  "polish",
-  "prevent",
-  "propagate",
-  "preserve",
-  "rebuild",
-  "reduce",
-  "refactor",
-  "remove",
-  "rename",
-  "repair",
-  "replace",
-  "resolve",
-  "restore",
-  "review",
-  "rework",
-  "ship",
-  "simplify",
-  "split",
-  "start",
-  "stop",
-  "support",
   "the",
-  "tidy",
-  "unify",
-  "update",
-  "upgrade",
-  "use",
-  "verify",
-  "wire",
-  "write",
+  "up",
+  "down",
+  "out",
+  "in",
+  "on",
+  "off",
+  "to",
+  "for",
+  "of",
+  "with",
+  "and",
+  "or",
+  "by",
+  "from",
+  "at",
+  "as",
+  "is",
+  "are",
+  "be",
+  ...BADGE_PRONOUNS,
 ]);
 
 function cleanMissionBadgeText(raw: string): string {
@@ -248,17 +214,28 @@ function fallbackMissionBadge(title: string): string | undefined {
     .filter((word) => word.length > 0);
   if (words.length === 0) return undefined;
   let start = 0;
-  while (start < words.length - 1 && BADGE_LEADING_FILLER.has(words[start]!.toLowerCase())) {
-    start += 1;
+  while (start < words.length - 1 && BADGE_STOP_WORDS.has(words[start]!.toLowerCase())) start += 1;
+  while (start < words.length - 1 && BADGE_FILLER_VERBS.has(words[start]!.toLowerCase())) {
+    const next = start + 1;
+    if (BADGE_PRONOUNS.has(words[next]!.toLowerCase())) break;
+    let content = next;
+    while (content < words.length && BADGE_STOP_WORDS.has(words[content]!.toLowerCase())) content += 1;
+    if (content >= words.length) break;
+    start = content;
   }
+  const hasContentAfter = (from: number) =>
+    words.slice(from).some((word) => !BADGE_STOP_WORDS.has(word.toLowerCase()));
   const picked: string[] = [];
   for (let index = start; index < words.length && picked.length < 2; index += 1) {
     const word = words[index]!;
+    const stop = BADGE_STOP_WORDS.has(word.toLowerCase());
     if (picked.length === 0) {
+      if (stop && hasContentAfter(index + 1)) continue;
       picked.push(truncateBadgeWord(word, MISSION_BADGE_MAX));
       if (Array.from(picked[0]!).length >= MISSION_BADGE_MAX) break;
       continue;
     }
+    if (stop && hasContentAfter(index + 1)) continue;
     const candidate = `${picked[0]} ${word}`;
     if (Array.from(candidate).length <= MISSION_BADGE_MAX) {
       picked.push(word);
@@ -843,7 +820,6 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
     readonly running: boolean;
   }
   const primaryOpenByMember = new Map<string, PrimaryLane>();
-  const openOwnedLaneCount = new Map<string, number>();
   for (const lane of metrics.lanes) {
     const owner = lane.member ?? undefined;
     if (owner === undefined) continue;
@@ -853,7 +829,6 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
       lane.state === "superseded" ||
       lane.state === "dropped"
     ) continue;
-    openOwnedLaneCount.set(owner, (openOwnedLaneCount.get(owner) ?? 0) + 1);
     const explicit = currentNodeByMember.get(owner) === lane.nodeId;
     const candidate: PrimaryLane = { nodeId: lane.nodeId, explicit, running: lane.state === "running" };
     const existing = primaryOpenByMember.get(owner);
@@ -863,6 +838,28 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
       (!existing.explicit && !candidate.explicit && candidate.running && !existing.running)
     ) {
       primaryOpenByMember.set(owner, candidate);
+    }
+  }
+
+  // A closed node's self-reported credit already covers work that may still sit in the
+  // member's unattributed segments; keep that excess from reappearing on the follow-up node.
+  const closedCreditedExcessByMember = new Map<string, number>();
+  for (const node of nodes) {
+    if (
+      node.owner === null ||
+      (node.state !== "accepted" &&
+        node.state !== "rejected" &&
+        node.state !== "superseded" &&
+        node.state !== "dropped")
+    ) {
+      continue;
+    }
+    const excess = Math.max(0, node.creditedRounds - (roundsByNode.get(node.id) ?? 0));
+    if (excess > 0) {
+      closedCreditedExcessByMember.set(
+        node.owner,
+        (closedCreditedExcessByMember.get(node.owner) ?? 0) + excess,
+      );
     }
   }
 
@@ -878,24 +875,30 @@ function buildSwarmProgressSummary(db: PluginDb, missionId: string, now: number)
       explicitPrimary ||
       lane.state === "running" ||
       lane.state === "claimed" ||
-      lane.state === "submitted" ||
-      (owner !== undefined && (openOwnedLaneCount.get(owner) ?? 0) === 1);
+      lane.state === "submitted";
     const fallbackAllowed = isPrimaryForMember && coordinatorPrimaryAllowed;
     const baseState = nodeStateToProgressState(lane.state, lane.waiting);
     const state: ProgressNodeState =
       baseState === "waiting" && fallbackAllowed && member?.state === "working" ? "active" : baseState;
     const nodeRow = nodeById.get(lane.nodeId);
-    const baseRounds =
-      unit === "turns"
-        ? (turnsByNode.get(lane.nodeId) ?? 0)
-        : Math.max(roundsByNode.get(lane.nodeId) ?? 0, nodeRow?.creditedRounds ?? 0);
     const fallbackRounds =
       fallbackAllowed && owner !== undefined
         ? unit === "turns"
           ? (unattributedTurnsByMember.get(owner) ?? 0)
-          : (unattributedRoundsByMember.get(owner) ?? 0)
+          : Math.max(
+              0,
+              (unattributedRoundsByMember.get(owner) ?? 0) -
+                (closedCreditedExcessByMember.get(owner) ?? 0),
+            )
         : 0;
-    const rawNodeRounds = baseRounds + fallbackRounds;
+    const measuredRounds =
+      (unit === "turns"
+        ? (turnsByNode.get(lane.nodeId) ?? 0)
+        : (roundsByNode.get(lane.nodeId) ?? 0)) + fallbackRounds;
+    const rawNodeRounds =
+      unit === "turns"
+        ? measuredRounds
+        : Math.max(measuredRounds, nodeRow?.creditedRounds ?? 0);
     const baseCalls = Math.max(callsByNode.get(lane.nodeId) ?? 0, factCallsByNode.get(lane.nodeId) ?? 0);
     const fallbackCalls =
       fallbackAllowed && owner !== undefined

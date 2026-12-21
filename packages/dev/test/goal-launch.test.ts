@@ -105,6 +105,20 @@ test("dev.start swarm goal bounds rollup inputs, sets a concise line, and derive
       expect(String(goal.line).length).toBeLessThanOrEqual(240);
       expect(String(goal.details).length).toBeLessThanOrEqual(8192);
       expect(String(goal.details).length).toBeGreaterThan(1000);
+
+      const short = await owner.call(devStart, {
+        cwd: home.path,
+        key: "swarm-goal-short",
+        kind: "feature",
+        delivery: "local",
+        complexity: "hard",
+        parallelism: "coordinated",
+        request: "Fix it.",
+      });
+      await eventually(() => launches.length === 2, 15_000);
+      const shortDone = await owner.call(workflowWait, { run: short.run, timeoutMs: 20_000, includeResult: true });
+      expect(shortDone.outcome ?? shortDone).toMatchObject({ status: "done" });
+      expect((launches[1]!.goal as Record<string, unknown>).badge).toBe("Fix it");
     } finally {
       await owner.close();
     }

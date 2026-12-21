@@ -114,70 +114,36 @@ const GOAL_TEXT_UNSAFE_RE =
   /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const GOAL_BADGE_EDGE_PUNCT_RE = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
 const GOAL_BADGE_TRAILING_PUNCT_RE = /[.,:;!?…\-–—_/]+$/u;
-const GOAL_BADGE_LEADING_FILLER = new Set([
+const GOAL_BADGE_FILLER_VERBS = new Set(
+  "add adjust allow attribute avoid bound build change clean cleanup create deliver derive disable document drop enable ensure expose extend fix forward handle harden implement improve install introduce investigate make migrate move polish preserve prevent propagate rebuild reduce refactor remove rename repair replace resolve restore review rework route ship simplify split start stop support test tidy unify update upgrade use verify wire write".split(
+    " ",
+  ),
+);
+const GOAL_BADGE_PRONOUNS = new Set(["it", "its", "this", "that", "these", "those", "them"]);
+const GOAL_BADGE_STOP_WORDS = new Set([
   "a",
-  "add",
-  "adjust",
-  "allow",
   "an",
-  "attribute",
-  "avoid",
-  "bound",
-  "build",
-  "change",
-  "clean",
-  "cleanup",
-  "create",
-  "deliver",
-  "derive",
-  "disable",
-  "document",
-  "enable",
-  "ensure",
-  "expose",
-  "extend",
-  "fix",
-  "forward",
-  "handle",
-  "harden",
-  "implement",
-  "improve",
-  "install",
-  "introduce",
-  "investigate",
-  "make",
-  "migrate",
-  "move",
-  "polish",
-  "prevent",
-  "propagate",
-  "preserve",
-  "rebuild",
-  "reduce",
-  "refactor",
-  "remove",
-  "rename",
-  "repair",
-  "replace",
-  "resolve",
-  "restore",
-  "review",
-  "rework",
-  "ship",
-  "simplify",
-  "split",
-  "start",
-  "stop",
-  "support",
   "the",
-  "tidy",
-  "unify",
-  "update",
-  "upgrade",
-  "use",
-  "verify",
-  "wire",
-  "write",
+  "up",
+  "down",
+  "out",
+  "in",
+  "on",
+  "off",
+  "to",
+  "for",
+  "of",
+  "with",
+  "and",
+  "or",
+  "by",
+  "from",
+  "at",
+  "as",
+  "is",
+  "are",
+  "be",
+  ...GOAL_BADGE_PRONOUNS,
 ]);
 
 function cleanGoalText(raw: string, max: number): string {
@@ -212,17 +178,28 @@ function fallbackMissionBadge(title: string): string | undefined {
     .filter((word) => word.length > 0);
   if (words.length === 0) return undefined;
   let start = 0;
-  while (start < words.length - 1 && GOAL_BADGE_LEADING_FILLER.has(words[start]!.toLowerCase())) {
-    start += 1;
+  while (start < words.length - 1 && GOAL_BADGE_STOP_WORDS.has(words[start]!.toLowerCase())) start += 1;
+  while (start < words.length - 1 && GOAL_BADGE_FILLER_VERBS.has(words[start]!.toLowerCase())) {
+    const next = start + 1;
+    if (GOAL_BADGE_PRONOUNS.has(words[next]!.toLowerCase())) break;
+    let content = next;
+    while (content < words.length && GOAL_BADGE_STOP_WORDS.has(words[content]!.toLowerCase())) content += 1;
+    if (content >= words.length) break;
+    start = content;
   }
+  const hasContentAfter = (from: number) =>
+    words.slice(from).some((word) => !GOAL_BADGE_STOP_WORDS.has(word.toLowerCase()));
   const picked: string[] = [];
   for (let index = start; index < words.length && picked.length < 2; index += 1) {
     const word = words[index]!;
+    const stop = GOAL_BADGE_STOP_WORDS.has(word.toLowerCase());
     if (picked.length === 0) {
+      if (stop && hasContentAfter(index + 1)) continue;
       picked.push(cleanBadgeWord(word, GOAL_BADGE_MAX));
       if (Array.from(picked[0]!).length >= GOAL_BADGE_MAX) break;
       continue;
     }
+    if (stop && hasContentAfter(index + 1)) continue;
     if (Array.from(`${picked[0]} ${word}`).length <= GOAL_BADGE_MAX) picked.push(word);
     break;
   }

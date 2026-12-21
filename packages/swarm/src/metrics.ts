@@ -544,7 +544,14 @@ export function computeMetricsSnapshot(
     const dur = Math.max(0, (s.ended ?? now) - s.started);
     executionMs += dur;
     if (s.node.startsWith("__coord:") || s.node === "__unassigned") {
-      overheadWork += s.rounds > 0 ? s.rounds : s.turns;
+      const member = membersByName.get(s.member);
+      const workerPrebinding =
+        s.node === `__coord:${s.member}` &&
+        member !== undefined &&
+        member.role !== "coordinator";
+      // Pre-binding worker segments are real work attributed to the primary open node
+      // on the progress surface; they are neither off-plan overhead nor extra DAG weight.
+      if (!workerPrebinding) overheadWork += s.rounds > 0 ? s.rounds : s.turns;
       continue;
     }
     workSegments.push({
