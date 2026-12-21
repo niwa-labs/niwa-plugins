@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { SessionRefSchema, SessionTurnSettled } from "@niwa-labs/niwa/sessions/records";
@@ -855,9 +855,13 @@ test("read-only Swarm roles get a read-only box, supported harnesses get disable
 
   const host = createNiwa({ home: home.path });
   const stack = baseStack();
+  const withKind = (harness: ReturnType<typeof fakeHarness>, kind: string) => {
+    const instance = { ...harness.instance, kind: kind as typeof harness.instance.kind };
+    return { ...harness, instance, binding: { ...harness.binding, instance } } as ReturnType<typeof fakeHarness>;
+  };
   const plain = fakeHarness({ id: "plain" });
-  const zcode = fakeHarness({ id: "zcode" });
-  const monitorHarness = fakeHarness({ id: "zcode-monitor" });
+  const zcode = withKind(fakeHarness({ id: "zcode" }), "zcode");
+  const monitorHarness = withKind(fakeHarness({ id: "zcode-monitor" }), "zcode");
   const startsByHarness = new Map<string, Array<Record<string, unknown>>>();
   for (const [harnessId, harness] of [["plain", plain], ["zcode", zcode], ["zcode-monitor", monitorHarness]] as const) {
     const original = harness.control.start.bind(harness.control);
@@ -990,23 +994,24 @@ test("read-only Swarm roles get a read-only box, supported harnesses get disable
 
     const readonlySpec = (opts: Record<string, unknown>) =>
       (opts.box as { spec?: { read?: string[]; write?: string[] } } | undefined)?.spec;
+    const resolvedRepo = realpathSync(repo);
     const verZ = optsOf("ver-z");
-    expect(readonlySpec(verZ)?.read).toContain(repo);
-    expect(readonlySpec(verZ)?.write ?? []).not.toContain(repo);
+    expect(readonlySpec(verZ)?.read).toContain(resolvedRepo);
+    expect(readonlySpec(verZ)?.write ?? []).not.toContain(resolvedRepo);
     expect((verZ.visible as { disabledTools?: string[] }).disabledTools).toContain("Bash");
 
     const verP = optsOf("ver-p");
-    expect(readonlySpec(verP)?.read).toContain(repo);
-    expect(readonlySpec(verP)?.write ?? []).not.toContain(repo);
+    expect(readonlySpec(verP)?.read).toContain(resolvedRepo);
+    expect(readonlySpec(verP)?.write ?? []).not.toContain(resolvedRepo);
     expect((verP.visible as { disabledTools?: string[] }).disabledTools ?? []).toHaveLength(0);
 
     const mon = optsOf("mon");
-    expect(readonlySpec(mon)?.read).toContain(repo);
-    expect(readonlySpec(mon)?.write ?? []).not.toContain(repo);
+    expect(readonlySpec(mon)?.read).toContain(resolvedRepo);
+    expect(readonlySpec(mon)?.write ?? []).not.toContain(resolvedRepo);
     expect((mon.visible as { disabledTools?: string[] }).disabledTools).toContain("Bash");
 
     const coord = optsOf("coordinator");
-    expect(readonlySpec(coord)?.write).toContain(repo);
+    expect(readonlySpec(coord)?.write).toContain(resolvedRepo);
 
     await eventually(() => zcode.control.sent.some((message) => message.includes("member=@ver-z")), 10_000);
     const prompt = zcode.control.sent.find((message) => message.includes("member=@ver-z")) ?? "";

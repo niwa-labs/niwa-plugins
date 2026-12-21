@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
 
-import { action, record } from "@niwa-labs/niwa/core";
+import { action, actionRef, record } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin } from "@niwa-labs/niwa/plugin";
 import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
@@ -12,9 +12,11 @@ import { RunPaused } from "@niwa-labs/niwa/workflow/records";
 
 import {
   DiagnosticAgentError,
+  TRIAGE_DIAGNOSTIC_ACTION,
   TRIAGE_READ_ONLY_ACTIONS,
   TriageReported,
   UnsafeTriageActions,
+  disabledToolsForHarness,
   triage,
   triageAnalyze,
   triageGet,
@@ -48,6 +50,7 @@ const FixtureTurnEnded = record(
 );
 const FixtureActivity = record("session.activity", z.object({ session: z.string(), tool: z.string().optional() }));
 const FixtureSessionEnded = record("session.ended", z.object({ session: z.string(), reason: z.string().optional() }));
+const FixtureSessionMarked = record("session.marked", z.object({ session: z.string(), mark: z.string() }));
 const FixtureRequestCreated = record(
   "request.created",
   z.object({
@@ -101,7 +104,8 @@ interface MockSessionsHarness {
   setResult(result: { status: "completed"; value: TriageVerdict } | { status: "timed-out" } | { status: "ended"; how: "failed"; diagnostic?: string }): void;
 }
 
-function mockSessionsHarness(initialVerdict?: TriageVerdict): MockSessionsHarness {
+function mockSessionsHarness(initialVerdict?: TriageVerdict, options: { emitMark?: boolean } = {}): MockSessionsHarness {
+  const emitMark = options.emitMark ?? true;
   const starts: MockStartCall[] = [];
   const ended: string[] = [];
   let counter = 0;
@@ -127,6 +131,7 @@ function mockSessionsHarness(initialVerdict?: TriageVerdict): MockSessionsHarnes
       FixtureTurnEnded,
       FixtureActivity,
       FixtureSessionEnded,
+      FixtureSessionMarked,
       FixtureRequestCreated,
       FixtureRequestAnswered,
       WatchStuck,
@@ -144,7 +149,7 @@ function mockSessionsHarness(initialVerdict?: TriageVerdict): MockSessionsHarnes
         recovery: "repeat",
         effect: "write",
         world: "local",
-        run: (input) => {
+        run: (input, ctx) => {
           // session.start also accepts profile-only calls. Tier 2 must supply its resolved installation.
           if (input.harness === undefined) throw new Error("Tier 2 must start an explicit diagnostic harness");
           counter += 1;
@@ -160,6 +165,7 @@ function mockSessionsHarness(initialVerdict?: TriageVerdict): MockSessionsHarnes
           });
           const id = `s-${String(counter).padStart(6, "0")}`;
           const ref = `${input.harness} diag-${counter}`;
+          if (emitMark) ctx.emit(FixtureSessionMarked, { session: ref, mark: `mark-${counter}` });
           return {
             session: id as never,
             ref,
@@ -212,10 +218,11 @@ async function withRig(
   triagePlugin: Plugin,
   fn: (rig: Rig) => Promise<void>,
   initialVerdict?: TriageVerdict,
+  options: { emitMark?: boolean } = {},
 ): Promise<void> {
   const home = await tempHome();
   const clock = testClock(START);
-  const mock = mockSessionsHarness(initialVerdict);
+  const mock = mockSessionsHarness(initialVerdict, options);
   const niwa = createNiwa({ home: home.path, clock });
   try {
     niwa.use(mock.plugin, triagePlugin);
@@ -342,8 +349,8 @@ test("Tier 2 escalates grey-zone silent stall with niwa-only read-only tools and
     expect(launch.tools).toBe("niwa-only");
     expect(launch.box).toEqual({ only: [{ read: "." }] });
     const actionNames = (launch.visible?.actions ?? []).map((spec) => typeof spec === "string" ? spec : spec.do);
-    expect(actionNames).toEqual([...TRIAGE_READ_ONLY_ACTIONS]);
-    expect((launch.visible?.actions ?? []).every((spec) => typeof spec === "object" && spec.ask === true)).toBe(true);
+    expect(actionNames).toEqual([TRIAGE_DIAGNOSTIC_ACTION]);
+    for (const raw of TRIAGE_READ_ONLY_ACTIONS) expect(actionNames).not.toContain(raw);
     expect(actionNames).not.toContain("session.send");
     expect(actionNames).not.toContain("session.end");
     expect(actionNames).not.toContain("workflow.cancel");
@@ -351,6 +358,7 @@ test("Tier 2 escalates grey-zone silent stall with niwa-only read-only tools and
     expect(launch.visible?.disabledTools).toBeUndefined();
     const promptText = JSON.stringify(launch.prompt);
     expect(promptText).toContain("s-dddddd");
+    expect(promptText).toContain("triage_diagnostic_call");
     expect(promptText).not.toContain("HARD BUDGET");
     expect(promptText).not.toContain("Make at most");
     expect(promptText).toContain("recommendedAction");
@@ -604,11 +612,23 @@ test("Tier 2 disables mutating harness tools only on supporting harnesses", asyn
   });
 });
 
-test("DiagnosticToolCallGuard normalizes arguments and mechanically enforces budget and repeats", () => {
+test("disabledToolsForHarness uses an authoritative kind and falls back to the installation name", () => {
+  expect(disabledToolsForHarness("ncode", "codex-ncode")).toBeUndefined();
+  expect(disabledToolsForHarness("codex", "ncode")).toEqual(["shell", "web_search"]);
+  expect(disabledToolsForHarness("claude-code", "plain")).toContain("Bash");
+  expect(disabledToolsForHarness(undefined, "zcode-flash")).toContain("Bash");
+  expect(disabledToolsForHarness(undefined, "ncode-flash")).toBeUndefined();
+});
+
+test("DiagnosticToolCallGuard normalizes arguments and mechanically enforces allowlist, budget, and repeats", () => {
   expect(normalizeToolCallArgs({ b: 2, a: { d: 4, c: 3 } })).toBe(
     normalizeToolCallArgs({ a: { c: 3, d: 4 }, b: 2 }),
   );
-  const guard = new DiagnosticToolCallGuard(2);
+  const guard = new DiagnosticToolCallGuard(2, ["session.read", "session.list"]);
+  const disallowed = guard.decide("session.send", {});
+  expect(disallowed.allowed).toBe(false);
+  if (!disallowed.allowed) expect(disallowed.reason).toBe("action-not-allowed");
+  expect(guard.callCount).toBe(0);
   expect(guard.decide("session.read", { b: 1, a: 2 }).allowed).toBe(true);
   const repeated = guard.decide("session.read", { a: 2, b: 1 });
   expect(repeated.allowed).toBe(false);
@@ -621,7 +641,7 @@ test("DiagnosticToolCallGuard normalizes arguments and mechanically enforces bud
   expect(guard.remaining).toBe(0);
 });
 
-test("Tier 2 mechanically denies repeated and over-budget tool calls through ask rules", async () => {
+test("Tier 2 mechanically denies repeated and over-budget tool calls through the bound proxy", async () => {
   const home = await tempHome();
   const host = createNiwa({ home: home.path });
   const outcomes: Array<{ tool: string; ok: boolean; message?: string }> = [];
@@ -638,9 +658,14 @@ test("Tier 2 mechanically denies repeated and over-budget tool calls through ask
         }
       };
       await call("session.running", { limit: 1 });
-      await call("session.running", { limit: 1 });
-      await call("session.list", { limit: 1 });
-      await call("harness.list", { limit: 1 });
+      const proxy = (action: string, input: Record<string, unknown>) =>
+        call(TRIAGE_DIAGNOSTIC_ACTION, { action, input });
+      await proxy("session.running", { limit: 1 });
+      await proxy("session.running", { limit: 1 });
+      await proxy("session.list", { limit: 1 });
+      await proxy("harness.list", { limit: 1 });
+      await proxy("session.send", { session: "s-any", message: "nope" });
+      await proxy("session.running", {});
       return {
         text: JSON.stringify({
           category: "unknown",
@@ -670,13 +695,18 @@ test("Tier 2 mechanically denies repeated and over-budget tool calls through ask
       maxToolCalls: 2,
     });
     expect(report.tier).toBe("agent");
-    expect(outcomes).toHaveLength(4);
-    expect(outcomes[0]?.ok).toBe(true);
-    expect(outcomes[1]?.ok).toBe(false);
-    expect(outcomes[1]?.message ?? "").toMatch(/duplicate|denied|refused/i);
-    expect(outcomes[2]?.ok).toBe(true);
-    expect(outcomes[3]?.ok).toBe(false);
-    expect(outcomes[3]?.message ?? "").toMatch(/budget|denied|refused/i);
+    expect(outcomes).toHaveLength(7);
+    // Raw read-only tools are hidden; only the scoped proxy action is callable.
+    expect(outcomes[0]?.ok).toBe(false);
+    expect(outcomes[1]?.ok).toBe(true);
+    expect(outcomes[2]?.ok).toBe(false);
+    expect(outcomes[2]?.message ?? "").toMatch(/duplicate|denied|refused/i);
+    expect(outcomes[3]?.ok).toBe(true);
+    expect(outcomes[4]?.ok).toBe(false);
+    expect(outcomes[4]?.message ?? "").toMatch(/budget|denied|refused/i);
+    expect(outcomes[5]?.ok).toBe(false);
+    expect(outcomes[5]?.message ?? "").toMatch(/allowlist|not allowed|denied|refused/i);
+    expect(outcomes[6]?.ok).toBe(false);
   } finally {
     await actor.dispose();
     await host.close();
@@ -712,4 +742,126 @@ test("Tier 2 fails closed when a harness cannot enforce the niwa-only guard", as
     await host.close();
     await home.cleanup();
   }
+});
+
+
+const demoDanger = actionRef("demo.danger", {
+  description: "Test action with an owner ask rule",
+  input: z.object({}),
+  output: z.object({ ok: z.boolean() }),
+});
+
+test("concurrent diagnostics keep ownership askers intact and dispatch proxied tools", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  let askerCalls = 0;
+  let diagEntered = 0;
+  let resolveBothDiags: () => void = () => undefined;
+  const bothDiags = new Promise<void>((resolve) => { resolveBothDiags = resolve; });
+  let resolveBystander: () => void = () => undefined;
+  const bystanderSettled = new Promise<void>((resolve) => { resolveBystander = resolve; });
+  const diagOutcomes: Array<{ ok: boolean; message?: string }> = [];
+  let bystanderOutcome: { ok: boolean; message?: string } | undefined;
+
+  const actor = actorHarness({
+    id: "actor-harness",
+    host,
+    actor: async (ctx) => {
+      if (ctx.promptText.includes("READ-ONLY shadow diagnostician")) {
+        diagEntered += 1;
+        if (diagEntered === 2) resolveBothDiags();
+        try {
+          await ctx.callTool(TRIAGE_DIAGNOSTIC_ACTION, { action: "session.running", input: { limit: 1 } });
+          diagOutcomes.push({ ok: true });
+        } catch (error) {
+          diagOutcomes.push({ ok: false, message: error instanceof Error ? error.message : String(error) });
+        }
+        await bystanderSettled;
+        return {
+          text: JSON.stringify({
+            category: "unknown",
+            confidence: "low",
+            summary: "Concurrent diagnostic proxied a real read-only action.",
+            recommendedAction: "none",
+            evidence: ["session.running succeeded through the bound diagnostic proxy"],
+          }),
+        };
+      }
+      await bothDiags;
+      try {
+        await ctx.callTool("demo.danger", {});
+        bystanderOutcome = { ok: true };
+      } catch (error) {
+        bystanderOutcome = { ok: false, message: error instanceof Error ? error.message : String(error) };
+      } finally {
+        resolveBystander();
+      }
+      return { text: "bystander complete" };
+    },
+  });
+
+  const demoAsker = plugin("demo-asker", (api) => {
+    api.asker(async () => {
+      askerCalls += 1;
+      return "refused";
+    });
+    api.action(
+      action(demoDanger, {
+        recovery: "repeat",
+        effect: "write",
+        world: "local",
+        run: () => ({ ok: true }),
+      }),
+    );
+  });
+
+  const stack = baseStack({ harnesses: [actor.binding], sandbox: openBoxes() });
+  host.use(
+    ...stack.plugins.filter((plugin) => plugin.name !== "sessions"),
+    sessions({
+      harnesses: [actor.binding],
+      sandbox: openBoxes(),
+      niwaMcp: { command: "echo", args: [] },
+    }),
+    demoAsker,
+    triage({ harness: "actor-harness", auto: false }),
+  );
+  await host.serve();
+  try {
+    await host.call(sessionStart, {
+      harness: "actor-harness",
+      prompt: "bystander turn",
+      cwd: home.path,
+      visible: { actions: [{ do: "demo.danger", ask: true }] },
+    });
+    const [one, two] = await Promise.all([
+      host.call(triageAnalyze, { subject: "session:actor-harness one", mode: "agent" }),
+      host.call(triageAnalyze, { subject: "session:actor-harness two", mode: "agent" }),
+    ]);
+    expect(one.tier).toBe("agent");
+    expect(two.tier).toBe("agent");
+    expect(diagOutcomes).toEqual([{ ok: true }, { ok: true }]);
+    expect(bystanderOutcome?.ok).toBe(false);
+    expect(bystanderOutcome?.message ?? "").toMatch(/refused by the owner/);
+    expect(askerCalls).toBe(1);
+  } finally {
+    await actor.dispose();
+    await host.close();
+    await home.cleanup();
+  }
+});
+
+
+test("Tier 2 fails closed when the diagnostic session mark cannot be bound and still cleans up", async () => {
+  await withRig(
+    triage({ harness: "ncode-flash", auto: false }),
+    async ({ niwa, mock }) => {
+      await expect(
+        niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "agent" }),
+      ).rejects.toThrow(/session\.marked|unguarded|guard/i);
+      expect(mock.ended).toHaveLength(1);
+    },
+    undefined,
+    { emitMark: false },
+  );
 });

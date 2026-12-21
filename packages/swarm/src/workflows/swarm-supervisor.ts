@@ -152,11 +152,11 @@ export default workflow(
       kind: string | undefined,
       name: string | undefined,
     ): string[] | undefined => {
-      const labels = [kind, name]
-        .filter((value): value is string => typeof value === "string" && value.length > 0)
-        .map((value) => value.toLowerCase());
+      // A present kind is authoritative; the installation id is only a fallback for old hosts.
+      const target = (kind !== undefined && kind.trim() !== "" ? kind : name)?.trim().toLowerCase();
+      if (target === undefined || target === "") return undefined;
       const is = (...prefixes: string[]): boolean =>
-        labels.some((label) => prefixes.some((prefix) => label === prefix || label.startsWith(`${prefix}-`) || label.startsWith(`${prefix}_`)));
+        prefixes.some((prefix) => target === prefix || target.startsWith(`${prefix}-`) || target.startsWith(`${prefix}_`));
       if (is("codex")) return ["shell", "web_search"];
       if (is("zcode", "claude-code", "claude-sdk", "claude", "pi")) return [...READ_ONLY_HARNESS_TOOLS];
       return undefined;

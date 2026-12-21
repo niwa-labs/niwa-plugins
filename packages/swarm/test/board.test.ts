@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { connect, createNiwa, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import { grant, principalOf } from "@niwa-labs/niwa/core";
 import { previewOfBody } from "../src/board.ts";
+import { escapeUntrustedTags } from "../src/untrusted.ts";
 import {
   parseBoardTokens,
   swarm,
@@ -712,6 +713,16 @@ describe("Swarm board untrusted previews and post recipients", () => {
     expect(preview).toContain("&lt;system-reminder&gt;");
     const niwaPreview = previewOfBody("<NIWA-evil attr=\"1\">x</niwa-evil>");
     expect(niwaPreview).toBe("&lt;NIWA-evil attr=\"1\"&gt;x&lt;/niwa-evil&gt;");
+    expect(escapeUntrustedTags('<system title="a>b">x</system>')).toBe(
+      '&lt;system title="a&gt;b"&gt;x&lt;/system&gt;',
+    );
+    expect(escapeUntrustedTags("< system-reminder>x</ system-reminder>")).toBe(
+      "&lt; system-reminder&gt;x&lt;/ system-reminder&gt;",
+    );
+    expect(escapeUntrustedTags("<system-reminder")).toBe("&lt;system-reminder");
+    expect(escapeUntrustedTags("before <developer attr='a>b'>x</developer> after")).toBe(
+      "before &lt;developer attr='a&gt;b'&gt;x&lt;/developer&gt; after",
+    );
 
     const ctx = await setupMission();
     try {

@@ -17,10 +17,11 @@ import { and, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { action, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
+import { DeniedError, action, actionName, actionRef, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
 import type { StoredRecord } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
+import { SessionMarked } from "@niwa-labs/niwa/sessions/records";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/niwa/surface/contract";
 import { WatchStuck, runSubject } from "@niwa-labs/niwa-watch/records";
 import type { Subject } from "@niwa-labs/niwa-watch/records";
@@ -31,6 +32,7 @@ import {
   DEFAULT_MAX_TOOL_CALLS,
   DiagnosticAgentError,
   DiagnosticToolCallGuard,
+  TRIAGE_DIAGNOSTIC_ACTION,
   runDiagnosticAgent,
   validateReadOnlyActions,
 } from "./agent.ts";
@@ -54,11 +56,23 @@ export {
   DEFAULT_MAX_TOOL_CALLS,
   DiagnosticAgentError,
   DiagnosticToolCallGuard,
+  TRIAGE_DIAGNOSTIC_ACTION,
   UnsafeTriageActions,
   disabledToolsForHarness,
   normalizeToolCallArgs,
 } from "./agent.ts";
 export { UnknownTriageSubject } from "./deterministic.ts";
+
+/** Action exposed to Tier 2 diagnostic sessions: an allowlisted, guarded read-only proxy. */
+export const triageDiagnosticCall = actionRef(TRIAGE_DIAGNOSTIC_ACTION, {
+  description:
+    "Call an allowlisted read-only Niwa inspection action for the bound Tier 2 diagnostic session (internal proxy).",
+  input: z.object({
+    action: z.string().min(1).describe("Allowlisted read-only Niwa action name"),
+    input: z.unknown().optional().describe("Arguments for the read-only action"),
+  }),
+  output: z.unknown(),
+});
 
 /** Default per-subject cooldown between automatic shadow triage runs (5 minutes). */
 export const DEFAULT_COOLDOWN_MS = 5 * 60_000;
@@ -331,55 +345,39 @@ export function triage(options: TriageOptions = {}): Plugin {
       });
     };
 
-    // Tier 2 sessions run with ask rules on their read-only actions; this guard enforces the call
-    // budget and rejects identical repeated calls (normalized arguments) before the action runs.
+    // Tier 2 sessions see only `triage.diagnostic.call`. Each diagnostic owns a guard bound to the
+    // host-stamped session mark from the public `session.marked` record; nothing here touches the
+    // host's owner asker or private sessions tables.
     const activeGuards = new Map<string, DiagnosticToolCallGuard>();
-    const unclaimedGuards = new Set<DiagnosticToolCallGuard>();
+    const markOfSession = (ref: string): string | undefined => {
+      const journal = api.journal?.();
+      if (journal === undefined) return undefined;
+      const rows = journal.find({ type: SessionMarked.name, field: "session", equals: ref });
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const parsed = SessionMarked.schema.safeParse(rows[i]!.data);
+        if (parsed.success) return parsed.data.mark;
+      }
+      return undefined;
+    };
     const bindGuardToSession = (info: { id: string; ref: string }, guard: DiagnosticToolCallGuard): void => {
-      if (!api.db.open) return;
-      try {
-        const row = api.db.sqlite
-          .query("SELECT mark FROM session_marks WHERE session_ref = ? ORDER BY created_at DESC LIMIT 1")
-          .get(info.ref) as { mark?: unknown } | null;
-        if (row !== null && typeof row.mark === "string" && row.mark.length > 0) {
-          guard.principalIds.add(row.mark);
-          activeGuards.set(row.mark, guard);
-          unclaimedGuards.delete(guard);
-        }
-      } catch {
-        // No session marks table in mock rigs; the asker assigns an active guard on first use.
+      const mark = markOfSession(info.ref);
+      if (mark === undefined) {
+        throw new DiagnosticAgentError(
+          `diagnostic session ${info.id} has no public session.marked record; refusing unguarded Tier 2`,
+          info.id,
+        );
       }
-    };
-    let askerInstalled = false;
-    const triageAsker: Parameters<typeof api.asker>[0] = async (asked) => {
-      if (asked.principal.kind !== "session") return "unanswered";
-      let guard = activeGuards.get(asked.principal.id);
-      if (guard === undefined) {
-        const candidate = unclaimedGuards.values().next().value as DiagnosticToolCallGuard | undefined;
-        if (candidate === undefined) return "unanswered";
-        unclaimedGuards.delete(candidate);
-        candidate.principalIds.add(asked.principal.id);
-        activeGuards.set(asked.principal.id, candidate);
-        guard = candidate;
+      if (activeGuards.has(mark)) {
+        throw new DiagnosticAgentError(`diagnostic session mark ${mark} is already bound to another guard`, info.id);
       }
-      return guard.allow(asked.name, asked.input) ? "once" : "refused";
-    };
-    const installAsker = (): void => {
-      if (askerInstalled) return;
-      api.asker(triageAsker);
-      askerInstalled = true;
-    };
-    const uninstallAskerIfIdle = (): void => {
-      if (!askerInstalled || activeGuards.size > 0 || unclaimedGuards.size > 0) return;
-      // Restore any asker installed by an earlier plugin (for example the requests asker).
-      (api as unknown as { asker: (ask: undefined) => void }).asker(undefined);
-      askerInstalled = false;
+      guard.principalIds.add(mark);
+      activeGuards.set(mark, guard);
     };
     const releaseGuard = (guard: DiagnosticToolCallGuard): void => {
-      unclaimedGuards.delete(guard);
-      for (const principalId of guard.principalIds) activeGuards.delete(principalId);
+      for (const mark of guard.principalIds) {
+        if (activeGuards.get(mark) === guard) activeGuards.delete(mark);
+      }
       guard.principalIds.clear();
-      uninstallAskerIfIdle();
     };
 
     const claimAutoCooldown = (subject: string, current: number): boolean => {
@@ -403,6 +401,28 @@ export function triage(options: TriageOptions = {}): Plugin {
       const granted = configuredActions.filter((name) => !("refused" in api.narrow(caller, [name])));
       return granted.length > 0 ? granted : [...TRIAGE_READ_ONLY_ACTIONS];
     };
+
+    api.action(
+      action(triageDiagnosticCall, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          if (ctx.caller.kind !== "client" || ctx.caller.principal?.kind !== "session") {
+            throw new DeniedError("triage diagnostic proxy requires a session caller");
+          }
+          const guard = activeGuards.get(ctx.caller.principal.id);
+          if (guard === undefined) {
+            throw new DeniedError("triage diagnostic proxy requires an active bound diagnostic session");
+          }
+          const decision = guard.decide(input.action, input.input);
+          if (!decision.allowed) throw new DeniedError(`${decision.reason}: ${decision.message}`);
+          return await api.call(actionName(input.action), input.input ?? {}, {
+            ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+          });
+        },
+      }),
+    );
 
     api.action(
       action(triageAnalyze, {
@@ -456,9 +476,8 @@ export function triage(options: TriageOptions = {}): Plugin {
             };
           } else {
             const maxToolCalls = input.maxToolCalls ?? defaultMaxToolCalls;
-            const guard = new DiagnosticToolCallGuard(maxToolCalls);
-            unclaimedGuards.add(guard);
-            installAsker();
+            const allowedActions = resolveCallerActions(ctx.caller);
+            const guard = new DiagnosticToolCallGuard(maxToolCalls, allowedActions);
             try {
               const agentResult = await runDiagnosticAgent({
                 ctx,
@@ -466,7 +485,7 @@ export function triage(options: TriageOptions = {}): Plugin {
                 harness,
                 model,
                 cwd: options.cwd ?? process.cwd(),
-                actions: resolveCallerActions(ctx.caller),
+                actions: allowedActions,
                 maxToolCalls,
                 timeoutMs: input.timeoutMs ?? defaultTimeoutMs,
                 onSessionStarted: (info) => {

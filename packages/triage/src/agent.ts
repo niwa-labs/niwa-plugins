@@ -9,6 +9,7 @@
 
 import { z } from "zod";
 
+import { actionName } from "@niwa-labs/niwa/core";
 import type { ActionContext, JsonSchema } from "@niwa-labs/niwa/core";
 import { sessionEnd, sessionOverview, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
 
@@ -21,6 +22,12 @@ export const DEFAULT_MAX_TOOL_CALLS = 4;
 
 /** Default timeout for a Tier 2 diagnostic turn (90 seconds). */
 export const DEFAULT_AGENT_TIMEOUT_MS = 90_000;
+
+/**
+ * The only action exposed to a Tier 2 diagnostic session. It proxies allowlisted read-only
+ * actions after binding the calling session to its diagnostic guard; raw actions stay hidden.
+ */
+export const TRIAGE_DIAGNOSTIC_ACTION = actionName("triage.diagnostic.call");
 
 /** Strict allowlist set of read-only Niwa actions permitted for diagnostic agents. */
 const READ_ONLY_ALLOWLIST = new Set<string>(TRIAGE_READ_ONLY_ACTIONS);
@@ -93,20 +100,26 @@ export function normalizeToolCallArgs(input: unknown): string {
 
 export type ToolCallGuardDecision =
   | { readonly allowed: true; readonly callNumber: number }
-  | { readonly allowed: false; readonly reason: "duplicate-call" | "budget-exhausted"; readonly message: string };
+  | {
+      readonly allowed: false;
+      readonly reason: "action-not-allowed" | "duplicate-call" | "budget-exhausted";
+      readonly message: string;
+    };
 
-/** Mechanically enforce the Tier 2 tool-call budget and ban identical repeated calls. */
+/** Mechanically enforce the Tier 2 allowlist, call budget, and ban on identical repeated calls. */
 export class DiagnosticToolCallGuard {
   readonly maxCalls: number;
+  readonly allowedActions: ReadonlySet<string>;
   readonly #seen = new Set<string>();
   readonly principalIds = new Set<string>();
   #calls = 0;
 
-  constructor(maxCalls: number) {
+  constructor(maxCalls: number, allowedActions: readonly string[] = TRIAGE_READ_ONLY_ACTIONS) {
     if (!Number.isSafeInteger(maxCalls) || maxCalls < 1) {
       throw new RangeError(`triage maxToolCalls must be a positive integer, got ${String(maxCalls)}`);
     }
     this.maxCalls = maxCalls;
+    this.allowedActions = new Set(validateReadOnlyActions(allowedActions));
   }
 
   get callCount(): number {
@@ -119,6 +132,13 @@ export class DiagnosticToolCallGuard {
 
   /** Decide one tool call; only an allowed call consumes budget and is remembered. */
   decide(name: string, input: unknown): ToolCallGuardDecision {
+    if (!this.allowedActions.has(name)) {
+      return {
+        allowed: false,
+        reason: "action-not-allowed",
+        message: `action is not in the diagnostic read-only allowlist: ${name}`,
+      };
+    }
     const key = `${name}:${normalizeToolCallArgs(input)}`;
     if (this.#seen.has(key)) {
       return {
@@ -150,16 +170,65 @@ export function disabledToolsForHarness(
   kind: string | undefined,
   name: string | undefined,
 ): string[] | undefined {
-  const labels = [kind, name]
-    .filter((value): value is string => typeof value === "string" && value.length > 0)
-    .map((value) => value.toLowerCase());
+  // A present kind is authoritative; the installation id is only a fallback for old hosts.
+  const target = (kind !== undefined && kind.trim() !== "" ? kind : name)?.trim().toLowerCase();
+  if (target === undefined || target === "") return undefined;
   const is = (...prefixes: string[]): boolean =>
-    labels.some((label) =>
-      prefixes.some((prefix) => label === prefix || label.startsWith(`${prefix}-`) || label.startsWith(`${prefix}_`)),
-    );
+    prefixes.some((prefix) => target === prefix || target.startsWith(`${prefix}-`) || target.startsWith(`${prefix}_`));
   if (is("codex")) return ["shell", "web_search"];
   if (is("zcode", "claude-code", "claude-sdk", "claude", "pi")) return [...READ_ONLY_HARNESS_TOOLS];
   return undefined;
+}
+
+/** Escape untrusted control tags carried inside the evidence packet before prompt assembly. */
+function escapePromptTags(text: string): string {
+  const target = /^(?:system-reminder|system|developer|instruction|niwa-[a-z0-9._:-]*)(?=$|[\s/>])/i;
+  const space = (ch: string | undefined): boolean => ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+  let out = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf("<", cursor);
+    if (start === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    out += text.slice(cursor, start);
+    let at = start + 1;
+    while (space(text[at])) at += 1;
+    if (text[at] === "/") {
+      at += 1;
+      while (space(text[at])) at += 1;
+    }
+    const name = target.exec(text.slice(at))?.[0];
+    if (name === undefined) {
+      out += "<";
+      cursor = start + 1;
+      continue;
+    }
+    at += name.length;
+    let quote: string | undefined;
+    let end = at;
+    for (; end < text.length; end += 1) {
+      const ch = text[end];
+      if (quote !== undefined) {
+        if (ch === quote) quote = undefined;
+        continue;
+      }
+      if (ch === "\"" || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === ">") break;
+    }
+    if (end >= text.length) {
+      out += "&lt;";
+      cursor = start + 1;
+      continue;
+    }
+    out += text.slice(start, end + 1).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    cursor = end + 1;
+  }
+  return out;
 }
 
 /** Build the JSON Schema passed to `session.start` for structured verdict output. */
@@ -173,25 +242,26 @@ export function verdictJsonSchema(): JsonSchema {
  * the prompt carries no redundant budget rule.
  */
 export function buildDiagnosticPrompt(packet: EvidencePacket, _maxToolCalls?: number): string {
+  const toolHint = `Call ONLY \`triage_diagnostic_call\` with \`{ "action": "<read-only action>", "input": <arguments> }\`.`;
   const targetHint =
     packet.kind === "session"
       ? `Target session: ${packet.sessionId ?? packet.sessionRef} (subject: ${packet.subject}).
-Start by calling \`session_read\` with \`{ "session": ${JSON.stringify(packet.sessionId ?? packet.sessionRef)}, "window": { "limit": 15 } }\` to see the latest tool calls, errors, or assistant output. You may also call \`niwa_records_search\` or \`request_open\` if needed.`
+${toolHint} Start with action \`session.read\` and input \`{ "session": ${JSON.stringify(packet.sessionId ?? packet.sessionRef)}, "window": { "limit": 15 } }\` to see the latest tool calls, errors, or assistant output. You may also use action \`niwa.records.search\` or \`request.open\` if needed.`
       : `Target workflow run: ${packet.runId} (subject: ${packet.subject}).
-Start by calling \`niwa_records_search\` (e.g. searching for ${JSON.stringify(packet.runId)}) or \`niwa_records_read\` to inspect the run's steps, access decisions, errors, and child sessions. If a child session failed or stalled, call \`session_read\` on it with \`{ "session": "<session-id>", "window": { "limit": 15 } }\`.`;
+${toolHint} Start with action \`niwa.records.search\` (e.g. searching for ${JSON.stringify(packet.runId)}) or \`niwa.records.read\` to inspect the run's steps, access decisions, errors, and child sessions. If a child session failed or stalled, use action \`session.read\` on it with \`{ "session": "<session-id>", "window": { "limit": 15 } }\`.`;
 
   const schemaJson = JSON.stringify(verdictJsonSchema());
 
   return [
     "You are Niwa's READ-ONLY shadow diagnostician.",
     "Your ONLY job is to diagnose why the target session or workflow run is stuck, failing, or paused.",
-    "You have ONLY read-only Niwa inspection tools. Never attempt to mutate state, run shell commands, or edit files.",
+    "You have ONLY read-only Niwa inspection tools through the diagnostic proxy. Never attempt to mutate state, run shell commands, or edit files.",
     "",
     targetHint,
     "",
     "Initial Tier 1 journal evidence:",
     "```json",
-    JSON.stringify(packet, null, 2),
+    escapePromptTags(JSON.stringify(packet, null, 2)),
     "```",
     "",
     "Rules for the final JSON verdict:",
@@ -291,7 +361,7 @@ export interface RunDiagnosticAgentResult {
 
 /** Run an ephemeral Tier 2 read-only diagnostic session and guarantee cleanup. */
 export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promise<RunDiagnosticAgentResult> {
-  const actions = validateReadOnlyActions(input.actions);
+  validateReadOnlyActions(input.actions);
   const prompt = buildDiagnosticPrompt(input.packet);
 
   let harnessKind: string | undefined;
@@ -327,18 +397,19 @@ export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promis
     mode: "full",
     tools: "niwa-only",
     box: { only: [{ read: "." }] },
-    // Ask rules route every Tier 2 read-only call through triage's mechanical budget/repeat guard.
+    // Only the diagnostic proxy is visible; it enforces allowlist, budget, duplicates and caller binding.
     visible: {
-      actions: actions.map((name) => ({ do: name, ask: true as const })),
+      actions: [TRIAGE_DIAGNOSTIC_ACTION],
       ...(disabledTools === undefined ? {} : { disabledTools }),
     },
     prompt,
   });
 
-  // Register immediately so watch.stuck can never trigger recursive triage on this session.
-  input.onSessionStarted({ id: started.session, ref: started.ref });
-
   try {
+    // Register and bind the guard before the session can make any proxied call; a binding failure
+    // fails closed and the finally block still ends the session.
+    input.onSessionStarted({ id: started.session, ref: started.ref });
+
     if (started.handle === undefined) {
       throw new DiagnosticAgentError("diagnostic session started without a tracked turn handle", started.session);
     }
