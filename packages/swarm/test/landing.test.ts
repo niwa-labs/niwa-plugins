@@ -2392,4 +2392,49 @@ describe("End-to-end host-verified rebase chain (A -> B -> C) and pinned target 
       rmSync(wt, { recursive: true, force: true });
     }
   });
+
+  test("verifyGitScope without targetBranchRef excludes upstream commits advanced on baseRef (#125)", () => {
+    const repo = makeTempDir("swarm-scope-no-pin-repo");
+    const wtBuild = makeTempDir("swarm-scope-no-pin-build");
+    const wtSurvey = makeTempDir("swarm-scope-no-pin-survey");
+    try {
+      initRepo(repo);
+      addWorktree(repo, wtBuild, "feat-build");
+      addWorktree(repo, wtSurvey, "feat-survey");
+
+      // Build worktree edits only its owned path src/alpha.ts.
+      writeFileSync(join(wtBuild, "src", "alpha.ts"), "export const alpha = 42;\n");
+      git(wtBuild, "add", "src/alpha.ts");
+      git(wtBuild, "commit", "-m", "Alpha 42");
+
+      // Meanwhile main advances unrelated src/beta.ts after both worktrees branched.
+      writeFileSync(join(repo, "src", "beta.ts"), "export const beta = 99;\n");
+      git(repo, "add", "src/beta.ts");
+      git(repo, "commit", "-m", "Upstream beta 99");
+
+      // Build worktree with baseRef: "main" and no targetBranchRef must see only src/alpha.ts.
+      const buildScope = verifyGitScope({
+        worktreePath: wtBuild,
+        baseRef: "main",
+        ownedPaths: ["src/alpha.ts"],
+        missionKind: "build",
+      });
+      expect(buildScope.files).toEqual(["src/alpha.ts"]);
+      expect(buildScope.violations).toEqual([]);
+      expect(buildScope.patchId).not.toBeNull();
+
+      // Zero-change survey worktree with baseRef: "main" and no targetBranchRef must see 0 diff.
+      const surveyScope = verifyGitScope({
+        worktreePath: wtSurvey,
+        baseRef: "main",
+        missionKind: "survey",
+      });
+      expect(surveyScope.files).toEqual([]);
+      expect(surveyScope.patchId).toBeNull();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(wtBuild, { recursive: true, force: true });
+      rmSync(wtSurvey, { recursive: true, force: true });
+    }
+  });
 });
