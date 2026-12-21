@@ -1433,7 +1433,7 @@ export class SwarmProjector {
         artifacts: this.artifacts,
         missionId: mission.id,
         actor: { kind: "internal", principalId: "handler:swarm/projector", badge: "system" },
-        key: `mcp-failed:${member.name}:g${generation.gen}:${fp}`,
+        key: `mcp-failed:${member.name}:g${generation.gen}:${fp}:${inc.count}`,
         channel: "main",
         body,
         kind: "alert",

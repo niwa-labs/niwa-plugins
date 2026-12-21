@@ -575,8 +575,19 @@ export function runDeterministicMonitorTickInTx(params: {
     readonly refs: string[];
     readonly refSeqs: number[];
     readonly stalledMember?: string;
+    readonly suppressAlert?: boolean;
   }
   const activeDetected = new Map<string, DetectedIncident>();
+
+  // Load ALL persisted mission incidents (including resolved) so detectors can keep
+  // already-open incidents alive across transient states and reconciliation always updates
+  // existing `(m, key)` rows in place without resetting alert counters or colliding on PK.
+  const existingIncidents = tx
+    .select()
+    .from(swarmIncidentsTable)
+    .where(eq(swarmIncidentsTable.m, missionId))
+    .all();
+  const existingByKey = new Map(existingIncidents.map((i) => [i.key, i]));
 
   // --- Detector 1: Unaddressed result ---
   // Result/checkpoint/done with zero intended recipients after 1 tick (MONITOR_TICK_MS)
@@ -647,18 +658,21 @@ export function runDeterministicMonitorTickInTx(params: {
   // Recipient is waiting/stopped (not exempt) and has NOT posted nor updated owned node/segment
   // progress after the mention. Do NOT suppress on `lastActive` alone — a session that runs a turn
   // and returns silently (e.g. lost MCP or failed turn) must still trigger stall detection!
+  // For an ALREADY-OPEN `unanswered-mention` incident, do NOT auto-resolve solely because the
+  // recipient transiently entered `queued` / `working` / `operation-wait` (e.g. woken by the
+  // monitor's own alert); keep it open while suppressing re-alerting until they settle, post,
+  // make progress, leave the mission (`killed` / `retiring`), or ack the inbox row.
   for (const row of inboxRows) {
     if (row.member === "coordinator") continue; // covered by Detector 2
     if (row.state === "seen") continue;
     if (row.reason.startsWith("channel:")) continue; // ordinary channel broadcast is not an explicit mention
-    if (exemptMembers.has(row.member)) continue;
 
     const post = postsBySeq.get(row.seq);
     if (post === undefined || post.kind === "alert" || post.authorKind === "system") continue;
     if (now - post.created < MONITOR_TICK_MS) continue;
 
     const recipient = membersByName.get(row.member);
-    if (recipient === undefined) continue;
+    if (recipient === undefined || recipient.state === "killed" || recipient.state === "retiring") continue;
     const respondedAfter = allPosts.some(
       (p) => p.seq > post.seq && p.author === row.member,
     );
@@ -666,6 +680,35 @@ export function runDeterministicMonitorTickInTx(params: {
     if (respondedAfter || progressedAfter) continue;
 
     const key = `${missionId}:unanswered-mention:${row.member}:${row.seq}`;
+    if (exemptMembers.has(row.member)) {
+      const existingOpen = existingByKey.get(key);
+      let waitKind: string | undefined;
+      if (recipient.wait !== null) {
+        try {
+          waitKind = (JSON.parse(recipient.wait) as { kind?: string }).kind;
+        } catch {
+          waitKind = undefined;
+        }
+      }
+      const isTransientBusy =
+        recipient.state === "queued" ||
+        recipient.state === "working" ||
+        recipient.state === "operation-wait" ||
+        waitKind === "operation-wait";
+      if (existingOpen !== undefined && existingOpen.resolved === null && isTransientBusy) {
+        activeDetected.set(key, {
+          kind: "unanswered-mention",
+          notify: row.member,
+          refs: [`#${row.seq}`],
+          refSeqs: [post.seq],
+          stalledMember: row.member,
+          suppressAlert: true,
+          message: `@${row.member} [stall] Mention in #${post.seq} from ${post.author} awaits acknowledgement or progress.`,
+        });
+      }
+      continue;
+    }
+
     activeDetected.set(key, {
       kind: "unanswered-mention",
       notify: row.member,
@@ -839,21 +882,18 @@ export function runDeterministicMonitorTickInTx(params: {
     };
   };
 
-  // Reconcile persisted incidents: resolve vanished ones, open/re-ping/escalate active ones
-  const existingIncidents = tx
-    .select()
-    .from(swarmIncidentsTable)
-    .where(and(eq(swarmIncidentsTable.m, missionId), isNull(swarmIncidentsTable.resolved)))
-    .all();
-
+  // Reconcile persisted incidents: resolve vanished open ones, open/re-open/escalate active ones
   let incidentsOpened = 0;
   let incidentsEscalated = 0;
   let incidentsResolved = 0;
+  let unexhaustedIncidentOpened = false;
   let curRev = mission.rev;
   const triageCandidates: StallTriageCandidate[] = [];
 
-  // Auto-resolve monitor incidents that are no longer active (never resolve forensic/dedupe incidents)
+  // Auto-resolve ONLY currently open monitor incidents that are no longer active
+  // (never touch already-resolved rows or forensic/dedupe incidents).
   for (const inc of existingIncidents) {
+    if (inc.resolved !== null) continue;
     if (!MONITOR_DETECTOR_KINDS.has(inc.kind)) continue;
     if (!activeDetected.has(inc.key)) {
       tx.update(swarmIncidentsTable)
@@ -876,8 +916,6 @@ export function runDeterministicMonitorTickInTx(params: {
     }
   }
 
-  const existingByKey = new Map(existingIncidents.map((i) => [i.key, i]));
-
   for (const [key, det] of activeDetected) {
     const prev = existingByKey.get(key);
     if (prev === undefined) {
@@ -896,6 +934,7 @@ export function runDeterministicMonitorTickInTx(params: {
         })
         .run();
       incidentsOpened += 1;
+      unexhaustedIncidentOpened = true;
       const post = makePostInTx({
         tx,
         artifacts,
@@ -938,9 +977,55 @@ export function runDeterministicMonitorTickInTx(params: {
       const tc = makeTriageCandidate(key, det, 1, false);
       if (tc !== null) triageCandidates.push(tc);
     } else {
+      if (det.suppressAlert) continue;
+
+      const wasResolved = prev.resolved !== null;
+      const evidenceJson = JSON.stringify(det.refs);
+      const canAlert =
+        prev.count < MONITOR_MAX_ALERTS &&
+        (prev.lastAlert === null || now - prev.lastAlert >= MONITOR_ALERT_SPACING_MS);
+
       // Deduplicated cap: at most 3 alerts spaced >= 10 minutes!
-      if (prev.count >= MONITOR_MAX_ALERTS) continue;
-      if (prev.lastAlert !== null && now - prev.lastAlert < MONITOR_ALERT_SPACING_MS) continue;
+      // On re-open, ALWAYS update in place while preserving opened/count/lastAlert/pinged.
+      if (!canAlert) {
+        if (wasResolved) {
+          tx.update(swarmIncidentsTable)
+            .set({ resolved: null, evidence: evidenceJson })
+            .where(and(eq(swarmIncidentsTable.m, missionId), eq(swarmIncidentsTable.key, key)))
+            .run();
+          incidentsOpened += 1;
+          if (prev.count < MONITOR_MAX_ALERTS) {
+            unexhaustedIncidentOpened = true;
+          }
+          emitSwarmRecord(
+            tx,
+            SwarmIncidentChanged,
+            {
+              v: 1,
+              mission: missionId,
+              rev: curRev,
+              at: now,
+              actorId,
+              epoch: mission.epoch,
+              key,
+              kind: det.kind,
+              state: "opened",
+              refs: det.refs,
+            },
+            {
+              mission: missionId,
+              rev: curRev,
+              at: now,
+              actorId,
+              epoch: mission.epoch,
+              sections: ["overview", "board"],
+              entityIds: [`incident:${key}`],
+              actionable: false,
+            },
+          );
+        }
+        continue;
+      }
 
       const nextCount = prev.count + 1;
       const escalating = det.kind === "unanswered-mention" && prev.pinged === 1;
@@ -949,7 +1034,7 @@ export function runDeterministicMonitorTickInTx(params: {
         : det.message;
 
       tx.update(swarmIncidentsTable)
-        .set({ lastAlert: now, count: nextCount, pinged: 1 })
+        .set({ lastAlert: now, count: nextCount, pinged: 1, resolved: null, evidence: evidenceJson })
         .where(and(eq(swarmIncidentsTable.m, missionId), eq(swarmIncidentsTable.key, key)))
         .run();
 
@@ -1009,10 +1094,12 @@ export function runDeterministicMonitorTickInTx(params: {
     (activeDetected.size === 0 ||
       [...activeDetected.keys()].some((k) => {
         const prev = existingByKey.get(k);
+        const det = activeDetected.get(k);
         const countAfterTick =
           prev === undefined
             ? 1
-            : prev.count >= MONITOR_MAX_ALERTS ||
+            : det?.suppressAlert ||
+                prev.count >= MONITOR_MAX_ALERTS ||
                 (prev.lastAlert !== null && now - prev.lastAlert < MONITOR_ALERT_SPACING_MS)
               ? prev.count
               : prev.count + 1;
@@ -1023,7 +1110,7 @@ export function runDeterministicMonitorTickInTx(params: {
     (!anyActiveWork &&
       !unexhaustedRequiredWork &&
       inactiveForMs >= MONITOR_DORMANCY_MS &&
-      incidentsOpened === 0 &&
+      !unexhaustedIncidentOpened &&
       incidentsEscalated === 0);
 
   const nextDue = dormant ? null : now + MONITOR_TICK_MS;

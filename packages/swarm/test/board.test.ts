@@ -788,4 +788,50 @@ describe("Swarm board untrusted previews and post recipients", () => {
       await ctx.home.cleanup();
     }
   });
+
+  test("channel subscribe, unsubscribe, and re-subscribe at the same boardSeq succeed cleanly", async () => {
+    const ctx = await setupMission();
+    try {
+      await ctx.host.call(swarmAdd, {
+        mission: ctx.mission,
+        key: "add-alice",
+        name: "alice",
+        brief: "Work on topic",
+      });
+      await ctx.host.call(swarmChannel, {
+        mission: ctx.mission,
+        op: "create",
+        name: "topic",
+      });
+
+      const sub1 = await ctx.host.call(swarmChannel, {
+        mission: ctx.mission,
+        op: "subscribe",
+        name: "topic",
+        member: "alice",
+      });
+      expect(sub1.channel?.subscribers).toEqual(["alice"]);
+
+      const unsub = await ctx.host.call(swarmChannel, {
+        mission: ctx.mission,
+        op: "unsubscribe",
+        name: "topic",
+        member: "alice",
+      });
+      expect(unsub.channel?.subscribers).toEqual([]);
+
+      // Re-subscribe at the exact same boardSeq without PK collision
+      const sub2 = await ctx.host.call(swarmChannel, {
+        mission: ctx.mission,
+        op: "subscribe",
+        name: "topic",
+        member: "alice",
+      });
+      expect(sub2.channel?.subscribers).toEqual(["alice"]);
+    } finally {
+      await ctx.host.close();
+      await ctx.home.cleanup();
+    }
+  });
+
 });

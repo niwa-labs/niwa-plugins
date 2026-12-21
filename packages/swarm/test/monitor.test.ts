@@ -892,4 +892,328 @@ describe("Deterministic 4-class stall monitor (0 LLM calls)", () => {
       await home2.cleanup();
     }
   });
+
+  test("unanswered-mention stays open during transient queued/working/operation-wait states and escalates without PK or idempotency conflict", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "flipflop-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const { mission } = await host.call(swarmLaunch, {
+        rootPin: { id: "root_ff", rev: 1 },
+        profile: "standard",
+        goal: "Monitor flip-flop regression",
+        key: "launch-ff",
+      });
+      await host.call(swarmAdd, { mission, key: "add-ver", name: "ver", role: "verifier", brief: "Verify" });
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting", lastActive: START })
+        .where(eq(swarmMembersTable.m, mission))
+        .run();
+
+      const mention = await host.call(swarmPost, { mission, key: "p-ver-ff", body: "@ver Check this" });
+
+      // Tick 1: opens unanswered-mention (count=1, pinged=1)
+      await clock.advance(MONITOR_TICK_MS + 1000);
+      const t1 = await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      expect(t1.incidentsOpened).toBe(1);
+
+      // Transient states triggered by monitor's own wake: queued -> working -> operation-wait
+      for (const state of ["queued", "working", "operation-wait"] as const) {
+        host.db.client
+          .update(swarmMembersTable)
+          .set({
+            state,
+            wait:
+              state === "operation-wait"
+                ? JSON.stringify({ waiting: true, kind: "operation-wait", since: clock.now(), label: "wait" })
+                : null,
+          })
+          .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "ver")))
+          .run();
+
+        await clock.advance(MONITOR_ALERT_SPACING_MS + 1000);
+        const tTransient = await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+        expect(tTransient.incidentsOpened).toBe(0);
+        expect(tTransient.incidentsEscalated).toBe(0);
+
+        const inc = host.db.client
+          .select()
+          .from(swarmIncidentsTable)
+          .where(
+            and(
+              eq(swarmIncidentsTable.m, mission),
+              eq(swarmIncidentsTable.key, `${mission}:unanswered-mention:ver:${mention.seq}`),
+            ),
+          )
+          .get()!;
+        expect(inc.resolved).toBeNull();
+        expect(inc.count).toBe(1);
+      }
+
+      // Member settles back to waiting without posting/progress -> escalates cleanly to @coordinator (count=2)
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting", wait: null, lastActive: clock.now() })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "ver")))
+        .run();
+      await clock.advance(1000);
+      const tEsc = await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      expect(tEsc.incidentsOpened).toBe(0);
+      expect(tEsc.incidentsEscalated).toBe(1);
+
+      const incAfterEsc = host.db.client
+        .select()
+        .from(swarmIncidentsTable)
+        .where(
+          and(
+            eq(swarmIncidentsTable.m, mission),
+            eq(swarmIncidentsTable.key, `${mission}:unanswered-mention:ver:${mention.seq}`),
+          ),
+        )
+        .get()!;
+      expect(incAfterEsc.resolved).toBeNull();
+      expect(incAfterEsc.count).toBe(2);
+
+      const alerts = host.db.client
+        .select()
+        .from(swarmPostsTable)
+        .where(and(eq(swarmPostsTable.m, mission), eq(swarmPostsTable.kind, "alert")))
+        .orderBy(asc(swarmPostsTable.seq))
+        .all();
+      expect(alerts.at(-1)?.inlineBody).toContain("@coordinator [stall] Escalation:");
+
+      // Leaving the mission (retiring) resolves the incident
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "retiring" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "ver")))
+        .run();
+      await clock.advance(1000);
+      await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      const incAfterRet = host.db.client
+        .select()
+        .from(swarmIncidentsTable)
+        .where(
+          and(
+            eq(swarmIncidentsTable.m, mission),
+            eq(swarmIncidentsTable.key, `${mission}:unanswered-mention:ver:${mention.seq}`),
+          ),
+        )
+        .get()!;
+      expect(incAfterRet.resolved).not.toBeNull();
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("resolved whole-swarm-idle and unread-coordinator re-open in place with updated body, respecting spacing, 3-alert cap, and dormancy", async () => {
+    const home = await tempHome();
+    const clock = testClock(START);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      swarm({
+        registerBuiltinWorkflow: false,
+        autoStartSupervisor: false,
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "reopen-repo",
+          local: home.path,
+          base: "main",
+        }),
+      }),
+    );
+    await host.serve();
+    try {
+      const { mission } = await host.call(swarmLaunch, {
+        rootPin: { id: "root_ro", rev: 1 },
+        profile: "standard",
+        goal: "Re-open invariants",
+        key: "launch-ro",
+      });
+      await host.call(swarmAdd, { mission, key: "add-w", name: "worker", brief: "Work" });
+      await host.call(swarmPlanPatch, {
+        mission,
+        key: "plan-ro",
+        baseRev: 0,
+        reason: "Required node",
+        ops: [
+          { op: "phase", id: "p1", title: "P1", ordinal: 0 },
+          { op: "thread", id: "t1", phase: "p1", ordinal: 0, title: "T1", goal: "G1" },
+          { op: "addNode", id: "core", thread: "t1", title: "Core", kind: "work", required: true, owner: "worker" },
+        ],
+      });
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting", lastActive: START })
+        .where(eq(swarmMembersTable.m, mission))
+        .run();
+
+      // Post to coordinator so both unread-coordinator and whole-swarm-idle open
+      await host.call(swarmPost, { mission, key: "p-coord", body: "@coordinator Need direction" });
+      await clock.advance(MONITOR_TICK_MS + 1000);
+      const t1 = await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      expect(t1.incidentsOpened).toBe(2);
+
+      const openedRows = host.db.client
+        .select()
+        .from(swarmIncidentsTable)
+        .where(eq(swarmIncidentsTable.m, mission))
+        .all();
+      const origIdle = openedRows.find((r) => r.kind === "whole-swarm-idle")!;
+      const origCoord = openedRows.find((r) => r.kind === "unread-coordinator")!;
+      expect(origIdle.count).toBe(1);
+      expect(origCoord.count).toBe(1);
+
+      // Legitimately resolve both by making coordinator working
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "working" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "coordinator")))
+        .run();
+      await clock.advance(1000);
+      await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      const resolvedRows = host.db.client
+        .select()
+        .from(swarmIncidentsTable)
+        .where(eq(swarmIncidentsTable.m, mission))
+        .all();
+      expect(resolvedRows.every((r) => r.resolved !== null)).toBe(true);
+
+      // Return coordinator to waiting WITHIN spacing window -> re-opens in place with NO board alert, preserving opened/count/lastAlert
+      const postsBeforeReopen = host.db.client
+        .select()
+        .from(swarmPostsTable)
+        .where(and(eq(swarmPostsTable.m, mission), eq(swarmPostsTable.kind, "alert")))
+        .all().length;
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "coordinator")))
+        .run();
+      await clock.advance(60_000);
+      const tReopenSpaced = await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      expect(tReopenSpaced.incidentsOpened).toBe(2);
+      expect(tReopenSpaced.incidentsEscalated).toBe(0);
+      expect(tReopenSpaced.dormant).toBe(false);
+
+      const postsAfterSpaced = host.db.client
+        .select()
+        .from(swarmPostsTable)
+        .where(and(eq(swarmPostsTable.m, mission), eq(swarmPostsTable.kind, "alert")))
+        .all().length;
+      expect(postsAfterSpaced).toBe(postsBeforeReopen);
+
+      const afterSpaced = host.db.client
+        .select()
+        .from(swarmIncidentsTable)
+        .where(eq(swarmIncidentsTable.m, mission))
+        .all();
+      const idleAfterSpaced = afterSpaced.find((r) => r.kind === "whole-swarm-idle")!;
+      expect(idleAfterSpaced.resolved).toBeNull();
+      expect(idleAfterSpaced.opened).toBe(origIdle.opened);
+      expect(idleAfterSpaced.count).toBe(1);
+      expect(idleAfterSpaced.lastAlert).toBe(origIdle.lastAlert);
+
+      // Resolve again, then advance past spacing -> re-opens & escalates (count=2) with updated idle duration body (no idempotency-conflict)
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "working" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "coordinator")))
+        .run();
+      await clock.advance(1000);
+      await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "coordinator")))
+        .run();
+      await clock.advance(MONITOR_ALERT_SPACING_MS + 1000);
+      const tReopenAlert2 = await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      expect(tReopenAlert2.incidentsEscalated).toBe(2);
+
+      // Resolve & advance past spacing again -> 3rd alert exhausts MONITOR_MAX_ALERTS (count=3)
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "working" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "coordinator")))
+        .run();
+      await clock.advance(1000);
+      await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "coordinator")))
+        .run();
+      await clock.advance(MONITOR_ALERT_SPACING_MS + 1000);
+      const tReopenAlert3 = await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      expect(tReopenAlert3.incidentsEscalated).toBe(2);
+
+      // Resolve & re-open AFTER cap is exhausted -> updates resolved:null, emits NO 4th alert, and disarms dormancy!
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "working" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "coordinator")))
+        .run();
+      await clock.advance(1000);
+      await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+
+      const postsAtCap = host.db.client
+        .select()
+        .from(swarmPostsTable)
+        .where(and(eq(swarmPostsTable.m, mission), eq(swarmPostsTable.kind, "alert")))
+        .all().length;
+
+      host.db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "coordinator")))
+        .run();
+      await clock.advance(MONITOR_ALERT_SPACING_MS + MONITOR_DORMANCY_MS);
+      const tAtCap = await host.call(swarmTick, { mission, epoch: 1, due: clock.now() });
+      expect(tAtCap.incidentsEscalated).toBe(0);
+      expect(tAtCap.dormant).toBe(true);
+      expect(tAtCap.nextDue).toBeNull();
+
+      const postsAfterCap = host.db.client
+        .select()
+        .from(swarmPostsTable)
+        .where(and(eq(swarmPostsTable.m, mission), eq(swarmPostsTable.kind, "alert")))
+        .all().length;
+      expect(postsAfterCap).toBe(postsAtCap);
+
+      const finalRows = host.db.client
+        .select()
+        .from(swarmIncidentsTable)
+        .where(eq(swarmIncidentsTable.m, mission))
+        .all();
+      for (const row of finalRows) {
+        expect(row.resolved).toBeNull();
+        expect(row.count).toBe(3);
+      }
+      expect(finalRows.find((r) => r.kind === "whole-swarm-idle")!.opened).toBe(origIdle.opened);
+      expect(finalRows.find((r) => r.kind === "unread-coordinator")!.opened).toBe(origCoord.opened);
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
 });

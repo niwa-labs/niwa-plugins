@@ -947,6 +947,15 @@ export function handleChannelOp(params: {
               fromSeq: curMission.boardSeq,
               toSeq: null,
             })
+            .onConflictDoUpdate({
+              target: [
+                swarmSubscriptionsTable.m,
+                swarmSubscriptionsTable.channel,
+                swarmSubscriptionsTable.member,
+                swarmSubscriptionsTable.fromSeq,
+              ],
+              set: { toSeq: null },
+            })
             .run();
         }
       } else if (op === "unsubscribe") {

@@ -600,6 +600,38 @@ describe("Projector crash handling, MCP disconnect, stoppedByUser, and circuit b
           .all().length === 1,
       10_000,
     );
+
+    // Second disconnect for m1 with different detail after reconnect must NOT throw idempotency-conflict
+    await host.emit(SessionMcpStatus, {
+      session: SessionRefSchema.parse("fake m1-mcp"),
+      server: "niwa_926aaee6",
+      status: "failed",
+      error: "second disconnect after reconnect",
+    });
+    await eventually(
+      () =>
+        host.db.client
+          .select()
+          .from(swarmPostsTable)
+          .where(and(eq(swarmPostsTable.m, mission), eq(swarmPostsTable.kind, "alert")))
+          .all()
+          .filter((p) => p.inlineBody?.includes("second disconnect after reconnect")).length === 1,
+      10_000,
+      "Expected second mcp-failure alert with updated detail after reconnect",
+    );
+    const reopenInc = host.db.client
+      .select()
+      .from(swarmIncidentsTable)
+      .where(
+        and(
+          eq(swarmIncidentsTable.m, mission),
+          eq(swarmIncidentsTable.kind, "mcp-failure"),
+          isNull(swarmIncidentsTable.resolved),
+        ),
+      )
+      .all();
+    expect(reopenInc).toHaveLength(2);
+    expect(reopenInc.some((i) => i.count === 4)).toBe(true);
   });
 
   test("persists stoppedByUser blocking mention and monitor auto-revive until owner resumes", async () => {
