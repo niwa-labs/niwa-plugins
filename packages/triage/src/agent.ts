@@ -10,7 +10,7 @@
 import { z } from "zod";
 
 import type { ActionContext, JsonSchema } from "@niwa-labs/niwa/core";
-import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
+import { sessionEnd, sessionOverview, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
 
 import type { EvidencePacket } from "./deterministic.ts";
 import { TRIAGE_READ_ONLY_ACTIONS, TriageVerdictSchema } from "./records.ts";
@@ -50,6 +50,118 @@ export function validateReadOnlyActions(actions?: readonly string[]): string[] {
   return list;
 }
 
+/** Harness kinds that can refuse a mutating built-in tool through `visible.disabledTools`. */
+const READ_ONLY_HARNESS_TOOLS = [
+  "Bash",
+  "bash",
+  "shell",
+  "Edit",
+  "edit",
+  "Write",
+  "write",
+  "MultiEdit",
+  "NotebookEdit",
+  "apply_patch",
+  "Task",
+  "TodoWrite",
+];
+
+/**
+ * Canonical argument representation for duplicate-call detection: object keys are sorted
+ * recursively, arrays keep their order, and omitted arguments compare as `{}`.
+ */
+export function normalizeToolCallArgs(input: unknown): string {
+  const canonical = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonical);
+    if (value !== null && typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(record).sort()) {
+        const child = record[key];
+        if (child !== undefined) out[key] = canonical(child);
+      }
+      return out;
+    }
+    return value;
+  };
+  try {
+    return JSON.stringify(canonical(input === undefined ? {} : input));
+  } catch {
+    return String(input);
+  }
+}
+
+export type ToolCallGuardDecision =
+  | { readonly allowed: true; readonly callNumber: number }
+  | { readonly allowed: false; readonly reason: "duplicate-call" | "budget-exhausted"; readonly message: string };
+
+/** Mechanically enforce the Tier 2 tool-call budget and ban identical repeated calls. */
+export class DiagnosticToolCallGuard {
+  readonly maxCalls: number;
+  readonly #seen = new Set<string>();
+  readonly principalIds = new Set<string>();
+  #calls = 0;
+
+  constructor(maxCalls: number) {
+    if (!Number.isSafeInteger(maxCalls) || maxCalls < 1) {
+      throw new RangeError(`triage maxToolCalls must be a positive integer, got ${String(maxCalls)}`);
+    }
+    this.maxCalls = maxCalls;
+  }
+
+  get callCount(): number {
+    return this.#calls;
+  }
+
+  get remaining(): number {
+    return Math.max(0, this.maxCalls - this.#calls);
+  }
+
+  /** Decide one tool call; only an allowed call consumes budget and is remembered. */
+  decide(name: string, input: unknown): ToolCallGuardDecision {
+    const key = `${name}:${normalizeToolCallArgs(input)}`;
+    if (this.#seen.has(key)) {
+      return {
+        allowed: false,
+        reason: "duplicate-call",
+        message: `duplicate read-only tool call rejected: ${name} with identical arguments`,
+      };
+    }
+    if (this.#calls >= this.maxCalls) {
+      return {
+        allowed: false,
+        reason: "budget-exhausted",
+        message: `Tier 2 tool-call budget exhausted (${this.maxCalls} calls)`,
+      };
+    }
+    this.#seen.add(key);
+    this.#calls += 1;
+    return { allowed: true, callNumber: this.#calls };
+  }
+
+  /** Convenience boolean form of {@link decide}. */
+  allow(name: string, input: unknown): boolean {
+    return this.decide(name, input).allowed;
+  }
+}
+
+/** Return the harness tools to disable for a harness kind/name, or undefined when unsupported. */
+export function disabledToolsForHarness(
+  kind: string | undefined,
+  name: string | undefined,
+): string[] | undefined {
+  const labels = [kind, name]
+    .filter((value): value is string => typeof value === "string" && value.length > 0)
+    .map((value) => value.toLowerCase());
+  const is = (...prefixes: string[]): boolean =>
+    labels.some((label) =>
+      prefixes.some((prefix) => label === prefix || label.startsWith(`${prefix}-`) || label.startsWith(`${prefix}_`)),
+    );
+  if (is("codex")) return ["shell", "web_search"];
+  if (is("zcode", "claude-code", "claude-sdk", "claude", "pi")) return [...READ_ONLY_HARNESS_TOOLS];
+  return undefined;
+}
+
 /** Build the JSON Schema passed to `session.start` for structured verdict output. */
 export function verdictJsonSchema(): JsonSchema {
   return z.toJSONSchema(TriageVerdictSchema, { io: "output", unrepresentable: "any" }) as JsonSchema;
@@ -71,7 +183,7 @@ Start by calling \`niwa_records_search\` (e.g. searching for ${JSON.stringify(pa
     "Your ONLY job is to diagnose why the target session or workflow run is stuck, failing, or paused.",
     "You have ONLY read-only Niwa inspection tools. Never attempt to mutate state, run shell commands, or edit files.",
     "",
-    `HARD BUDGET: Make at most ${maxToolCalls} read-only tool calls total. Do NOT repeat the same tool call with identical arguments. As soon as the root cause is clear (or once you have made ${maxToolCalls} tool calls), stop calling tools immediately and return your final JSON verdict.`,
+    `HARD BUDGET: at most ${maxToolCalls} read-only tool calls; never repeat a call with identical arguments; stop and return the JSON verdict when done.`,
     "",
     targetHint,
     "",
@@ -180,6 +292,16 @@ export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promis
   const actions = validateReadOnlyActions(input.actions);
   const prompt = buildDiagnosticPrompt(input.packet, input.maxToolCalls);
 
+  let harnessKind: string | undefined;
+  try {
+    const overview = await input.ctx.step(sessionOverview, {});
+    const selected = overview.harnesses?.find((entry) => entry.name === input.harness);
+    harnessKind = selected?.kind;
+  } catch {
+    // Hosts without session.overview (mock rigs) fall back to the harness name heuristic.
+  }
+  const disabledTools = disabledToolsForHarness(harnessKind, input.harness);
+
   // Omit `schema` on `session.start` so multi-step tool narration before the final JSON verdict
   // is not discarded as `invalid-answer` by whole-turn JSON.parse; `parseVerdictValue` enforces
   // `TriageVerdictSchema` strictly on the final JSON object returned by the turn.
@@ -189,7 +311,12 @@ export async function runDiagnosticAgent(input: RunDiagnosticAgentInput): Promis
     cwd: input.cwd,
     mode: "full",
     tools: "niwa-only",
-    visible: { actions },
+    box: { only: [{ read: "." }] },
+    // Ask rules route every Tier 2 read-only call through triage's mechanical budget/repeat guard.
+    visible: {
+      actions: actions.map((name) => ({ do: name, ask: true as const })),
+      ...(disabledTools === undefined ? {} : { disabledTools }),
+    },
     prompt,
   });
 

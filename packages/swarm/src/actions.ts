@@ -22,6 +22,7 @@ import {
   IdempotencyKeySchema,
   MAX_WAIT_TIMEOUT_MS,
   MemberNameSchema,
+  MemberStateSchema,
   MemberViewSchema,
   MetricsSnapshotSchema,
   MissionIdSchema,
@@ -335,7 +336,7 @@ export const swarmAdd = actionRef("swarm.add", {
       name: MemberNameSchema,
       brief: z.string().min(1).max(8192),
       model: ModelSpecSchema.optional(),
-      role: z.enum(["worker", "verifier"]).optional(),
+      role: z.enum(["worker", "verifier", "monitor", "narrator"]).optional(),
       workspace: WorkspaceModeSchema.optional(),
       cohort: z.string().min(1).max(64).optional(),
       fork: z.string().min(1).max(64).optional(),
@@ -423,6 +424,16 @@ export const swarmPost = actionRef("swarm.post", {
     rev: z.number().int().nonnegative(),
     seq: z.number().int().positive(),
     recipientCount: z.number().int().nonnegative(),
+    recipients: z
+      .array(
+        z.strictObject({
+          name: MemberNameSchema,
+          state: MemberStateSchema,
+          lastActiveAgeMs: z.number().int().nonnegative(),
+        }),
+      )
+      .max(16)
+      .optional(),
     rootSeq: z.number().int().positive().optional(),
   }),
 });

@@ -30,6 +30,7 @@ import {
   DEFAULT_AGENT_TIMEOUT_MS,
   DEFAULT_MAX_TOOL_CALLS,
   DiagnosticAgentError,
+  DiagnosticToolCallGuard,
   runDiagnosticAgent,
   validateReadOnlyActions,
 } from "./agent.ts";
@@ -48,7 +49,15 @@ import type { TriageAnalyzeOutput, TriageId, TriageListItem, TriageReport } from
 import { createTriageSurface, type TriageDiagnosisRow } from "./surface.ts";
 
 export * from "./records.ts";
-export { DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_MAX_TOOL_CALLS, DiagnosticAgentError, UnsafeTriageActions } from "./agent.ts";
+export {
+  DEFAULT_AGENT_TIMEOUT_MS,
+  DEFAULT_MAX_TOOL_CALLS,
+  DiagnosticAgentError,
+  DiagnosticToolCallGuard,
+  UnsafeTriageActions,
+  disabledToolsForHarness,
+  normalizeToolCallArgs,
+} from "./agent.ts";
 export { UnknownTriageSubject } from "./deterministic.ts";
 
 /** Default per-subject cooldown between automatic shadow triage runs (5 minutes). */
@@ -322,6 +331,57 @@ export function triage(options: TriageOptions = {}): Plugin {
       });
     };
 
+    // Tier 2 sessions run with ask rules on their read-only actions; this guard enforces the call
+    // budget and rejects identical repeated calls (normalized arguments) before the action runs.
+    const activeGuards = new Map<string, DiagnosticToolCallGuard>();
+    const unclaimedGuards = new Set<DiagnosticToolCallGuard>();
+    const bindGuardToSession = (info: { id: string; ref: string }, guard: DiagnosticToolCallGuard): void => {
+      if (!api.db.open) return;
+      try {
+        const row = api.db.sqlite
+          .query("SELECT mark FROM session_marks WHERE session_ref = ? ORDER BY created_at DESC LIMIT 1")
+          .get(info.ref) as { mark?: unknown } | null;
+        if (row !== null && typeof row.mark === "string" && row.mark.length > 0) {
+          guard.principalIds.add(row.mark);
+          activeGuards.set(row.mark, guard);
+          unclaimedGuards.delete(guard);
+        }
+      } catch {
+        // No session marks table in mock rigs; the asker assigns an active guard on first use.
+      }
+    };
+    let askerInstalled = false;
+    const triageAsker: Parameters<typeof api.asker>[0] = async (asked) => {
+      if (asked.principal.kind !== "session") return "unanswered";
+      let guard = activeGuards.get(asked.principal.id);
+      if (guard === undefined) {
+        const candidate = unclaimedGuards.values().next().value as DiagnosticToolCallGuard | undefined;
+        if (candidate === undefined) return "unanswered";
+        unclaimedGuards.delete(candidate);
+        candidate.principalIds.add(asked.principal.id);
+        activeGuards.set(asked.principal.id, candidate);
+        guard = candidate;
+      }
+      return guard.allow(asked.name, asked.input) ? "once" : "refused";
+    };
+    const installAsker = (): void => {
+      if (askerInstalled) return;
+      api.asker(triageAsker);
+      askerInstalled = true;
+    };
+    const uninstallAskerIfIdle = (): void => {
+      if (!askerInstalled || activeGuards.size > 0 || unclaimedGuards.size > 0) return;
+      // Restore any asker installed by an earlier plugin (for example the requests asker).
+      (api as unknown as { asker: (ask: undefined) => void }).asker(undefined);
+      askerInstalled = false;
+    };
+    const releaseGuard = (guard: DiagnosticToolCallGuard): void => {
+      unclaimedGuards.delete(guard);
+      for (const principalId of guard.principalIds) activeGuards.delete(principalId);
+      guard.principalIds.clear();
+      uninstallAskerIfIdle();
+    };
+
     const claimAutoCooldown = (subject: string, current: number): boolean => {
       if (!api.db.open) return true;
       return api.db.transaction((tx) => {
@@ -395,6 +455,10 @@ export function triage(options: TriageOptions = {}): Plugin {
               escalationNote: "Tier 2 escalation skipped: no triage harness configured",
             };
           } else {
+            const maxToolCalls = input.maxToolCalls ?? defaultMaxToolCalls;
+            const guard = new DiagnosticToolCallGuard(maxToolCalls);
+            unclaimedGuards.add(guard);
+            installAsker();
             try {
               const agentResult = await runDiagnosticAgent({
                 ctx,
@@ -403,9 +467,12 @@ export function triage(options: TriageOptions = {}): Plugin {
                 model,
                 cwd: options.cwd ?? process.cwd(),
                 actions: resolveCallerActions(ctx.caller),
-                maxToolCalls: input.maxToolCalls ?? defaultMaxToolCalls,
+                maxToolCalls,
                 timeoutMs: input.timeoutMs ?? defaultTimeoutMs,
-                onSessionStarted: rememberOwnSession,
+                onSessionStarted: (info) => {
+                  rememberOwnSession(info);
+                  bindGuardToSession(info, guard);
+                },
               });
               const finishedAt = now();
               report = {
@@ -436,6 +503,8 @@ export function triage(options: TriageOptions = {}): Plugin {
                 at: finishedAt,
                 escalationNote: `Tier 2 agent failed and fell back to Tier 1: ${message}`,
               };
+            } finally {
+              releaseGuard(guard);
             }
           }
 

@@ -52,6 +52,7 @@ import {
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
 import { SwarmChannelChanged, SwarmCursorAdvanced, SwarmPosted, SwarmWaitChanged } from "./records.ts";
+import { escapeUntrustedTags } from "./untrusted.ts";
 
 export interface ParsedTokens {
   readonly members: string[];
@@ -186,7 +187,7 @@ function levenshtein(a: string, b: string): number {
 }
 
 export function previewOfBody(body: string): string {
-  const oneLine = body.replace(/\s+/g, " ").trim();
+  const oneLine = escapeUntrustedTags(body.replace(/\s+/g, " ").trim());
   return oneLine.length <= 160 ? oneLine : `${oneLine.slice(0, 157)}...`;
 }
 
@@ -204,7 +205,13 @@ export function makePostInTx(params: {
   now: number;
   suppressRecipient?: string;
   bypassMemberCheck?: boolean;
-}): { rev: number; seq: number; recipientCount: number; rootSeq?: number } {
+}): {
+  rev: number;
+  seq: number;
+  recipientCount: number;
+  recipients?: Array<{ name: string; state: MemberState; lastActiveAgeMs: number }>;
+  rootSeq?: number;
+} {
   const { tx, artifacts, missionId, actor, key, body, now } = params;
   const channel = params.channel ?? "main";
   const kind: PostKind = params.kind ?? "message";
@@ -276,15 +283,35 @@ export function makePostInTx(params: {
     }
     void opDigest;
     void existingDigest;
-    const inboxCount = tx
-      .select({ count: sql<number>`count(*)` })
+    const existingInbox = tx
+      .select({ member: swarmInboxTable.member })
       .from(swarmInboxTable)
       .where(and(eq(swarmInboxTable.m, missionId), eq(swarmInboxTable.seq, existingPost.seq)))
-      .get()?.count ?? 0;
+      .all();
+    const existingNames = existingInbox.map((row) => row.member);
+    const existingMembers = existingNames.length === 0
+      ? []
+      : tx
+          .select({ name: swarmMembersTable.name, state: swarmMembersTable.state, lastActive: swarmMembersTable.lastActive })
+          .from(swarmMembersTable)
+          .where(and(eq(swarmMembersTable.m, missionId), inArray(swarmMembersTable.name, existingNames)))
+          .all();
+    const existingByName = new Map(existingMembers.map((m) => [m.name, m]));
+    const replayRecipients = existingNames
+      .map((name) => existingByName.get(name))
+      .filter((m): m is (typeof existingMembers)[number] => m !== undefined)
+      .map((m) => ({
+        name: m.name,
+        state: m.state as MemberState,
+        lastActiveAgeMs: Math.max(0, now - m.lastActive),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 16);
     return {
       rev: mission.rev,
       seq: existingPost.seq,
-      recipientCount: inboxCount,
+      recipientCount: existingInbox.length,
+      ...(replayRecipients.length > 0 ? { recipients: replayRecipients } : {}),
       ...(existingConv ? { rootSeq: existingConv.rootSeq } : {}),
     };
   }
@@ -645,10 +672,22 @@ export function makePostInTx(params: {
     }
   }
 
+  const recipientDetails = [...recipients.keys()]
+    .map((name) => eligibleByName.get(name))
+    .filter((m): m is (typeof eligibleMembers)[number] => m !== undefined)
+    .map((m) => ({
+      name: m.name,
+      state: m.state as MemberState,
+      lastActiveAgeMs: Math.max(0, now - m.lastActive),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, 16);
+
   return {
     rev: finalRev,
     seq,
     recipientCount: recipients.size,
+    ...(recipientDetails.length > 0 ? { recipients: recipientDetails } : {}),
     ...(params.replyTo !== undefined ? { rootSeq: resolvedRootSeq } : {}),
   };
 }
@@ -1213,7 +1252,7 @@ function hydratePostView(
     kind: row.kind as PostKind,
     ...(row.inlineBody !== null ? { body: row.inlineBody } : { truncated: true }),
     bodyRef: row.bodyRef,
-    preview: row.preview,
+    preview: escapeUntrustedTags(row.preview),
     refs,
     addresses,
     replyTo: conv?.parentSeq ?? null,

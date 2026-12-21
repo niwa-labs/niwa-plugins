@@ -5,7 +5,7 @@ import { action, record } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { Plugin } from "@niwa-labs/niwa/plugin";
 import { sessionEnd, sessionStart, sessionTurnWait } from "@niwa-labs/niwa/sessions/records";
-import { createNiwa, eventually, tempHome, testClock } from "@niwa-labs/niwa/testing";
+import { actorHarness, baseStack, createNiwa, eventually, openBoxes, sessions, tempHome, testClock } from "@niwa-labs/niwa/testing";
 import type { TestClock } from "@niwa-labs/niwa/testing";
 import { WatchStuck, runSubject, sessionSubject } from "@niwa-labs/niwa-watch/records";
 import { RunPaused } from "@niwa-labs/niwa/workflow/records";
@@ -20,7 +20,7 @@ import {
   triageGet,
   triageList,
 } from "../src/index.ts";
-import { parseVerdictValue } from "../src/agent.ts";
+import { DiagnosticToolCallGuard, normalizeToolCallArgs, parseVerdictValue } from "../src/agent.ts";
 import type { TriageId, TriageVerdict } from "../src/index.ts";
 
 const START = 1_700_000_000_000;
@@ -85,7 +85,11 @@ interface MockStartCall {
   readonly model?: string;
   readonly mode?: string;
   readonly tools?: unknown;
-  readonly visible?: { readonly actions?: readonly string[] };
+  readonly box?: unknown;
+  readonly visible?: {
+    readonly actions?: readonly (string | { readonly do: string; readonly ask?: boolean })[];
+    readonly disabledTools?: readonly string[];
+  };
   readonly schema?: unknown;
   readonly prompt: unknown;
 }
@@ -149,7 +153,8 @@ function mockSessionsHarness(initialVerdict?: TriageVerdict): MockSessionsHarnes
             model: input.model,
             mode: input.mode,
             tools: input.tools,
-            visible: input.visible as { readonly actions?: readonly string[] } | undefined,
+            box: (input as { box?: unknown }).box,
+            visible: input.visible as MockStartCall["visible"],
             schema: input.schema,
             prompt: input.prompt,
           });
@@ -335,13 +340,19 @@ test("Tier 2 escalates grey-zone silent stall with niwa-only read-only tools and
     expect(launch.model).toBe("minimax/MiniMax-M3.1-Flash");
     expect(launch.mode).toBe("full");
     expect(launch.tools).toBe("niwa-only");
-    expect(launch.visible?.actions).toEqual([...TRIAGE_READ_ONLY_ACTIONS]);
-    expect(launch.visible?.actions).not.toContain("session.send");
-    expect(launch.visible?.actions).not.toContain("session.end");
-    expect(launch.visible?.actions).not.toContain("workflow.cancel");
+    expect(launch.box).toEqual({ only: [{ read: "." }] });
+    const actionNames = (launch.visible?.actions ?? []).map((spec) => typeof spec === "string" ? spec : spec.do);
+    expect(actionNames).toEqual([...TRIAGE_READ_ONLY_ACTIONS]);
+    expect((launch.visible?.actions ?? []).every((spec) => typeof spec === "object" && spec.ask === true)).toBe(true);
+    expect(actionNames).not.toContain("session.send");
+    expect(actionNames).not.toContain("session.end");
+    expect(actionNames).not.toContain("workflow.cancel");
+    // ncode does not support disabledTools; the read-only box still confines the session.
+    expect(launch.visible?.disabledTools).toBeUndefined();
     const promptText = JSON.stringify(launch.prompt);
     expect(promptText).toContain("s-dddddd");
     expect(promptText).toContain("HARD BUDGET");
+    expect(promptText).not.toContain("Make at most");
     expect(promptText).toContain("recommendedAction");
 
     // Verify ephemeral triage session was ended in finally.
@@ -578,3 +589,97 @@ test("triage plugin declares its summary", () => {
   expect(triage().summary).toBe("Diagnose stuck or failing runs and sessions");
 });
 
+
+
+test("Tier 2 disables mutating harness tools only on supporting harnesses", async () => {
+  await withRig(triage({ harness: "ncode-flash", auto: false }), async ({ niwa, mock }) => {
+    await niwa.emit(FixtureSessionStarted, { session: TARGET_REF, id: "s-eeeeee" });
+    await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "agent", harness: "zcode-flash" });
+    await niwa.call(triageAnalyze, { subject: TARGET_SUBJECT, mode: "agent", harness: "ncode-flash" });
+    expect(mock.starts).toHaveLength(2);
+    expect(mock.starts[0]?.visible?.disabledTools).toContain("Bash");
+    expect(mock.starts[0]?.box).toEqual({ only: [{ read: "." }] });
+    expect(mock.starts[1]?.visible?.disabledTools).toBeUndefined();
+    expect(mock.starts[1]?.box).toEqual({ only: [{ read: "." }] });
+  });
+});
+
+test("DiagnosticToolCallGuard normalizes arguments and mechanically enforces budget and repeats", () => {
+  expect(normalizeToolCallArgs({ b: 2, a: { d: 4, c: 3 } })).toBe(
+    normalizeToolCallArgs({ a: { c: 3, d: 4 }, b: 2 }),
+  );
+  const guard = new DiagnosticToolCallGuard(2);
+  expect(guard.decide("session.read", { b: 1, a: 2 }).allowed).toBe(true);
+  const repeated = guard.decide("session.read", { a: 2, b: 1 });
+  expect(repeated.allowed).toBe(false);
+  if (!repeated.allowed) expect(repeated.reason).toBe("duplicate-call");
+  expect(guard.callCount).toBe(1);
+  expect(guard.decide("session.read", { a: 3 }).allowed).toBe(true);
+  const exhausted = guard.decide("session.list", {});
+  expect(exhausted.allowed).toBe(false);
+  if (!exhausted.allowed) expect(exhausted.reason).toBe("budget-exhausted");
+  expect(guard.remaining).toBe(0);
+});
+
+test("Tier 2 mechanically denies repeated and over-budget tool calls through ask rules", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  const outcomes: Array<{ tool: string; ok: boolean; message?: string }> = [];
+  const actor = actorHarness({
+    id: "actor-harness",
+    host,
+    actor: async (ctx) => {
+      const call = async (tool: string, input: Record<string, unknown>) => {
+        try {
+          await ctx.callTool(tool, input);
+          outcomes.push({ tool, ok: true });
+        } catch (error) {
+          outcomes.push({ tool, ok: false, message: error instanceof Error ? error.message : String(error) });
+        }
+      };
+      await call("session.running", { limit: 1 });
+      await call("session.running", { limit: 1 });
+      await call("session.list", { limit: 1 });
+      await call("harness.list", { limit: 1 });
+      return {
+        text: JSON.stringify({
+          category: "unknown",
+          confidence: "low",
+          summary: "Mechanical call guard exercised.",
+          recommendedAction: "none",
+          evidence: ["Tier 2 ask rules exercised the guard"],
+        }),
+      };
+    },
+  });
+  const stack = baseStack({ harnesses: [actor.binding], sandbox: openBoxes() });
+  host.use(
+    ...stack.plugins.filter((plugin) => plugin.name !== "sessions"),
+    sessions({
+      harnesses: [actor.binding],
+      sandbox: openBoxes(),
+      niwaMcp: { command: "echo", args: [] },
+    }),
+    triage({ harness: "actor-harness", auto: false, maxToolCalls: 2 }),
+  );
+  await host.serve();
+  try {
+    const report = await host.call(triageAnalyze, {
+      subject: "session:actor-harness target",
+      mode: "agent",
+      maxToolCalls: 2,
+    });
+    expect(report.tier).toBe("agent");
+    expect(outcomes).toHaveLength(4);
+    expect(outcomes[0]?.ok).toBe(true);
+    expect(outcomes[1]?.ok).toBe(false);
+    expect(outcomes[1]?.message ?? "").toMatch(/duplicate|denied|refused/i);
+    expect(outcomes[2]?.ok).toBe(true);
+    expect(outcomes[3]?.ok).toBe(false);
+    expect(outcomes[3]?.message ?? "").toMatch(/budget|denied|refused/i);
+  } finally {
+    await actor.dispose();
+    await host.close();
+    await home.cleanup();
+  }
+});
