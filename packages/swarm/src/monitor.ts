@@ -1,4 +1,6 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { z } from "zod";
+import { actionRef } from "@niwa-labs/niwa/core";
 import type { PluginDb } from "@niwa-labs/niwa/plugin";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
 import { makePostInTx } from "./board.ts";
@@ -7,19 +9,22 @@ import {
   MONITOR_DORMANCY_MS,
   MONITOR_MAX_ALERTS,
   MONITOR_TICK_MS,
-  TERMINAL_MISSION_STATES,
 } from "./contracts.ts";
 import type { AttentionItem, AttentionPriority, MissionState } from "./contracts.ts";
 import {
+  swarmAssignmentsTable,
   swarmDecisionsTable,
   swarmEdgesTable,
+  swarmGenerationsTable,
   swarmInboxTable,
   swarmIncidentsTable,
   swarmJobsTable,
   swarmMembersTable,
   swarmMissionsTable,
   swarmNodesTable,
+  swarmPlansTable,
   swarmPostsTable,
+  swarmSegmentsTable,
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
 import { SwarmIncidentChanged } from "./records.ts";
@@ -28,7 +33,229 @@ export type IncidentKind =
   | "unaddressed-result"
   | "unread-coordinator"
   | "unanswered-mention"
-  | "circular-wait";
+  | "circular-wait"
+  | "whole-swarm-idle";
+
+export interface StallTriageOptions {
+  /** Enable optional triage.analyze enrichment when @niwa-labs/niwa-triage is installed. Default true. */
+  readonly enabled?: boolean;
+  /** Requested triage.analyze execution mode. Default "auto". */
+  readonly mode?: "auto" | "deterministic" | "agent";
+  /** Optional max read-only tool calls forwarded to triage.analyze. */
+  readonly maxToolCalls?: number;
+  /** Bounded timeout in ms waiting for triage.analyze before degrading silently. Default 15000. */
+  readonly timeoutMs?: number;
+}
+
+export interface ResolvedStallTriageConfig {
+  readonly enabled: boolean;
+  readonly mode: "auto" | "deterministic" | "agent";
+  readonly maxToolCalls?: number;
+  readonly timeoutMs: number;
+}
+
+export const DEFAULT_STALL_TRIAGE_TIMEOUT_MS = 15_000;
+
+export function resolveStallTriageConfig(
+  opt: boolean | StallTriageOptions | undefined,
+): ResolvedStallTriageConfig {
+  if (opt === false) {
+    return { enabled: false, mode: "auto", timeoutMs: DEFAULT_STALL_TRIAGE_TIMEOUT_MS };
+  }
+  if (opt === true || opt === undefined) {
+    return { enabled: true, mode: "auto", timeoutMs: DEFAULT_STALL_TRIAGE_TIMEOUT_MS };
+  }
+  return {
+    enabled: opt.enabled !== false,
+    mode: opt.mode ?? "auto",
+    ...(opt.maxToolCalls !== undefined ? { maxToolCalls: opt.maxToolCalls } : {}),
+    timeoutMs:
+      typeof opt.timeoutMs === "number" && opt.timeoutMs > 0
+        ? Math.min(opt.timeoutMs, 600_000)
+        : DEFAULT_STALL_TRIAGE_TIMEOUT_MS,
+  };
+}
+
+/**
+ * Local action reference for optional `@niwa-labs/niwa-triage` integration.
+ * Keeps `@niwa-labs/niwa-swarm` completely independent with zero hard dependency on `niwa-triage`.
+ */
+export const optionalTriageAnalyzeRef = actionRef("triage.analyze", {
+  description: "Optional bridge to host triage.analyze when @niwa-labs/niwa-triage is installed.",
+  input: z.object({
+    subject: z.string().min(1),
+    mode: z.enum(["auto", "deterministic", "agent"]).optional(),
+    trigger: z.enum(["watch.stuck", "workflow.run.paused", "manual"]).optional(),
+    maxToolCalls: z.number().int().min(1).max(12).optional(),
+    timeoutMs: z.number().int().min(1).max(600_000).optional(),
+    reason: z.string().optional(),
+    includeReport: z.boolean().optional(),
+  }),
+  output: z.object({
+    id: z.string().min(1),
+    subject: z.string().min(1),
+    tier: z.enum(["deterministic", "agent"]),
+    at: z.number().int().nonnegative(),
+    verdict: z.object({
+      category: z.string().min(1),
+      confidence: z.string().min(1),
+      summary: z.string().min(1),
+      recommendedAction: z.string().optional(),
+      evidence: z.array(z.string()).optional(),
+      suggestedFix: z.string().optional(),
+    }),
+  }),
+});
+
+export interface StallTriageVerdictResult {
+  readonly id: string;
+  readonly subject: string;
+  readonly tier: "deterministic" | "agent";
+  readonly verdict: {
+    readonly category: string;
+    readonly confidence: string;
+    readonly summary: string;
+    readonly recommendedAction?: string;
+    readonly suggestedFix?: string;
+  };
+}
+
+export interface StallTriageCandidate {
+  readonly incidentKey: string;
+  readonly kind: IncidentKind;
+  readonly alertCount: number;
+  readonly escalating: boolean;
+  readonly subject: string;
+  readonly reason: string;
+  readonly stalledMember?: string;
+  readonly stalledSession?: string;
+}
+
+export interface StallTriageContextMember {
+  readonly name: string;
+  readonly role: string;
+  readonly state: string;
+  readonly harness: string;
+  readonly model: string;
+  readonly session: string | null;
+  readonly lastPostAt: number | null;
+  readonly lastActive: number;
+}
+
+export interface StallTriageContextPost {
+  readonly seq: number;
+  readonly author: string;
+  readonly preview: string;
+  readonly created: number;
+}
+
+export interface StallTriageContextNode {
+  readonly id: string;
+  readonly state: string;
+  readonly owner: string | null;
+}
+
+export interface StallTriageContextInput {
+  readonly missionId: string;
+  readonly kind: IncidentKind;
+  readonly refs: readonly string[];
+  readonly now: number;
+  readonly missionRun?: string | null;
+  readonly stalledMember?: StallTriageContextMember | null;
+  readonly referencedPosts?: readonly StallTriageContextPost[];
+  readonly openRequiredNodes?: readonly StallTriageContextNode[];
+  readonly idleMembers?: readonly { readonly name: string; readonly state: string }[];
+}
+
+export interface StallTriageContext {
+  readonly subject: string | null;
+  readonly reason: string;
+}
+
+function formatAgeMs(deltaMs: number): string {
+  const clamped = Math.max(0, deltaMs);
+  const secs = Math.floor(clamped / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  return `${hours}h${mins % 60}m`;
+}
+
+function clampText(text: string, max: number): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length <= max ? oneLine : `${oneLine.slice(0, Math.max(0, max - 3))}...`;
+}
+
+/**
+ * Assemble a concise, bounded context note and preferred triage subject for `triage.analyze`.
+ * Prefers the silent/stalled member's current Niwa session id (`s-...`), falling back to the
+ * mission supervisor run id (`run-...`) when no single member is identified.
+ */
+export function buildStallTriageContext(input: StallTriageContextInput): StallTriageContext {
+  const session = input.stalledMember?.session?.trim() || "";
+  const run = input.missionRun?.trim() || "";
+  const subject = session.length > 0 ? session : run.length > 0 ? run : null;
+
+  const lines: string[] = [`Swarm stall mission=${input.missionId} kind=${input.kind}`];
+  if (input.stalledMember) {
+    const m = input.stalledMember;
+    const sincePost = m.lastPostAt === null ? "never" : formatAgeMs(input.now - m.lastPostAt);
+    const sinceActive = formatAgeMs(input.now - m.lastActive);
+    lines.push(
+      `member=@${m.name} role=${m.role} state=${m.state} harness=${m.harness} model=${m.model} session=${m.session ?? "none"} sinceLastPost=${sincePost} sinceLastActive=${sinceActive}`,
+    );
+  }
+  if (input.idleMembers && input.idleMembers.length > 0) {
+    const listed = input.idleMembers
+      .slice(0, 10)
+      .map((m) => `@${m.name}(${m.state})`)
+      .join(", ");
+    const extra = input.idleMembers.length > 10 ? ` +${input.idleMembers.length - 10}` : "";
+    lines.push(`idle=${listed}${extra}`);
+  }
+  if (input.referencedPosts && input.referencedPosts.length > 0) {
+    const refs = input.referencedPosts
+      .slice(0, 6)
+      .map((p) => `#${p.seq} (@${p.author}, ${formatAgeMs(input.now - p.created)} ago: "${clampText(p.preview, 80)}")`)
+      .join("; ");
+    lines.push(`posts=${refs}`);
+  } else if (input.refs.length > 0) {
+    lines.push(`refs=${input.refs.slice(0, 8).join(", ")}`);
+  }
+  if (input.openRequiredNodes && input.openRequiredNodes.length > 0) {
+    const nodes = input.openRequiredNodes
+      .slice(0, 8)
+      .map((n) => `${n.id}(${n.state}${n.owner ? `,owner=@${n.owner}` : ""})`)
+      .join(", ");
+    const extra = input.openRequiredNodes.length > 8 ? ` +${input.openRequiredNodes.length - 8}` : "";
+    lines.push(`openRequiredNodes=${nodes}${extra}`);
+  }
+
+  const raw = lines.join("\n");
+  return {
+    subject,
+    reason: raw.length <= 1400 ? raw : `${raw.slice(0, 1397)}...`,
+  };
+}
+
+/** Format a concise `@coordinator [stall-triage]` follow-up board post from a triage verdict. */
+export function formatStallTriageNote(
+  candidate: Pick<StallTriageCandidate, "kind" | "stalledMember">,
+  result: StallTriageVerdictResult,
+): string {
+  const memberPart = candidate.stalledMember ? ` member=@${candidate.stalledMember}` : "";
+  const action = result.verdict.recommendedAction ?? "inspect-manually";
+  const summary = clampText(result.verdict.summary, 400);
+  const fix = result.verdict.suggestedFix ? clampText(result.verdict.suggestedFix, 240) : undefined;
+  const parts = [
+    `@coordinator [stall-triage] ${candidate.kind}${memberPart}`,
+    `triageId=${result.id}`,
+    `category=${result.verdict.category}`,
+    `recommendedAction=${action}`,
+  ];
+  return `${parts.join(" ")} — ${summary}${fix ? ` Suggested fix: ${fix}` : ""}`;
+}
 
 export interface WaitEdge {
   readonly from: string;
@@ -128,17 +355,19 @@ export interface MonitorTickResult {
   readonly incidentsResolved: number;
   readonly dormant: boolean;
   readonly nextDue: number | null;
+  readonly triageCandidates: readonly StallTriageCandidate[];
 }
 
 /**
- * Deterministic 4-class stall monitor tick (ZERO LLM calls! Section 3.6):
+ * Deterministic 5-class stall monitor tick (ZERO LLM calls!):
  * 1. Unaddressed result (result/checkpoint/done with no recipient or ack after 1 tick)
  * 2. Unread coordinator work (coordinator waiting with actionable unread inbox)
- * 3. Unanswered mention (eligible recipient has no ack/reply/progress after 1 tick -> re-ping once, escalate next)
+ * 3. Unanswered mention (non-exempt recipient has no post/node/segment progress after 1 tick -> re-ping once, escalate next)
  * 4. Circular wait (Tarjan SCC on explicit waitingOn + unresolved work deps, no runnable exit)
+ * 5. Whole-swarm idle (every live non-killed member is waiting/stopped, no active build/decision, required nodes unaccepted >= 1 tick)
  *
  * Suppressed during: paused/terminal mission, generic operation-wait, active provider work, builds, open human decisions.
- * Enforces max 3 alerts per unresolved incident spaced >= 10 minutes, and 15-minute dormancy disarming.
+ * Enforces max 3 alerts per unresolved incident spaced >= 10 minutes, and avoids premature dormancy while required nodes remain unaccepted.
  */
 export function runDeterministicMonitorTickInTx(params: {
   tx: SwarmTx;
@@ -156,7 +385,15 @@ export function runDeterministicMonitorTickInTx(params: {
     .where(eq(swarmMissionsTable.id, missionId))
     .get();
   if (mission === undefined) {
-    return { rev: 0, incidentsOpened: 0, incidentsEscalated: 0, incidentsResolved: 0, dormant: true, nextDue: null };
+    return {
+      rev: 0,
+      incidentsOpened: 0,
+      incidentsEscalated: 0,
+      incidentsResolved: 0,
+      dormant: true,
+      nextDue: null,
+      triageCandidates: [],
+    };
   }
 
   const mState = mission.state as MissionState;
@@ -173,6 +410,7 @@ export function runDeterministicMonitorTickInTx(params: {
       incidentsResolved: 0,
       dormant: true,
       nextDue: null,
+      triageCandidates: [],
     };
   }
 
@@ -182,6 +420,19 @@ export function runDeterministicMonitorTickInTx(params: {
     .where(eq(swarmMembersTable.m, missionId))
     .all();
   const membersByName = new Map(members.map((m) => [m.name, m]));
+
+  const currentGenerations = tx
+    .select()
+    .from(swarmGenerationsTable)
+    .where(and(eq(swarmGenerationsTable.m, missionId), eq(swarmGenerationsTable.isCurrent, 1)))
+    .all();
+  const memberNameById = new Map(members.map((m) => [m.id, m.name]));
+  const sessionByMember = new Map<string, string>();
+  for (const g of currentGenerations) {
+    if (!g.session) continue;
+    const name = memberNameById.get(g.member) ?? g.member;
+    sessionByMember.set(name, g.session);
+  }
 
   // Check for active builds or open human decisions (suppression contexts)
   const activeBuilds = new Set(
@@ -223,21 +474,98 @@ export function runDeterministicMonitorTickInTx(params: {
   }
   const hasActiveBuildOrDecision = activeBuilds.size > 0 || openDecisions.length > 0;
 
-  // Check coordinator "done" post or 15-minute inactivity dormancy
+  // Posts and meaningful activity timestamp (system alerts must not reset idle/dormancy clocks)
   const allPosts = tx
     .select()
     .from(swarmPostsTable)
     .where(eq(swarmPostsTable.m, missionId))
     .orderBy(asc(swarmPostsTable.seq))
     .all();
+  const postsBySeq = new Map(allPosts.map((p) => [p.seq, p]));
+  const nonAlertPosts = allPosts.filter((p) => p.kind !== "alert" && p.authorKind !== "system");
+  const latestAlert = allPosts.findLast((p) => p.kind === "alert" && p.authorKind === "system");
+  const lastPlan = tx
+    .select({ at: swarmPlansTable.at })
+    .from(swarmPlansTable)
+    .where(eq(swarmPlansTable.m, missionId))
+    .orderBy(desc(swarmPlansTable.rev))
+    .limit(1)
+    .get();
   const coordinatorDone = allPosts.some((p) => p.author === "coordinator" && p.kind === "done");
-  const inactiveForMs = now - mission.lastActivityAt;
+  const lastMeaningfulAt = Math.max(
+    mission.created,
+    nonAlertPosts.at(-1)?.created ?? 0,
+    lastPlan?.at ?? 0,
+    latestAlert !== undefined && mission.lastActivityAt === latestAlert.created ? 0 : mission.lastActivityAt,
+  );
+  const inactiveForMs = now - lastMeaningfulAt;
 
-  // Active detected incidents this tick: key -> { kind, summary, targetToNotify, evidenceRefs }
-  const activeDetected = new Map<
-    string,
-    { kind: IncidentKind; message: string; notify: string; refs: string[] }
-  >();
+  // Load nodes and segments once for progress checks, circular-wait detection, and whole-swarm-idle
+  const allNonCoordNodes = tx
+    .select()
+    .from(swarmNodesTable)
+    .where(eq(swarmNodesTable.m, missionId))
+    .all()
+    .filter((n) => n.kind !== "coordination");
+  const nodes = allNonCoordNodes.filter(
+    (n) => n.state !== "accepted" && n.state !== "superseded" && n.state !== "dropped",
+  );
+  const nodesById = new Map(nodes.map((n) => [n.id, n]));
+  const unacceptedRequiredNodes = nodes.filter((n) => n.required === 1);
+
+  const segments = tx
+    .select()
+    .from(swarmSegmentsTable)
+    .where(eq(swarmSegmentsTable.m, missionId))
+    .all();
+  const assignments = tx
+    .select()
+    .from(swarmAssignmentsTable)
+    .where(eq(swarmAssignmentsTable.m, missionId))
+    .all();
+
+  const latestProgressAtByMember = new Map<string, number>();
+  const bumpProgress = (member: string | null | undefined, at: number | null | undefined) => {
+    if (!member || typeof at !== "number" || at <= 0) return;
+    const prev = latestProgressAtByMember.get(member) ?? 0;
+    if (at > prev) latestProgressAtByMember.set(member, at);
+  };
+  for (const seg of segments) {
+    if (seg.ended !== null) bumpProgress(seg.member, seg.ended);
+  }
+  for (const asg of assignments) {
+    if (asg.ended !== null) bumpProgress(asg.member, asg.ended);
+  }
+  // Scan all non-coordination nodes (including accepted nodes where reviewers record acceptance evidence)
+  for (const n of allNonCoordNodes) {
+    try {
+      const ev = JSON.parse(n.evidence) as Array<{ at?: number; by?: string }>;
+      for (const e of ev) {
+        if (typeof e.at !== "number") continue;
+        bumpProgress(e.by ?? n.owner, e.at);
+        bumpProgress(n.owner, e.at);
+      }
+    } catch {
+      // Ignore malformed evidence JSON
+    }
+  }
+
+  const latestPostAtByMember = new Map<string, number>();
+  for (const p of nonAlertPosts) {
+    const prev = latestPostAtByMember.get(p.author) ?? 0;
+    if (p.created > prev) latestPostAtByMember.set(p.author, p.created);
+  }
+
+  // Active detected incidents this tick
+  interface DetectedIncident {
+    readonly kind: IncidentKind;
+    readonly message: string;
+    readonly notify: string;
+    readonly refs: string[];
+    readonly refSeqs: number[];
+    readonly stalledMember?: string;
+  }
+  const activeDetected = new Map<string, DetectedIncident>();
 
   // --- Detector 1: Unaddressed result ---
   // Result/checkpoint/done with zero intended recipients after 1 tick (MONITOR_TICK_MS)
@@ -271,6 +599,8 @@ export function runDeterministicMonitorTickInTx(params: {
           kind: "unaddressed-result",
           notify: lead,
           refs: [`#${post.seq}`],
+          refSeqs: [post.seq],
+          stalledMember: post.author,
           message: `@${lead} Unaddressed ${post.kind} #${post.seq} from ${post.author} has no recipient or acknowledgement. Consider routing or reviewing #${post.seq}.`,
         });
       }
@@ -282,49 +612,56 @@ export function runDeterministicMonitorTickInTx(params: {
   if (coord !== undefined && coord.state === "waiting" && !exemptMembers.has("coordinator")) {
     const unreadForCoord = inboxRows.filter((r) => {
       if (r.member !== "coordinator" || (r.state !== "pending" && r.state !== "delivered")) return false;
-      const p = allPosts.find((post) => post.seq === r.seq);
+      const p = postsBySeq.get(r.seq);
       if (p === undefined || p.kind === "alert" || p.authorKind === "system") return false;
       return now - p.created >= MONITOR_TICK_MS;
     });
     if (unreadForCoord.length > 0) {
       const oldestSeq = Math.min(...unreadForCoord.map((r) => r.seq));
-      const seqList = unreadForCoord.slice(0, 8).map((r) => `#${r.seq}`);
+      const seqNums = unreadForCoord.slice(0, 8).map((r) => r.seq);
+      const seqList = seqNums.map((s) => `#${s}`);
       const key = `${missionId}:unread-coordinator:coordinator:${oldestSeq}`;
       activeDetected.set(key, {
         kind: "unread-coordinator",
         notify: "coordinator",
         refs: seqList,
+        refSeqs: seqNums,
+        stalledMember: "coordinator",
         message: `@coordinator Actionable unread posts awaiting coordinator attention: ${seqList.join(", ")}.`,
       });
     }
   }
 
   // --- Detector 3: Unanswered mention ---
-  // Recipient has no ack/reply/progress after 1 eligible tick (suppressed if exempt!)
+  // Recipient is waiting/stopped (not exempt) and has NOT posted nor updated owned node/segment
+  // progress after the mention. Do NOT suppress on `lastActive` alone — a session that runs a turn
+  // and returns silently (e.g. lost MCP or failed turn) must still trigger stall detection!
   for (const row of inboxRows) {
     if (row.member === "coordinator") continue; // covered by Detector 2
     if (row.state === "seen") continue;
     if (row.reason.startsWith("channel:")) continue; // ordinary channel broadcast is not an explicit mention
     if (exemptMembers.has(row.member)) continue;
 
-    const post = allPosts.find((p) => p.seq === row.seq);
+    const post = postsBySeq.get(row.seq);
     if (post === undefined || post.kind === "alert" || post.authorKind === "system") continue;
     if (now - post.created < MONITOR_TICK_MS) continue;
 
-    // Check if recipient posted or made progress AFTER this mention
     const recipient = membersByName.get(row.member);
     if (recipient === undefined) continue;
     const respondedAfter = allPosts.some(
       (p) => p.seq > post.seq && p.author === row.member,
     );
-    if (respondedAfter || recipient.lastActive > post.created + MONITOR_TICK_MS) continue;
+    const progressedAfter = (latestProgressAtByMember.get(row.member) ?? 0) > post.created;
+    if (respondedAfter || progressedAfter) continue;
 
     const key = `${missionId}:unanswered-mention:${row.member}:${row.seq}`;
     activeDetected.set(key, {
       kind: "unanswered-mention",
       notify: row.member,
       refs: [`#${row.seq}`],
-      message: `@${row.member} Mention in #${row.seq} from ${post.author} awaits acknowledgement or progress.`,
+      refSeqs: [post.seq],
+      stalledMember: row.member,
+      message: `@${row.member} [stall] Mention in #${post.seq} from ${post.author} awaits acknowledgement or progress.`,
     });
   }
 
@@ -345,13 +682,6 @@ export function runDeterministicMonitorTickInTx(params: {
     }
   }
 
-  const nodes = tx
-    .select()
-    .from(swarmNodesTable)
-    .where(eq(swarmNodesTable.m, missionId))
-    .all()
-    .filter((n) => n.kind !== "coordination" && n.state !== "accepted" && n.state !== "superseded" && n.state !== "dropped");
-  const nodesById = new Map(nodes.map((n) => [n.id, n]));
   for (const n of nodes) {
     if (decisionNodes.has(n.id) || n.state === "running") {
       runnableExits.add(n.id);
@@ -383,10 +713,120 @@ export function runDeterministicMonitorTickInTx(params: {
         kind: "circular-wait",
         notify: "coordinator",
         refs: cycle,
+        refSeqs: [],
         message: `@coordinator Circular wait detected among [${cycle.join(" -> ")} -> ${cycle[0]}] with no runnable exit. Please break the dependency cycle.`,
       });
     }
   }
+
+  // --- Detector 5: Whole-swarm idle ---
+  // Every live non-killed member (including coordinator) is waiting/stopped, no active builds or
+  // open human decisions, coordinator has not posted done, and required non-coordination plan nodes
+  // remain unaccepted for >= 1 tick.
+  const liveMembers = members.filter((m) => m.state !== "killed");
+  const allLiveIdle =
+    liveMembers.length > 0 &&
+    liveMembers.every(
+      (m) => (m.state === "waiting" || m.state === "stopped") && !exemptMembers.has(m.name),
+    );
+  if (
+    allLiveIdle &&
+    !hasActiveBuildOrDecision &&
+    !coordinatorDone &&
+    unacceptedRequiredNodes.length > 0 &&
+    inactiveForMs >= MONITOR_TICK_MS
+  ) {
+    const lastNonAlertSeq = nonAlertPosts.at(-1)?.seq ?? 0;
+    const recentPosts = nonAlertPosts.slice(-3);
+    const recentSeqs = recentPosts.map((p) => p.seq);
+    const seqSummary = recentSeqs.length > 0 ? recentSeqs.map((s) => `#${s}`).join(", ") : "none";
+    const memberSummary = liveMembers
+      .slice(0, 8)
+      .map((m) => `@${m.name}(${m.state})`)
+      .join(", ");
+    const nodeSummary = unacceptedRequiredNodes
+      .slice(0, 8)
+      .map((n) => `${n.id}(${n.state})`)
+      .join(", ");
+    const extraNodes =
+      unacceptedRequiredNodes.length > 8 ? ` +${unacceptedRequiredNodes.length - 8} more` : "";
+    const stoppedNonCoord = liveMembers.filter((m) => m.name !== "coordinator" && m.state === "stopped");
+    const singleStopped = stoppedNonCoord.length === 1 ? stoppedNonCoord[0]!.name : undefined;
+    const key = `${missionId}:whole-swarm-idle:coordinator:${lastNonAlertSeq}`;
+    activeDetected.set(key, {
+      kind: "whole-swarm-idle",
+      notify: "coordinator",
+      refs: [...recentSeqs.map((s) => `#${s}`), ...unacceptedRequiredNodes.slice(0, 8).map((n) => n.id)],
+      refSeqs: recentSeqs,
+      ...(singleStopped !== undefined ? { stalledMember: singleStopped } : {}),
+      message: `@coordinator [stall] Whole swarm is idle for ${formatAgeMs(inactiveForMs)} with unaccepted required nodes [${nodeSummary}${extraNodes}]. Idle members: ${memberSummary}. Last board posts: ${seqSummary}.`,
+    });
+  }
+
+  // Helper to assemble bounded triage context for an incident that fired or escalated this tick
+  const makeTriageCandidate = (
+    key: string,
+    det: DetectedIncident,
+    alertCount: number,
+    escalating: boolean,
+  ): StallTriageCandidate | null => {
+    const memberRow = det.stalledMember ? membersByName.get(det.stalledMember) : undefined;
+    let harness = "unknown";
+    let model = "unknown";
+    if (memberRow !== undefined) {
+      try {
+        const parsedModel = JSON.parse(memberRow.model) as { harness?: string; model?: string };
+        if (parsedModel.harness) harness = parsedModel.harness;
+        if (parsedModel.model) model = parsedModel.model;
+      } catch {
+        // Keep defaults
+      }
+    }
+    const referencedPosts: StallTriageContextPost[] = det.refSeqs
+      .map((seq) => postsBySeq.get(seq))
+      .filter((p): p is NonNullable<typeof p> => p !== undefined)
+      .map((p) => ({ seq: p.seq, author: p.author, preview: p.preview, created: p.created }));
+    const ctx = buildStallTriageContext({
+      missionId,
+      kind: det.kind,
+      refs: det.refs,
+      now,
+      missionRun: mission.run,
+      stalledMember: memberRow
+        ? {
+            name: memberRow.name,
+            role: memberRow.role,
+            state: memberRow.state,
+            harness,
+            model,
+            session: sessionByMember.get(memberRow.name) ?? null,
+            lastPostAt: latestPostAtByMember.get(memberRow.name) ?? null,
+            lastActive: memberRow.lastActive,
+          }
+        : null,
+      referencedPosts,
+      openRequiredNodes: unacceptedRequiredNodes.map((n) => ({
+        id: n.id,
+        state: n.state,
+        owner: n.owner,
+      })),
+      ...(det.kind === "whole-swarm-idle"
+        ? { idleMembers: liveMembers.map((m) => ({ name: m.name, state: m.state })) }
+        : {}),
+    });
+    if (ctx.subject === null) return null;
+    const stalledSession = det.stalledMember ? sessionByMember.get(det.stalledMember) : undefined;
+    return {
+      incidentKey: key,
+      kind: det.kind,
+      alertCount,
+      escalating,
+      subject: ctx.subject,
+      reason: ctx.reason,
+      ...(det.stalledMember !== undefined ? { stalledMember: det.stalledMember } : {}),
+      ...(stalledSession !== undefined ? { stalledSession } : {}),
+    };
+  };
 
   // Reconcile persisted incidents: resolve vanished ones, open/re-ping/escalate active ones
   const existingIncidents = tx
@@ -399,6 +839,7 @@ export function runDeterministicMonitorTickInTx(params: {
   let incidentsEscalated = 0;
   let incidentsResolved = 0;
   let curRev = mission.rev;
+  const triageCandidates: StallTriageCandidate[] = [];
 
   // Auto-resolve incidents that are no longer active
   for (const inc of existingIncidents) {
@@ -482,6 +923,8 @@ export function runDeterministicMonitorTickInTx(params: {
           actionable: true,
         },
       );
+      const tc = makeTriageCandidate(key, det, 1, false);
+      if (tc !== null) triageCandidates.push(tc);
     } else {
       // Deduplicated cap: at most 3 alerts spaced >= 10 minutes!
       if (prev.count >= MONITOR_MAX_ALERTS) continue;
@@ -489,9 +932,8 @@ export function runDeterministicMonitorTickInTx(params: {
 
       const nextCount = prev.count + 1;
       const escalating = det.kind === "unanswered-mention" && prev.pinged === 1;
-      const targetNotify = escalating ? "coordinator" : det.notify;
       const alertBody = escalating
-        ? `@coordinator Escalation: unanswered mention ${det.refs.join(", ")} for ${det.notify} remains unresolved after re-ping.`
+        ? `@coordinator [stall] Escalation: @${det.notify} stayed silent after being pinged on unanswered mention ${det.refs.join(", ")} (possible quota, MCP disconnect, or failed turn).`
         : det.message;
 
       tx.update(swarmIncidentsTable)
@@ -540,15 +982,37 @@ export function runDeterministicMonitorTickInTx(params: {
           actionable: true,
         },
       );
-      void targetNotify;
+      const tc = makeTriageCandidate(key, det, nextCount, escalating);
+      if (tc !== null) triageCandidates.push(tc);
     }
   }
 
-  // Dormancy check: after coordinator done OR 15 min inactivity with no active work, disarm periodic ticks
+  // Dormancy check: disarm immediately once coordinator posts done.
+  // Do NOT disarm while unaccepted required non-coordination nodes exist and stall alerts have not
+  // exhausted their MONITOR_MAX_ALERTS cap (or while any active work is running).
   const anyActiveWork = members.some((m) => m.state === "working" || m.state === "queued");
+  const unexhaustedRequiredWork =
+    unacceptedRequiredNodes.length > 0 &&
+    !coordinatorDone &&
+    (activeDetected.size === 0 ||
+      [...activeDetected.keys()].some((k) => {
+        const prev = existingByKey.get(k);
+        const countAfterTick =
+          prev === undefined
+            ? 1
+            : prev.count >= MONITOR_MAX_ALERTS ||
+                (prev.lastAlert !== null && now - prev.lastAlert < MONITOR_ALERT_SPACING_MS)
+              ? prev.count
+              : prev.count + 1;
+        return countAfterTick < MONITOR_MAX_ALERTS;
+      }));
   const dormant =
     coordinatorDone ||
-    (!anyActiveWork && inactiveForMs >= MONITOR_DORMANCY_MS && incidentsOpened === 0 && incidentsEscalated === 0);
+    (!anyActiveWork &&
+      !unexhaustedRequiredWork &&
+      inactiveForMs >= MONITOR_DORMANCY_MS &&
+      incidentsOpened === 0 &&
+      incidentsEscalated === 0);
 
   const nextDue = dormant ? null : now + MONITOR_TICK_MS;
   tx.update(swarmMissionsTable)
@@ -563,6 +1027,7 @@ export function runDeterministicMonitorTickInTx(params: {
     incidentsResolved,
     dormant,
     nextDue,
+    triageCandidates,
   };
 }
 

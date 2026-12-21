@@ -258,7 +258,13 @@ export const SwarmIncidentChanged = record(
   z.strictObject({
     ...SwarmRecordBase,
     key: z.string().min(1).max(256),
-    kind: z.enum(["unaddressed-result", "unread-coordinator", "unanswered-mention", "circular-wait"]),
+    kind: z.enum([
+      "unaddressed-result",
+      "unread-coordinator",
+      "unanswered-mention",
+      "circular-wait",
+      "whole-swarm-idle",
+    ]),
     state: z.enum(["opened", "pinged", "escalated", "resolved"]),
     refs: z.array(z.string()),
   }),

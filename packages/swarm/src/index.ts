@@ -89,6 +89,7 @@ import {
 import {
   DEFAULT_PAGE_LIMIT,
   MAX_PAGE_LIMIT,
+  MONITOR_ALERT_SPACING_MS,
   MONITOR_TICK_MS,
   SUPERVISOR_ROTATE_BYTES,
   RETRIEVAL_POINTERS,
@@ -154,7 +155,14 @@ import {
   listThreadDetail,
   missionBudget,
 } from "./mission-list.ts";
-import { runDeterministicMonitorTickInTx } from "./monitor.ts";
+import {
+  buildStallTriageContext,
+  formatStallTriageNote,
+  optionalTriageAnalyzeRef,
+  resolveStallTriageConfig,
+  runDeterministicMonitorTickInTx,
+} from "./monitor.ts";
+import type { StallTriageOptions } from "./monitor.ts";
 import { SwarmProjector, emitMissionRollupInTx } from "./projector.ts";
 import { answerReverseRequest } from "./reverse.ts";
 import {
@@ -194,7 +202,23 @@ export { BuildProfileRegistry, executeControlledBuild } from "./build-broker.ts"
 export type { BuildProfile, BuildTemplate } from "./build-broker.ts";
 export { grantExternalAccess, revokeExternalAccess } from "./external.ts";
 export { computeRealizedCpm, computeMetricsSnapshot } from "./metrics.ts";
-export { findCircularWaits, runDeterministicMonitorTickInTx, deriveAttentionItems } from "./monitor.ts";
+export {
+  DEFAULT_STALL_TRIAGE_TIMEOUT_MS,
+  buildStallTriageContext,
+  deriveAttentionItems,
+  findCircularWaits,
+  formatStallTriageNote,
+  optionalTriageAnalyzeRef,
+  resolveStallTriageConfig,
+  runDeterministicMonitorTickInTx,
+} from "./monitor.ts";
+export type {
+  StallTriageCandidate,
+  StallTriageContext,
+  StallTriageContextInput,
+  StallTriageOptions,
+  StallTriageVerdictResult,
+} from "./monitor.ts";
 export { parseBoardTokens } from "./board.ts";
 export {
   normalizeOwnedPath,
@@ -267,6 +291,8 @@ export interface SwarmOptions {
   readonly registerBuiltinWorkflow?: boolean;
   /** Whether `swarm.launch` should attempt to start the supervisor workflow run (default true when workflow is present). */
   readonly autoStartSupervisor?: boolean;
+  /** Optional bridge to `@niwa-labs/niwa-triage` (`triage.analyze`) on stall incidents (enabled automatically when installed). */
+  readonly stallTriage?: boolean | StallTriageOptions;
 }
 
 const DEFAULT_PRESETS: readonly PresetDefinition[] = [
@@ -409,6 +435,8 @@ export function swarm(options: SwarmOptions = {}): Plugin {
 
       const automaticSupervisor = options.autoStartSupervisor !== false && options.registerBuiltinWorkflow !== false;
       const launches = new SupervisorLaunches(api, artifacts, now, automaticSupervisor);
+      const stallTriageConfig = resolveStallTriageConfig(options.stallTriage);
+      const stallTriageLastSent = new Map<string, number>();
 
       const surface = createSwarmSurface({ db: api.db, now });
       for (const source of surface.sources) {
@@ -3106,6 +3134,12 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "artifact.read", {
               mission: input.mission,
             });
+            if (actor.kind === "supervisor") {
+              const row = artifacts.getScopedArtifact(db, input.ref, { mission: missionId });
+              if (row.purpose !== "handoff" || row.m !== missionId) {
+                throw new SwarmDeniedError("supervisor-artifact-scope", "Access denied");
+              }
+            }
             const m = missionId
               ? db.client.select().from(swarmMissionsTable).where(eq(swarmMissionsTable.id, missionId)).get()
               : undefined;
@@ -3713,27 +3747,91 @@ export function swarm(options: SwarmOptions = {}): Plugin {
         action(swarmTick, {
           effect: "record",
           recovery: "repeat",
-          run(input, ctx) {
+          async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "tick", {
               mission: input.mission,
             });
-            return db.transaction((tx) => {
-              const res = runDeterministicMonitorTickInTx({
+            const tickAt = Math.max(now(), input.due);
+            const res = db.transaction((tx) =>
+              runDeterministicMonitorTickInTx({
                 tx,
                 artifacts,
                 missionId,
-                now: Math.max(now(), input.due),
+                now: tickAt,
                 actorId: actor.principalId,
-              });
-              return {
-                mission: missionId,
-                rev: res.rev,
-                incidentsOpened: res.incidentsOpened,
-                incidentsEscalated: res.incidentsEscalated,
-                dormant: res.dormant,
-                nextDue: res.nextDue,
-              };
-            });
+              }),
+            );
+            let finalRev = res.rev;
+
+            // Optional post-transaction triage enrichment (ZERO hard dependency on @niwa-labs/niwa-triage!)
+            if (
+              res.triageCandidates.length > 0 &&
+              stallTriageConfig.enabled &&
+              api.actionMeta(optionalTriageAnalyzeRef.name) !== undefined
+            ) {
+              for (const candidate of res.triageCandidates) {
+                const lastAt = stallTriageLastSent.get(candidate.incidentKey);
+                if (lastAt !== undefined && tickAt - lastAt < MONITOR_ALERT_SPACING_MS) continue;
+                stallTriageLastSent.set(candidate.incidentKey, tickAt);
+
+                const ac = new AbortController();
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  const timeoutPromise = new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => {
+                      ac.abort();
+                      reject(new Error("stall triage timeout"));
+                    }, stallTriageConfig.timeoutMs);
+                  });
+                  const callPromise = api.call(
+                    optionalTriageAnalyzeRef,
+                    {
+                      subject: candidate.subject,
+                      mode: stallTriageConfig.mode,
+                      trigger: "manual",
+                      reason: candidate.reason,
+                      includeReport: true,
+                      ...(stallTriageConfig.maxToolCalls !== undefined
+                        ? { maxToolCalls: stallTriageConfig.maxToolCalls }
+                        : {}),
+                      timeoutMs: stallTriageConfig.timeoutMs,
+                    },
+                    { signal: ac.signal },
+                  );
+                  callPromise.catch(() => {});
+                  const triageResult = await Promise.race([callPromise, timeoutPromise]);
+                  const body = formatStallTriageNote(candidate, triageResult);
+                  finalRev = db.transaction((tx) => {
+                    const post = makePostInTx({
+                      tx,
+                      artifacts,
+                      missionId,
+                      actor: { kind: "internal", principalId: actor.principalId, badge: "system" },
+                      key: `monitor:triage:${candidate.incidentKey}:${candidate.alertCount}`,
+                      channel: "main",
+                      body,
+                      kind: "alert",
+                      now: now(),
+                      bypassMemberCheck: true,
+                    });
+                    return post.rev;
+                  });
+                } catch {
+                  // Optional triage must degrade silently and never fail or stall deterministic alerts.
+                } finally {
+                  if (timer !== undefined) clearTimeout(timer);
+                }
+              }
+            }
+
+            return {
+              mission: missionId,
+              rev: finalRev,
+              incidentsOpened: res.incidentsOpened,
+              incidentsEscalated: res.incidentsEscalated,
+              dormant: res.dormant,
+              nextDue: res.nextDue,
+            };
           },
         }),
       ];
