@@ -17,7 +17,7 @@ import { and, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { DeniedError, ValidationError, action, actionName, actionRef, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
+import { DeniedError, action, actionName, actionRef, decodeCursor, encodeCursor, hashCursorFilter, previewText } from "@niwa-labs/niwa/core";
 import type { StoredRecord } from "@niwa-labs/niwa/core";
 import { plugin } from "@niwa-labs/niwa/plugin";
 import type { DrizzleDb, Plugin, PluginDb, PluginMigration } from "@niwa-labs/niwa/plugin";
@@ -419,17 +419,13 @@ export function triage(options: TriageOptions = {}): Plugin {
           }
           const decision = guard.decide(input.action, input.input);
           if (!decision.allowed) throw new DeniedError(`${decision.reason}: ${decision.message}`);
-          try {
-            // Host/handler diagnostics keep host scope; a client caller's proxy executes as that
-            // exact principal so target ACLs, deny rules, and scopes still apply.
-            return await api.call(actionName(input.action), input.input ?? {}, {
-              ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
-              ...(guard.callerPrincipal === undefined ? {} : { as: guard.callerPrincipal }),
-            });
-          } catch (error) {
-            if (error instanceof ValidationError) guard.refund(input.action, input.input);
-            throw error;
-          }
+          // Host/handler diagnostics keep host scope; a client caller's proxy executes as that
+          // exact principal so target ACLs, deny rules, and scopes still apply. Attempts count
+          // against the budget even when the proxied action later rejects the input.
+          return await api.call(actionName(input.action), input.input ?? {}, {
+            ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+            ...(guard.callerPrincipal === undefined ? {} : { as: guard.callerPrincipal }),
+          });
         },
       }),
     );

@@ -165,12 +165,6 @@ export class DiagnosticToolCallGuard {
   allow(name: string, input: unknown): boolean {
     return this.decide(name, input).allowed;
   }
-
-  /** Refund a recorded call when the action rejected its input before doing any work. */
-  refund(name: string, input: unknown): void {
-    const key = `${name}:${normalizeToolCallArgs(input)}`;
-    if (this.#seen.delete(key)) this.#calls = Math.max(0, this.#calls - 1);
-  }
 }
 
 /** Return the harness tools to disable for a harness kind/name, or undefined when unsupported. */

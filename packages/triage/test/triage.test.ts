@@ -655,11 +655,6 @@ test("DiagnosticToolCallGuard normalizes arguments and mechanically enforces all
   expect(exhausted.allowed).toBe(false);
   if (!exhausted.allowed) expect(exhausted.reason).toBe("budget-exhausted");
   expect(guard.remaining).toBe(0);
-  const refunding = new DiagnosticToolCallGuard(1, ["session.running"]);
-  expect(refunding.decide("session.running", { limit: 1 }).allowed).toBe(true);
-  refunding.refund("session.running", { limit: 1 });
-  expect(refunding.callCount).toBe(0);
-  expect(refunding.decide("session.running", { limit: 1 }).allowed).toBe(true);
 });
 
 test("Tier 2 mechanically denies repeated and over-budget tool calls through the bound proxy", async () => {
@@ -961,6 +956,69 @@ test("restricted callers cannot escalate read-only actions through the diagnosti
     expect(outcomes.find((o) => o.tool === "session.running")?.ok).toBe(true);
     expect(outcomes.find((o) => o.tool === "session.list")?.ok).toBe(false);
     expect(outcomes.find((o) => o.tool === "session.list")?.message ?? "").toMatch(/allowlist|not allowed|denied|refused/i);
+  } finally {
+    await actor.dispose();
+    await host.close();
+    await home.cleanup();
+  }
+});
+
+
+test("Tier 2 counts invalid proxied dispatches against the hard budget", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  const outcomes: Array<{ ok: boolean; message?: string }> = [];
+  const actor = actorHarness({
+    id: "actor-harness",
+    host,
+    actor: async (ctx) => {
+      const call = async (input: unknown) => {
+        try {
+          await ctx.callTool(TRIAGE_DIAGNOSTIC_ACTION, { action: "session.running", input });
+          outcomes.push({ ok: true });
+        } catch (error) {
+          outcomes.push({ ok: false, message: error instanceof Error ? error.message : String(error) });
+        }
+      };
+      await call({ limit: 0 });
+      await call({ limit: 0 });
+      await call({ limit: 1 });
+      return {
+        text: JSON.stringify({
+          category: "unknown",
+          confidence: "low",
+          summary: "Invalid and repeated dispatch budget check.",
+          recommendedAction: "none",
+          evidence: ["invalid proxied input consumed the single call"],
+        }),
+      };
+    },
+  });
+  const stack = baseStack({ harnesses: [actor.binding], sandbox: openBoxes() });
+  host.use(
+    ...stack.plugins.filter((plugin) => plugin.name !== "sessions"),
+    sessions({
+      harnesses: [actor.binding],
+      sandbox: openBoxes(),
+      niwaMcp: { command: "echo", args: [] },
+    }),
+    triage({ harness: "actor-harness", auto: false, maxToolCalls: 1 }),
+  );
+  await host.serve();
+  try {
+    const report = await host.call(triageAnalyze, {
+      subject: "session:actor-harness budget",
+      mode: "agent",
+      maxToolCalls: 1,
+    });
+    expect(report.tier).toBe("agent");
+    expect(outcomes).toHaveLength(3);
+    expect(outcomes[0]?.ok).toBe(false);
+    expect(outcomes[0]?.message ?? "").not.toMatch(/duplicate|budget/i);
+    expect(outcomes[1]?.ok).toBe(false);
+    expect(outcomes[1]?.message ?? "").toMatch(/duplicate|denied|refused/i);
+    expect(outcomes[2]?.ok).toBe(false);
+    expect(outcomes[2]?.message ?? "").toMatch(/budget|denied|refused/i);
   } finally {
     await actor.dispose();
     await host.close();
