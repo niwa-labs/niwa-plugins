@@ -816,8 +816,6 @@ export class Model {
 
   private create(subject: Subject, kind: Track["kind"], at: number): Track | undefined {
     if (this.gone.has(subject)) return undefined;
-    // A subject that begins again names its parent anew; an ended one keeps its link only for its children.
-    this.parentLinks.delete(subject);
     const track: Track = {
       subject,
       kind,
@@ -845,9 +843,11 @@ export class Model {
 
   /** Record the parent of a subject, keeping it after the parent ends so its children find a live ancestor. */
   private setParent(track: Track, parent: Subject | undefined): void {
+    const previous = this.parentLinks.get(track.subject);
     track.parent = parent;
     if (parent === undefined) this.parentLinks.delete(track.subject);
     else this.parentLinks.set(track.subject, parent);
+    if (previous !== undefined && previous !== parent && !this.tracks.has(previous)) this.pruneParentLinks();
   }
 
   /** The nearest ancestor of a subject that is still followed, if one is. */
@@ -939,6 +939,25 @@ export class Model {
     this.gone.add(subject);
     for (const [key, owner] of this.requests) if (owner === subject) this.requests.delete(key);
     for (const [key, owner] of this.sleeps) if (owner === subject) this.sleeps.delete(key);
+    this.pruneParentLinks();
+  }
+
+  /** Forget the links of ended subjects that no live descendant still walks through. */
+  private pruneParentLinks(): void {
+    const needed = new Set<Subject>();
+    for (const track of this.tracks.values()) {
+      const seen = new Set<Subject>([track.subject]);
+      let parent = track.parent;
+      while (parent !== undefined && !seen.has(parent)) {
+        if (this.tracks.has(parent)) break;
+        needed.add(parent);
+        seen.add(parent);
+        parent = this.parentLinks.get(parent);
+      }
+    }
+    for (const subject of [...this.parentLinks.keys()]) {
+      if (!needed.has(subject) && !this.tracks.has(subject)) this.parentLinks.delete(subject);
+    }
   }
 }
 

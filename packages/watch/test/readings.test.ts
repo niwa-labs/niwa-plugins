@@ -345,6 +345,36 @@ describe("sessions", () => {
     expect(transitions(model.flags(), model.readings(11 * MINUTE)).map((one) => (one.type === "stuck" ? one.data.subject : undefined))).toEqual([grand]);
   });
 
+  test("parent links are kept only while a live descendant still walks through them", () => {
+    const grandRef = { harness: "claude", native: "grand" };
+    const parentRef = { harness: "claude", native: "abc" };
+    const childRef = { harness: "claude", native: "child" };
+    const grand = sessionSubject("claude", "grand");
+    const child = sessionSubject("claude", "child");
+    const model = modelOf([
+      row("session.started", { session: grandRef, id: "s-grand" }, 0),
+      row("session.turn-started", { session: grandRef, turn: 1 }, 0),
+      row("session.started", { session: ME, id: "s-parent", parentSession: grandRef }, 0),
+      row("session.turn-started", { session: ME, turn: 1 }, 0),
+      row("session.started", { session: childRef, id: "s-child", parentSession: parentRef }, 0),
+      row("session.turn-started", { session: childRef, turn: 1 }, 0),
+    ]);
+    const links = (model as unknown as { parentLinks: ReadonlyMap<string, string> }).parentLinks;
+    expect([...links.entries()]).toEqual([
+      [me, grand],
+      [child, me],
+    ]);
+    // The ended parent keeps its link only because the live child still bubbles through it.
+    model.apply(row("session.ended", { session: ME }, MINUTE));
+    expect([...links.entries()]).toEqual([
+      [me, grand],
+      [child, me],
+    ]);
+    // With no live descendant left, every ended link is released.
+    model.apply(row("session.ended", { session: childRef }, 2 * MINUTE));
+    expect(links.size).toBe(0);
+  });
+
   test("a session of another harness is unknown when first seen, working with its progress, idle when it pauses", () => {
     const named = { harness: "codex", native: "x1" };
     const subject = sessionSubject("codex", "x1");
