@@ -51,6 +51,7 @@ import {
   swarmWorkspacesTable,
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
+import { isMemberStoppedByUser } from "./forensics.ts";
 import { SwarmChannelChanged, SwarmCursorAdvanced, SwarmPosted, SwarmWaitChanged } from "./records.ts";
 
 export interface ParsedTokens {
@@ -619,7 +620,7 @@ export function makePostInTx(params: {
     for (const [memberName, deliveryReason] of recipients) {
       const recipient = eligibleByName.get(memberName);
       if (recipient === undefined) continue;
-      if (recipient.state === "waiting") {
+      if (recipient.state === "waiting" && !isMemberStoppedByUser(recipient)) {
         const woke = enqueueWakeForMemberInTx({
           tx,
           artifacts,
@@ -629,7 +630,11 @@ export function makePostInTx(params: {
           now,
         });
         if (woke !== null) finalRev = woke.rev;
-      } else if (recipient.state === "stopped" && !deliveryReason.startsWith("channel:")) {
+      } else if (
+        recipient.state === "stopped" &&
+        !isMemberStoppedByUser(recipient) &&
+        !deliveryReason.startsWith("channel:")
+      ) {
         const revived = reviveStoppedMemberInTx({
           tx,
           artifacts,

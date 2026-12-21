@@ -438,28 +438,46 @@ describe("swarm.wait long CLI timeouts and mission attention/event wakeups", () 
         diagnostic: "provider crashed",
       });
       const wokeFail = await waitFail;
-      expect(wokeFail).toMatchObject({ mission, state: "event", items: [], through: 2, head: 2 });
+      // Failed worker turns now block the member, open a worker-turn-failure incident (attention),
+      // and post a cited forensics alert on the board.
+      expect(wokeFail).toMatchObject({ mission, state: "attention", items: [], through: 2, head: 2 });
       if ("events" in wokeFail) {
-        expect(wokeFail.events?.[0]).toMatchObject({
-          kind: "session-ended",
-          member: "alice",
-          session: sAlice.session,
-        });
+        expect(
+          wokeFail.events?.some((e) => e.kind === "worker-stalled" || e.kind === "session-ended"),
+        ).toBe(true);
       }
 
+      // Wait for the async worker-failure forensics alert to land so step 3 observes SessionEnded cleanly.
+      const afterFail = await host.call(swarmWait, { mission, since: 2, timeoutMs: 5_000 });
+      const headAfterFail = "head" in afterFail ? afterFail.head : 2;
+      expect(headAfterFail).toBe(3);
+
       // 3. Unexpected SessionEnded wakes waiter with state: "event" AND projector marks member stopped
-      const waitEnded = host.call(swarmWait, { mission, since: 2, timeoutMs: 60_000 });
+      //    (ignoreAttention skips the unresolved worker-turn-failure incident opened in step 2).
+      const waitEnded = host.call(swarmWait, {
+        mission,
+        since: headAfterFail,
+        timeoutMs: 60_000,
+        ignoreAttention: true,
+      });
       const waitNoEvents = host.call(swarmWait, {
         mission,
-        since: 2,
+        since: headAfterFail,
         timeoutMs: 120,
         includeEvents: false,
+        ignoreAttention: true,
       });
       await new Promise((r) => setTimeout(r, 15));
       await host.call(sessionEnd, { session: sAlice.session, reason: "unexpected process exit" });
 
       const wokeEnded = await waitEnded;
-      expect(wokeEnded).toMatchObject({ mission, state: "event", items: [], through: 2, head: 2 });
+      expect(wokeEnded).toMatchObject({
+        mission,
+        state: "event",
+        items: [],
+        through: headAfterFail,
+        head: headAfterFail,
+      });
       if ("events" in wokeEnded) {
         expect(wokeEnded.events?.[0]).toMatchObject({
           kind: "session-ended",
@@ -479,7 +497,12 @@ describe("swarm.wait long CLI timeouts and mission attention/event wakeups", () 
       grantExternalAccess(host.db, { principal: "client:ext-wait", mission, role: "reader" });
       const extClient = await openExternalClient(host, home.path, "ext-wait");
       try {
-        const extWaiting = extClient.call(swarmWait, { mission, since: 2, timeoutMs: 60_000 });
+        const extWaiting = extClient.call(swarmWait, {
+          mission,
+          since: headAfterFail,
+          timeoutMs: 60_000,
+          ignoreAttention: true,
+        });
         await new Promise((r) => setTimeout(r, 20));
         revokeExternalAccess(host.db, { principal: "client:ext-wait", mission });
         await host.emit(SessionEnded, {
@@ -503,7 +526,7 @@ describe("swarm.wait long CLI timeouts and mission attention/event wakeups", () 
       const waitOnDev = host.call(swarmWait, {
         mission,
         channel: "dev",
-        since: 3,
+        since: headAfterFail + 1,
         timeoutMs: 60_000,
       });
       await clock.advance(MONITOR_TICK_MS + 1000);
