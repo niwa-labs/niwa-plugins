@@ -939,52 +939,45 @@ export function swarm(options: SwarmOptions = {}): Plugin {
             }
           }
           if (loaded.recoveryExpectedTargetSha === undefined) {
-            let preHead: string | undefined;
-            try {
-              preHead = resolveGitCommit(loaded.repoPath, "HEAD");
-            } catch {
-              // executeRealGitLand below reports git errors cleanly without mutating git.
-            }
-            if (preHead !== undefined) {
-              db.transaction((tx) => {
-                const updated = tx
-                  .update(swarmCommandsTable)
-                  .set({
-                    resultJson: JSON.stringify({
-                      phase: "intent",
-                      intentTargetSha: preHead,
-                      ...(targetRef ? { pinnedTargetRef: targetRef } : {}),
-                    }),
-                  })
-                  .where(
-                    and(
-                      eq(swarmCommandsTable.m, missionId),
-                      eq(swarmCommandsTable.id, commandId),
-                      eq(swarmCommandsTable.kind, "land"),
-                      ...(isFenced
-                        ? [
-                            eq(swarmCommandsTable.state, "claimed"),
-                            ...(expectedEpoch !== undefined
-                              ? [eq(swarmCommandsTable.epoch, expectedEpoch)]
-                              : []),
-                            ...(expectedFence !== undefined
-                              ? [eq(swarmCommandsTable.fence, expectedFence)]
-                              : []),
-                          ]
-                        : []),
-                    ),
-                  )
-                  .returning({ id: swarmCommandsTable.id })
-                  .get();
-                if (!updated) {
-                  throw new SwarmDomainError({
-                    status: "conflict",
-                    code: "stale-land",
-                    message: "Failed to persist Swarm land intent: command no longer matches",
-                  });
-                }
-              });
-            }
+            const preHead = resolveGitCommit(loaded.repoPath, "HEAD");
+            db.transaction((tx) => {
+              const updated = tx
+                .update(swarmCommandsTable)
+                .set({
+                  resultJson: JSON.stringify({
+                    phase: "intent",
+                    intentTargetSha: preHead,
+                    ...(targetRef ? { pinnedTargetRef: targetRef } : {}),
+                  }),
+                })
+                .where(
+                  and(
+                    eq(swarmCommandsTable.m, missionId),
+                    eq(swarmCommandsTable.id, commandId),
+                    eq(swarmCommandsTable.kind, "land"),
+                    ...(isFenced
+                      ? [
+                          eq(swarmCommandsTable.state, "claimed"),
+                          ...(expectedEpoch !== undefined
+                            ? [eq(swarmCommandsTable.epoch, expectedEpoch)]
+                            : []),
+                          ...(expectedFence !== undefined
+                            ? [eq(swarmCommandsTable.fence, expectedFence)]
+                            : []),
+                        ]
+                      : []),
+                  ),
+                )
+                .returning({ id: swarmCommandsTable.id })
+                .get();
+              if (!updated) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "stale-land",
+                  message: "Failed to persist Swarm land intent: command no longer matches",
+                });
+              }
+            });
           }
         }
 
