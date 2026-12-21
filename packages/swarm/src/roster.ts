@@ -1,7 +1,8 @@
 import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { WorktreeCleanupPolicy } from "@niwa-labs/niwa/git/records";
 import type { PluginDb } from "@niwa-labs/niwa/plugin";
-import type { SwarmActor } from "./acl.ts";
+import { isMemberRoleAllowed } from "./acl.ts";
+import type { SwarmActor, SwarmVerb } from "./acl.ts";
 import { makeSwarmId, sha256Hex } from "./artifacts.ts";
 import type { SwarmArtifactRegistry, SwarmTx } from "./artifacts.ts";
 import { buildMemberView, makePostInTx } from "./board.ts";
@@ -41,8 +42,16 @@ import {
 } from "./db.ts";
 import { emitSwarmRecord } from "./events.ts";
 import { SwarmGenerationBound, SwarmMemberAdded, SwarmMemberChanged } from "./records.ts";
-import { visibleActionsForRole } from "./recovery.ts";
-export { visibleActionsForRole } from "./recovery.ts";
+import { visibleActionsForRole as rawVisibleActionsForRole } from "./recovery.ts";
+
+/** Role-visible `swarm.*` actions strictly intersected with `acl.ts` `isMemberRoleAllowed`. */
+export function visibleActionsForRole(role: MemberRole): string[] {
+  return rawVisibleActionsForRole(role).filter((actionName) => {
+    if (!actionName.startsWith("swarm.")) return false;
+    const verb = actionName.slice("swarm.".length) as SwarmVerb;
+    return isMemberRoleAllowed(role, verb);
+  });
+}
 import {
   createWorkspaceInTx,
   normalizeOwnedPath,
@@ -231,11 +240,6 @@ export function addMembersInTx(params: {
   workspace?: WorkspaceMode;
   cohort?: string;
   fork?: string;
-  nativeFork?: {
-    readonly session: string;
-    readonly mark?: string;
-    readonly ref?: string;
-  };
   channels?: readonly string[];
   ownedPaths?: readonly string[];
   n?: number;
@@ -264,6 +268,56 @@ export function addMembersInTx(params: {
       message: "Cannot add members to a closed mission",
     });
   }
+
+  // Idempotent replay BEFORE expectedRev CAS and name/group collision checks:
+  // matches `${key}:provision:<member>` for the same authenticated actor in this mission.
+  const keyPrefix = `${key}:provision:`;
+  const existingProvisionCmds = tx
+    .select()
+    .from(swarmCommandsTable)
+    .where(
+      and(
+        eq(swarmCommandsTable.m, missionId),
+        eq(swarmCommandsTable.actor, actor.principalId),
+        eq(swarmCommandsTable.kind, "provision"),
+      ),
+    )
+    .all()
+    .filter((row) => row.key.startsWith(keyPrefix))
+    .sort((a, b) => a.key.localeCompare(b.key));
+  if (existingProvisionCmds.length > 0) {
+    const replayMembers: MemberView[] = [];
+    const replayBriefSeqs: number[] = [];
+    const replayCommands: string[] = [];
+    for (const cmdRow of existingProvisionCmds) {
+      replayCommands.push(cmdRow.id);
+      const mName = cmdRow.member ?? cmdRow.key.slice(keyPrefix.length);
+      const mRow = tx
+        .select()
+        .from(swarmMembersTable)
+        .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, mName)))
+        .get();
+      if (mRow !== undefined) {
+        replayMembers.push(buildMemberView(tx, missionId, mRow));
+      }
+      const briefRow = tx
+        .select({ seq: swarmPostsTable.seq })
+        .from(swarmPostsTable)
+        .where(and(eq(swarmPostsTable.m, missionId), eq(swarmPostsTable.op, `${key}:brief:${mName}`)))
+        .get();
+      if (briefRow !== undefined) {
+        replayBriefSeqs.push(briefRow.seq);
+      }
+    }
+    return {
+      mission: missionId,
+      rev: mission.rev,
+      members: replayMembers,
+      briefSeqs: replayBriefSeqs,
+      commands: replayCommands,
+    };
+  }
+
   if (params.expectedRev !== undefined && mission.rev !== params.expectedRev) {
     throw new SwarmDomainError({
       status: "conflict",
@@ -427,9 +481,11 @@ export function addMembersInTx(params: {
     }
   }
 
-  // Validate fork source if requested (Section 3.5 step 4)
+  // Validate fork source if requested (Section 3.5 step 4).
+  // Native `session.fork` is deferred to fenced `swarm.provision-session` AFTER replay/CAS/validation
+  // so duplicate keys or stale revisions can never orphan a forked session.
   let forkBundleRef: string | null = null;
-  let nativeForkResult: { session: string; mark?: string; ref?: string } | null = null;
+  let forkSourceMeta: { session: string; member: string; gen: number } | null = null;
   if (params.fork !== undefined) {
     const source = membersByName.get(params.fork);
     if (source === undefined) {
@@ -461,20 +517,32 @@ export function addMembersInTx(params: {
         currentRev: mission.rev,
       });
     }
-    if (params.nativeFork) {
-      nativeForkResult = params.nativeFork;
-    } else {
-      const bundle = buildSanitizedHandoffBundleInTx({
-        tx,
-        artifacts,
-        missionId,
-        member: source,
-        ownerPrincipal: actor.principalId,
-        rootId: mission.rootId,
-        now,
-        forFork: true,
-      });
-      forkBundleRef = bundle.ref;
+    // Always materialize the sanitized warm bundle as the guaranteed fallback.
+    const bundle = buildSanitizedHandoffBundleInTx({
+      tx,
+      artifacts,
+      missionId,
+      member: source,
+      ownerPrincipal: actor.principalId,
+      rootId: mission.rootId,
+      now,
+      forFork: true,
+    });
+    forkBundleRef = bundle.ref;
+    const sourceGen = tx
+      .select({ session: swarmGenerationsTable.session })
+      .from(swarmGenerationsTable)
+      .where(
+        and(
+          eq(swarmGenerationsTable.m, missionId),
+          eq(swarmGenerationsTable.member, source.id),
+          eq(swarmGenerationsTable.gen, source.gen),
+          eq(swarmGenerationsTable.isCurrent, 1),
+        ),
+      )
+      .get();
+    if (sourceGen?.session) {
+      forkSourceMeta = { session: sourceGen.session, member: source.name, gen: source.gen };
     }
   }
 
@@ -653,7 +721,7 @@ export function addMembersInTx(params: {
         mark: null,
         model: JSON.stringify(approvedModel),
         status: "reserved",
-        handoffMode: nativeForkResult !== null ? "native" : forkBundleRef !== null ? "replayed" : null,
+        handoffMode: forkBundleRef !== null ? "replayed" : null,
         bundleRef: forkBundleRef,
         previous: null,
         launched: null,
@@ -772,11 +840,11 @@ export function addMembersInTx(params: {
         briefText: target.briefText,
         startKey,
         bundleRef: forkBundleRef,
-        ...(nativeForkResult !== null
+        ...(forkSourceMeta !== null
           ? {
-              forkedSession: nativeForkResult.session,
-              ...(nativeForkResult.mark ? { forkedMark: nativeForkResult.mark } : {}),
-              ...(nativeForkResult.ref ? { forkedRef: nativeForkResult.ref } : {}),
+              forkSourceSession: forkSourceMeta.session,
+              forkSourceMember: forkSourceMeta.member,
+              forkSourceGen: forkSourceMeta.gen,
             }
           : {}),
       },

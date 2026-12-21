@@ -54,7 +54,12 @@ export function bindProvisionInTx(
       cmd.state !== "claimed" || cmd.epoch !== epoch || cmd.fence !== fence || !cmd.gen || !cmd.member) {
     throw new SwarmDomainError({ status: "conflict", code: "stale-provision", message: "Inactive Swarm provision command" });
   }
-  const payload = JSON.parse(cmd.payloadJson) as { memberId: string; startKey: string; workspaceId: string };
+  const payload = JSON.parse(cmd.payloadJson) as {
+    memberId: string;
+    startKey: string;
+    workspaceId: string;
+    forkSourceSession?: string;
+  };
   const member = tx.select().from(swarmMembersTable).where(and(
     eq(swarmMembersTable.m, mission), eq(swarmMembersTable.id, payload.memberId),
   )).get();
@@ -68,6 +73,7 @@ export function bindProvisionInTx(
       member.state === "killed" || member.state === "stopped") return denied();
 
   const session = liveSession(journal, input.session, run);
+  if (payload.forkSourceSession && session.session === payload.forkSourceSession) return denied();
   if (gen.session === session.session && gen.mark === session.mark) return;
   if (gen.session !== null || gen.status !== "reserved") return denied();
   tx.update(swarmGenerationsTable)

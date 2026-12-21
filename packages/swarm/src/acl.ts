@@ -93,12 +93,21 @@ export type SwarmVerb =
   | "artifact.read"
   | "bind"
   | "bind-session"
+  | "provision-session"
   | "drain"
   | "ack"
   | "checkpoint"
   | "tick";
 
-const INTERNAL_VERBS = new Set<SwarmVerb>(["bind", "bind-session", "drain", "ack", "checkpoint", "tick"]);
+const INTERNAL_VERBS = new Set<SwarmVerb>([
+  "bind",
+  "bind-session",
+  "provision-session",
+  "drain",
+  "ack",
+  "checkpoint",
+  "tick",
+]);
 
 const EXTERNAL_ALLOWED_VERBS = new Set<SwarmVerb>([
   "list",
@@ -354,7 +363,7 @@ export function authorizeVerb(
   return opts.mission;
 }
 
-function isMemberRoleAllowed(role: MemberRole, verb: SwarmVerb): boolean {
+export function isMemberRoleAllowed(role: MemberRole, verb: SwarmVerb): boolean {
   switch (verb) {
     case "presets":
     case "preflight":

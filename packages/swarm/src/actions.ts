@@ -875,6 +875,25 @@ export const swarmBindSession = actionRef("swarm.bind-session", {
   output: z.strictObject({ bound: z.literal(true) }),
 });
 
+export const swarmProvisionSession = actionRef("swarm.provision-session", {
+  internal: true,
+  description: "Fenced idempotent native session.fork attempt during claimed provision, with sanitized warm-bundle fallback.",
+  input: z.strictObject({
+    mission: MissionIdSchema,
+    epoch: z.number().int().positive(),
+    id: z.string().min(1).max(128),
+    fence: z.number().int().positive(),
+  }),
+  output: z.strictObject({
+    mode: z.enum(["native", "replayed"]),
+    session: z.string().min(1).max(128).nullable(),
+    mark: z.string().min(1).max(128).optional(),
+    ref: z.string().min(1).max(256).optional(),
+    bundleRef: z.string().min(1).max(256).nullable(),
+    fallbackReason: z.string().max(120).optional(),
+  }),
+});
+
 export const swarmDrain = actionRef("swarm.drain", {
   description: "Internal supervisor command drain folding due ticks and claiming bounded commands.",
   input: z.strictObject({
@@ -994,6 +1013,7 @@ export const SWARM_ACTION_REFS = [
   swarmArtifactRead,
   swarmBind,
   swarmBindSession,
+  swarmProvisionSession,
   swarmDrain,
   swarmAck,
   swarmCheckpoint,

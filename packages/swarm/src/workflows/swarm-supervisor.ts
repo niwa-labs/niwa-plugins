@@ -45,6 +45,9 @@ interface DrainedCommand {
 
 const PREFIX_CACHE_GATE_TIMEOUT_MS = 15_000;
 
+// Standalone workflow scripts are copied into an isolated directory by Niwa's checker, so relative
+// imports (even `import type`) fail TS2307 there. Exact parity with `contracts.ts`
+// `SWARM_COMMAND_KINDS` is enforced by `packages/swarm/test/landing.test.ts`.
 const SWARM_COMMAND_KINDS = [
   "provision",
   "wake",
@@ -64,10 +67,25 @@ const SWARM_COMMAND_KINDS = [
 
 type SwarmCommandKind = (typeof SWARM_COMMAND_KINDS)[number];
 
-const SWARM_COMMAND_KIND_SET: ReadonlySet<string> = new Set(SWARM_COMMAND_KINDS);
+const SWARM_COMMAND_KIND_RECORD: Record<SwarmCommandKind, true> = {
+  provision: true,
+  wake: true,
+  steer: true,
+  interrupt: true,
+  kill: true,
+  decision: true,
+  "switch-model": true,
+  land: true,
+  pause: true,
+  resume: true,
+  cancel: true,
+  cleanup: true,
+  build: true,
+  finish: true,
+};
 
 function asSwarmCommandKind(kind: string): SwarmCommandKind {
-  if (!SWARM_COMMAND_KIND_SET.has(kind)) {
+  if (!Object.hasOwn(SWARM_COMMAND_KIND_RECORD, kind)) {
     throw new Error(`Unknown Swarm command kind: ${kind}`);
   }
   return kind as SwarmCommandKind;
@@ -118,6 +136,7 @@ export default workflow(
       "request.cancel",
       "swarm.bind",
       "swarm.bind-session",
+      "swarm.provision-session",
       "swarm.drain",
       "swarm.ack",
       "swarm.checkpoint",
@@ -319,9 +338,7 @@ export default workflow(
                   oldSessionReason?: string;
                   recovered?: boolean;
                   bundleRef?: string | null;
-                  forkedSession?: string;
-                  forkedMark?: string;
-                  forkedRef?: string;
+                  forkSourceSession?: string;
                   cwd?: string;
                   visibleActions?: string[];
                   holder?: string;
@@ -363,15 +380,45 @@ export default workflow(
                   }
                 }
 
-                // Prefer natively forked session when host already produced one; otherwise open a fresh isolated session.
+                // Prefer fenced host-executed native session.fork when source session exists;
+                // otherwise fall back safely to an idle-open isolated session + sanitized warm bundle.
                 let started: { session: string; ref?: string; mark?: string };
-                if (typeof p.forkedSession === "string" && p.forkedSession.length > 0) {
-                  started = {
-                    session: p.forkedSession,
-                    ...(p.forkedRef ? { ref: p.forkedRef } : {}),
-                    ...(p.forkedMark ? { mark: p.forkedMark } : {}),
-                  };
+                let usedNativeFork = false;
+                if (typeof p.forkSourceSession === "string" && p.forkSourceSession.length > 0) {
+                  try {
+                    const forkRes = (await niwa.call(
+                      "swarm.provision-session",
+                      { mission, epoch, id: cmd.id, fence: cmd.fence },
+                      { key: `${baseKey}-fork` },
+                    )) as {
+                      mode: "native" | "replayed";
+                      session: string | null;
+                      mark?: string;
+                      ref?: string;
+                    };
+                    if (
+                      forkRes.mode === "native" &&
+                      typeof forkRes.session === "string" &&
+                      forkRes.session.length > 0 &&
+                      forkRes.session !== p.forkSourceSession
+                    ) {
+                      started = {
+                        session: forkRes.session,
+                        ...(forkRes.ref ? { ref: forkRes.ref } : {}),
+                        ...(forkRes.mark ? { mark: forkRes.mark } : {}),
+                      };
+                      usedNativeFork = true;
+                    } else {
+                      started = { session: "" };
+                    }
+                  } catch {
+                    started = { session: "" };
+                  }
                 } else {
+                  started = { session: "" };
+                }
+
+                if (!usedNativeFork) {
                   // Idle-open persistent isolated session (prompt: "", context: "isolated", persistent: true)
                   // `session.start` forbids combining `profile` with `model`, `effort`, or harness option
                   // blocks; use `profile` only when the catalog specifies one without explicit effort or
@@ -413,7 +460,7 @@ export default workflow(
                 }, { key: `${baseKey}-bind-session` });
                 unboundSession = undefined;
 
-                const warmContext = await loadWarmContext(p.bundleRef, `${baseKey}-bundle`);
+                const warmContext = usedNativeFork ? "" : await loadWarmContext(p.bundleRef, `${baseKey}-bundle`);
                 const recoveryNote = p.recovered
                   ? p.role === "coordinator"
                     ? "RECOVERY MODE: Resumed from checkpoint. Check swarm.status, swarm.plan.get, and swarm.read before acting; mention stopped workers to revive them."
@@ -736,20 +783,23 @@ export default workflow(
           tasks.push(async () => {
             const [leader, ...followers] = siblings;
             const leaderMeta = await executeCommand(leader!);
-            if (leaderMeta.session && typeof batch.asOf === "number") {
+            if (leaderMeta.operation && typeof batch.asOf === "number") {
               try {
+                // Use `session.tool.delta` (emitted only on tool-call/tool-result/assistant output,
+                // never on user prompt echo or pre-output `session.activity`) and `session.turn.settled`
+                // as TTFT/turn proxies, strictly capped at 15s.
                 await niwa.wait.any(`pcgate-${leader!.id}-f${leader!.fence}`, [
                   {
                     kind: "event",
-                    type: "session.activity",
-                    filter: { session: leaderMeta.session },
+                    type: "session.tool.delta",
+                    filter: { op: leaderMeta.operation },
                     after: batch.journalSeq,
                     tag: "ttft",
                   },
                   {
                     kind: "event",
                     type: "session.turn.settled",
-                    filter: { session: leaderMeta.session },
+                    filter: { operation: leaderMeta.operation },
                     after: batch.journalSeq,
                     tag: "settled",
                   },

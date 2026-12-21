@@ -55,6 +55,7 @@ import {
   swarmPost,
   swarmPreflight,
   swarmPresets,
+  swarmProvisionSession,
   swarmRead,
   swarmReel,
   swarmResume,
@@ -107,6 +108,7 @@ import type {
   EvidenceEntry,
   Goal,
   GoalInput,
+  MemberRole,
   MissionBudget,
   MissionKind,
   MissionState,
@@ -2165,56 +2167,6 @@ export function swarm(options: SwarmOptions = {}): Plugin {
           async run(input, ctx) {
             const { db, actor, missionId } = resolveAndAuthorize(ctx, "add", { mission: input.mission });
             const catalog = await loadCatalog(ctx);
-            let nativeFork: { session: string; mark?: string; ref?: string } | undefined;
-            if (input.fork !== undefined) {
-              const source = db.client
-                .select()
-                .from(swarmMembersTable)
-                .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.name, input.fork)))
-                .get();
-              const sourceGen =
-                source === undefined
-                  ? undefined
-                  : db.client
-                      .select({ session: swarmGenerationsTable.session })
-                      .from(swarmGenerationsTable)
-                      .where(
-                        and(
-                          eq(swarmGenerationsTable.m, missionId),
-                          eq(swarmGenerationsTable.member, source.id),
-                          eq(swarmGenerationsTable.gen, source.gen),
-                          eq(swarmGenerationsTable.isCurrent, 1),
-                        ),
-                      )
-                      .get();
-              const sourceSettled =
-                source !== undefined &&
-                source.state !== "working" &&
-                source.state !== "queued" &&
-                source.state !== "operation-wait" &&
-                source.state !== "switching";
-              const forkMeta = api.actionMeta("session.fork");
-              const forkAttempt = await tryNativeSessionForkOrFallback({
-                sourceSession: sourceGen?.session ?? null,
-                sourceSettled,
-                hasNativeForkAction: forkMeta !== undefined,
-                callNativeFork:
-                  forkMeta === undefined
-                    ? undefined
-                    : async (srcSession) =>
-                        (await api.call("session.fork" as never, { session: srcSession } as never)) as
-                          | { session?: string; mark?: string; ref?: string }
-                          | undefined,
-                buildFallbackBundle: () => "",
-              });
-              if (forkAttempt.mode === "native") {
-                nativeFork = {
-                  session: forkAttempt.session,
-                  ...(forkAttempt.mark ? { mark: forkAttempt.mark } : {}),
-                  ...(forkAttempt.ref ? { ref: forkAttempt.ref } : {}),
-                };
-              }
-            }
             return db.transaction((tx) =>
               addMembersInTx({
                 tx,
@@ -2230,7 +2182,6 @@ export function swarm(options: SwarmOptions = {}): Plugin {
                 workspace: input.workspace,
                 cohort: input.cohort,
                 fork: input.fork,
-                ...(nativeFork ? { nativeFork } : {}),
                 channels: input.channels,
                 ownedPaths: input.ownedPaths,
                 n: input.n,
@@ -3516,6 +3467,249 @@ export function swarm(options: SwarmOptions = {}): Plugin {
               tx, api.journal?.(), actor.principalId, callerRun(ctx.caller), input, now(),
             ));
             return { bound: true as const };
+          },
+        }),
+
+        action(swarmProvisionSession, {
+          effect: "write",
+          recovery: "repeat",
+          async run(input, ctx) {
+            const { db, missionId } = resolveAndAuthorize(ctx, "provision-session", {
+              mission: input.mission,
+            });
+            type CachedForkOutcome = {
+              mode: "native" | "replayed";
+              session: string | null;
+              mark?: string;
+              ref?: string;
+              bundleRef: string | null;
+              fallbackReason?: string;
+            };
+            const prep = db.transaction((tx): {
+              cached?: CachedForkOutcome;
+              cmdId: string;
+              fence: number;
+              memberId: string;
+              gen: number;
+              forkSourceSession: string | null;
+              bundleRef: string | null;
+              cwd?: string;
+              role: MemberRole;
+            } => {
+              const mission = tx
+                .select()
+                .from(swarmMissionsTable)
+                .where(eq(swarmMissionsTable.id, missionId))
+                .get();
+              const cmd = tx
+                .select()
+                .from(swarmCommandsTable)
+                .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, input.id)))
+                .get();
+              if (
+                !mission ||
+                mission.state !== "running" ||
+                mission.epoch !== input.epoch ||
+                !cmd ||
+                cmd.kind !== "provision" ||
+                cmd.state !== "claimed" ||
+                cmd.epoch !== input.epoch ||
+                cmd.fence !== input.fence ||
+                !cmd.gen ||
+                !cmd.member
+              ) {
+                throw new SwarmDomainError({
+                  status: "conflict",
+                  code: "stale-provision",
+                  message: "Inactive Swarm provision command",
+                });
+              }
+              const payload = JSON.parse(cmd.payloadJson) as {
+                memberId: string;
+                startKey: string;
+                workspaceId: string;
+                cwd?: string;
+                bundleRef?: string | null;
+                forkSourceSession?: string | null;
+              };
+              const member = tx
+                .select()
+                .from(swarmMembersTable)
+                .where(and(eq(swarmMembersTable.m, missionId), eq(swarmMembersTable.id, payload.memberId)))
+                .get();
+              const genRow = tx
+                .select()
+                .from(swarmGenerationsTable)
+                .where(
+                  and(
+                    eq(swarmGenerationsTable.m, missionId),
+                    eq(swarmGenerationsTable.member, payload.memberId),
+                    eq(swarmGenerationsTable.gen, cmd.gen),
+                    eq(swarmGenerationsTable.isCurrent, 1),
+                  ),
+                )
+                .get();
+              if (
+                !member ||
+                member.gen !== cmd.gen ||
+                member.name !== cmd.member ||
+                member.workspace !== payload.workspaceId ||
+                !genRow ||
+                genRow.ended !== null ||
+                genRow.startKey !== payload.startKey ||
+                member.state === "retiring" ||
+                member.state === "killed" ||
+                member.state === "stopped"
+              ) {
+                throw new SwarmDeniedError("session-binding-denied", "Inactive Swarm generation");
+              }
+
+              // Per-command idempotency: return cached fork outcome or already-bound session without re-forking.
+              if (cmd.resultJson) {
+                try {
+                  const parsedRes = JSON.parse(cmd.resultJson) as { forkAttempt?: CachedForkOutcome };
+                  if (parsedRes.forkAttempt) {
+                    return {
+                      cached: parsedRes.forkAttempt,
+                      cmdId: cmd.id,
+                      fence: cmd.fence,
+                      memberId: member.id,
+                      gen: cmd.gen,
+                      forkSourceSession: payload.forkSourceSession ?? null,
+                      bundleRef: payload.bundleRef ?? genRow.bundleRef ?? null,
+                      role: member.role as MemberRole,
+                    };
+                  }
+                } catch {
+                  // Ignore malformed historical resultJson
+                }
+              }
+              if (genRow.session !== null) {
+                return {
+                  cached: {
+                    mode: genRow.handoffMode === "native" ? "native" : "replayed",
+                    session: genRow.session,
+                    ...(genRow.mark ? { mark: genRow.mark } : {}),
+                    bundleRef: genRow.bundleRef ?? payload.bundleRef ?? null,
+                  },
+                  cmdId: cmd.id,
+                  fence: cmd.fence,
+                  memberId: member.id,
+                  gen: cmd.gen,
+                  forkSourceSession: payload.forkSourceSession ?? null,
+                  bundleRef: payload.bundleRef ?? genRow.bundleRef ?? null,
+                  role: member.role as MemberRole,
+                };
+              }
+
+              const wsRow = tx
+                .select({ pathRef: swarmWorkspacesTable.pathRef })
+                .from(swarmWorkspacesTable)
+                .where(and(eq(swarmWorkspacesTable.m, missionId), eq(swarmWorkspacesTable.id, member.workspace)))
+                .get();
+
+              return {
+                cmdId: cmd.id,
+                fence: cmd.fence,
+                memberId: member.id,
+                gen: cmd.gen,
+                forkSourceSession: payload.forkSourceSession ?? null,
+                bundleRef: payload.bundleRef ?? genRow.bundleRef ?? null,
+                cwd: wsRow?.pathRef ?? payload.cwd,
+                role: member.role as MemberRole,
+              };
+            });
+
+            if (prep.cached) {
+              return prep.cached;
+            }
+
+            const childActions = visibleActionsForRole(prep.role);
+            const forkMeta = api.actionMeta("session.fork");
+            const attempt = await tryNativeSessionForkOrFallback({
+              sourceSession: prep.forkSourceSession,
+              sourceSettled: true,
+              hasNativeForkAction: forkMeta !== undefined,
+              callNativeFork:
+                forkMeta === undefined
+                  ? undefined
+                  : async (srcSession) => {
+                      const res = (await api.call(
+                        "session.fork" as never,
+                        {
+                          session: srcSession,
+                          operation: `${missionId}:${prep.cmdId}:f${prep.fence}:fork`,
+                          ...(prep.cwd ? { cwd: prep.cwd } : {}),
+                          visible: { actions: childActions },
+                        } as never,
+                      )) as { session?: string; mark?: string; ref?: string } | undefined;
+                      // Enforce distinct child identity: never accept the parent session id back as a fork.
+                      if (!res || typeof res.session !== "string" || res.session.trim() === srcSession) {
+                        return null;
+                      }
+                      return res;
+                    },
+              buildFallbackBundle: () => prep.bundleRef ?? "",
+            });
+
+            const outcome: CachedForkOutcome =
+              attempt.mode === "native"
+                ? {
+                    mode: "native",
+                    session: attempt.session,
+                    ...(attempt.mark ? { mark: attempt.mark } : {}),
+                    ...(attempt.ref ? { ref: attempt.ref } : {}),
+                    bundleRef: null,
+                  }
+                : {
+                    mode: "replayed",
+                    session: null,
+                    bundleRef: prep.bundleRef,
+                    fallbackReason: attempt.fallbackReason,
+                  };
+
+            db.transaction((tx) => {
+              const cmd = tx
+                .select({
+                  state: swarmCommandsTable.state,
+                  epoch: swarmCommandsTable.epoch,
+                  fence: swarmCommandsTable.fence,
+                  resultJson: swarmCommandsTable.resultJson,
+                })
+                .from(swarmCommandsTable)
+                .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, prep.cmdId)))
+                .get();
+              if (!cmd || cmd.epoch !== input.epoch || cmd.fence !== prep.fence) {
+                return;
+              }
+              let mergedResult: Record<string, unknown> = {};
+              if (cmd.resultJson) {
+                try {
+                  mergedResult = JSON.parse(cmd.resultJson) as Record<string, unknown>;
+                } catch {
+                  mergedResult = {};
+                }
+              }
+              mergedResult.forkAttempt = outcome;
+              tx.update(swarmCommandsTable)
+                .set({ resultJson: JSON.stringify(mergedResult) })
+                .where(and(eq(swarmCommandsTable.m, missionId), eq(swarmCommandsTable.id, prep.cmdId)))
+                .run();
+              tx.update(swarmGenerationsTable)
+                .set({ handoffMode: outcome.mode })
+                .where(
+                  and(
+                    eq(swarmGenerationsTable.m, missionId),
+                    eq(swarmGenerationsTable.member, prep.memberId),
+                    eq(swarmGenerationsTable.gen, prep.gen),
+                    eq(swarmGenerationsTable.isCurrent, 1),
+                    isNull(swarmGenerationsTable.session),
+                  ),
+                )
+                .run();
+            });
+
+            return outcome;
           },
         }),
 

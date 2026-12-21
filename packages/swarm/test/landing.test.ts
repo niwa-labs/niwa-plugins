@@ -4,7 +4,10 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
+import { action, actionRef } from "@niwa-labs/niwa/core";
+import { plugin } from "@niwa-labs/niwa/plugin";
 import { createNiwa, testClock } from "@niwa-labs/niwa/testing";
+import { z } from "zod";
 import { reportWorkInTx } from "../src/graph.ts";
 import { SWARM_ACTION_REFS } from "../src/actions.ts";
 import {
@@ -22,6 +25,8 @@ import {
   swarm,
   swarmAdd,
   swarmChannel,
+  swarmCommandsTable,
+  swarmDrain,
   swarmGenerationsTable,
   swarmInboxTable,
   swarmJobsTable,
@@ -32,6 +37,7 @@ import {
   swarmNodesTable,
   swarmPlanPatch,
   swarmPost,
+  swarmProvisionSession,
   swarmWorkReport,
   swarmWorkspacesTable,
   tryNativeSessionForkOrFallback,
@@ -144,17 +150,26 @@ async function makeTestHost(repoDir: string, opts?: { missionKind?: "build" | "s
 }
 
 describe("SwarmCommandKind exhaustiveness and supervisor parity", () => {
-  test("supervisor covers every SWARM_COMMAND_KINDS with exhaustive never guard", () => {
+  test("supervisor stays standalone and covers every SWARM_COMMAND_KINDS with exhaustive never guard", () => {
     const src = readFileSync(new URL("../src/workflows/swarm-supervisor.ts", import.meta.url), "utf8");
-    const listMatch = src.match(/const SWARM_COMMAND_KINDS = \[([\s\S]*?)\] as const;/);
-    expect(listMatch).not.toBeNull();
-    const supervisorKinds = [...listMatch![1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+    // Niwa copies builtin workflow scripts into an isolated temp dir before typechecking,
+    // so relative imports (even `import type`) fail TS2307.
+    expect(src).not.toMatch(/from\s+["']\.\.?\//);
+    const recordMatch = src.match(/const SWARM_COMMAND_KIND_RECORD: Record<SwarmCommandKind, true> = \{([\s\S]*?)\};/);
+    expect(recordMatch).not.toBeNull();
+    const supervisorKinds = [...recordMatch![1]!.matchAll(/(?:"([^"]+)"|([a-z][a-z0-9-]*))\s*:\s*true/g)].map(
+      (m) => (m[1] ?? m[2])!,
+    );
     expect([...supervisorKinds].sort()).toEqual([...SWARM_COMMAND_KINDS].sort());
 
     for (const kind of SWARM_COMMAND_KINDS) {
       expect(src).toContain(`case "${kind}":`);
     }
     expect(src).toContain("const _exhaustive: never = kind;");
+    // PrefixCacheGate must NOT use session.activity (emits on user prompt echo before model output).
+    expect(src).toContain('type: "session.tool.delta"');
+    expect(src).toContain('type: "session.turn.settled"');
+    expect(src).not.toContain('type: "session.activity"');
     expect(() => assertNever("bogus" as never, "cmd")).toThrow("cmd: bogus");
 
     // Compile-time exhaustiveness witness
@@ -994,6 +1009,226 @@ describe("PrefixCacheGate and defensive native session.fork fallback", () => {
     expect(unsettled.mode).toBe("replayed");
     expect(unsettled.bundleRef).toBe("art_fallback_3");
   });
+
+  test("fenced swarm.provision-session never orphans on replay/CAS errors, is idempotent, and enforces distinct child identities", async () => {
+    const repo = makeTempDir("swarm-fork-fence-repo");
+    const homeDir = makeTempDir("swarm-fork-fence-home");
+    const forkCalls: Array<{ session: string; operation?: string; cwd?: string; visible?: { actions?: string[] } }> = [];
+    let forkCounter = 0;
+    let returnParentSession = false;
+
+    const fakeForkRef = actionRef("session.fork", {
+      description: "Test native fork",
+      input: z.strictObject({
+        session: z.string(),
+        operation: z.string().optional(),
+        cwd: z.string().optional(),
+        visible: z.strictObject({ actions: z.array(z.string()) }).optional(),
+      }),
+      output: z.strictObject({
+        session: z.string(),
+        mark: z.string().optional(),
+      }),
+    });
+
+    const host = createNiwa({ home: homeDir, clock: testClock(START) });
+    host.use(
+      plugin("test-fork", (api) => {
+        api.action(
+          action(fakeForkRef, {
+            effect: "write",
+            recovery: "repeat-with-key",
+            run(input) {
+              forkCalls.push(input);
+              if (returnParentSession) return { session: input.session, mark: "m-parent-dup" };
+              forkCounter += 1;
+              return { session: `s-child-${forkCounter}`, mark: `m-child-${forkCounter}` };
+            },
+          }),
+        );
+      }),
+    );
+    host.use(
+      swarm({
+        autoStartSupervisor: false,
+        registerBuiltinWorkflow: false,
+        catalog: [
+          {
+            harness: "claude",
+            model: "sonnet-test",
+            displayName: "Sonnet Test",
+            efforts: ["low"],
+            supportsMcp: true,
+            supportsResume: true,
+            supportsLiveSteer: false,
+            recommendedRoles: ["coordinator", "worker", "verifier"],
+            vendor: "vendor-a",
+          },
+        ],
+        resolveRoot: async (pin) => ({
+          id: pin.id,
+          rev: pin.rev,
+          label: "fork-repo",
+          local: repo,
+          base: git(repo, "rev-parse", "HEAD"),
+        }),
+        presets: [
+          {
+            id: "fork-preset",
+            title: "Fork Test",
+            description: "Fork test",
+            workspaceMode: "inherit",
+            requireIndependentReview: true,
+            maxLiveMembers: 8,
+            maxDepth: 2,
+            coordinatorModel: { harness: "claude", model: "sonnet-test" },
+            policy: { defaultWorkspaceMode: "inherit", requireIndependentReview: true },
+          },
+        ],
+      }),
+    );
+    try {
+      initRepo(repo);
+      await host.serve();
+      const launched = await host.call(swarmLaunch, {
+        rootPin: { id: "root_fork", rev: 1 },
+        profile: "fork-preset",
+        goal: "Fork fencing test",
+        key: "launch-fork",
+      });
+      const mission = launched.mission;
+      await host.call(swarmAdd, { mission, key: "add-parent", name: "parent", brief: "Parent worker" });
+
+      // Mark parent settled with a bound session id
+      const db = host.db;
+      const parentRow = db.client
+        .select()
+        .from(swarmMembersTable)
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.name, "parent")))
+        .get()!;
+      db.client
+        .update(swarmMembersTable)
+        .set({ state: "waiting" })
+        .where(and(eq(swarmMembersTable.m, mission), eq(swarmMembersTable.id, parentRow.id)))
+        .run();
+      db.client
+        .update(swarmGenerationsTable)
+        .set({ session: "s-parent-1", mark: "m-parent-1", status: "bound" })
+        .where(and(eq(swarmGenerationsTable.m, mission), eq(swarmGenerationsTable.member, parentRow.id)))
+        .run();
+
+      // 1. Stale expectedRev MUST reject WITHOUT invoking session.fork
+      await expect(
+        host.call(swarmAdd, {
+          mission,
+          key: "add-stale",
+          expectedRev: 9999,
+          name: "child-stale",
+          brief: "Should fail CAS",
+          fork: "parent",
+        }),
+      ).rejects.toThrow(/revision mismatch/i);
+      expect(forkCalls).toHaveLength(0);
+
+      // 2. Invalid fork source MUST reject WITHOUT invoking session.fork
+      await expect(
+        host.call(swarmAdd, {
+          mission,
+          key: "add-invalid",
+          name: "child-bad",
+          brief: "Bad fork",
+          fork: "no-such-member",
+        }),
+      ).rejects.toThrow(/does not exist/i);
+      expect(forkCalls).toHaveLength(0);
+
+      // 3. Valid sharded fork of 2 children STILL does NOT call session.fork during swarm.add
+      const addRes = await host.call(swarmAdd, {
+        mission,
+        key: "add-children",
+        name: "kid",
+        brief: "Forked sibling",
+        fork: "parent",
+        n: 2,
+      });
+      expect(addRes.members).toHaveLength(2);
+      expect(forkCalls).toHaveLength(0);
+
+      // 4. Replaying identical swarm.add key creates ZERO extra calls or orphans
+      const replayRes = await host.call(swarmAdd, {
+        mission,
+        key: "add-children",
+        name: "kid",
+        brief: "Forked sibling",
+        fork: "parent",
+        n: 2,
+      });
+      expect(replayRes.briefSeqs).toEqual(addRes.briefSeqs);
+      expect(forkCalls).toHaveLength(0);
+
+      // 5. Claim commands via swarm.drain and call fenced swarm.provision-session
+      const drained = await host.call(swarmDrain, { mission, epoch: 1, limit: 16 });
+      const kidCmds = drained.commands.filter((c) => c.member === "kid-1" || c.member === "kid-2");
+      expect(kidCmds).toHaveLength(2);
+
+      // Stale fence rejected with zero fork call
+      await expect(
+        host.call(swarmProvisionSession, {
+          mission,
+          epoch: 1,
+          id: kidCmds[0]!.id,
+          fence: kidCmds[0]!.fence + 9,
+        }),
+      ).rejects.toThrow(/Inactive Swarm provision command/i);
+      expect(forkCalls).toHaveLength(0);
+
+      // Provision kid-1 twice -> idempotent, exactly 1 native fork call with child restrictions
+      const first1 = await host.call(swarmProvisionSession, {
+        mission,
+        epoch: 1,
+        id: kidCmds[0]!.id,
+        fence: kidCmds[0]!.fence,
+      });
+      const first1Repeat = await host.call(swarmProvisionSession, {
+        mission,
+        epoch: 1,
+        id: kidCmds[0]!.id,
+        fence: kidCmds[0]!.fence,
+      });
+      expect(first1.mode).toBe("native");
+      expect(first1.session).toBe("s-child-1");
+      expect(first1Repeat).toEqual(first1);
+      expect(forkCalls).toHaveLength(1);
+      expect(forkCalls[0]!.operation).toBe(`${mission}:${kidCmds[0]!.id}:f${kidCmds[0]!.fence}:fork`);
+      expect(forkCalls[0]!.visible?.actions).not.toContain("swarm.land");
+      expect(forkCalls[0]!.visible?.actions).not.toContain("swarm.artifact.import");
+      expect(forkCalls[0]!.visible?.actions).not.toContain("swarm.snapshot");
+
+      // Provision kid-2 when provider wrongly returns parent session id -> rejected & safely falls back to bundle
+      returnParentSession = true;
+      const second = await host.call(swarmProvisionSession, {
+        mission,
+        epoch: 1,
+        id: kidCmds[1]!.id,
+        fence: kidCmds[1]!.fence,
+      });
+      expect(second.mode).toBe("replayed");
+      expect(second.session).toBeNull();
+      expect(second.bundleRef).not.toBeNull();
+      expect(forkCalls).toHaveLength(2);
+      expect(forkCalls[1]!.operation).not.toBe(forkCalls[0]!.operation);
+      const kid2Cmd = db.client
+        .select({ resultJson: swarmCommandsTable.resultJson })
+        .from(swarmCommandsTable)
+        .where(and(eq(swarmCommandsTable.m, mission), eq(swarmCommandsTable.id, kidCmds[1]!.id)))
+        .get();
+      expect(kid2Cmd?.resultJson).toContain('"replayed"');
+    } finally {
+      host.close();
+      rmSync(homeDir, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Exhaustive registered swarm.* visibility/category invariant", () => {
@@ -1005,6 +1240,7 @@ describe("Exhaustive registered swarm.* visibility/category invariant", () => {
       const CATEGORY: Record<string, "internal" | "owner-only" | "coordinator" | "worker" | "shared"> = {
         "swarm.bind": "internal",
         "swarm.bind-session": "internal",
+        "swarm.provision-session": "internal",
         "swarm.drain": "internal",
         "swarm.ack": "internal",
         "swarm.checkpoint": "internal",
@@ -1052,8 +1288,13 @@ describe("Exhaustive registered swarm.* visibility/category invariant", () => {
       };
 
       const desc = await host.describe({ plugin: "swarm" });
-      const registered = desc.actions.map((a) => String(a.name)).filter((a) => a.startsWith("swarm.")).sort();
-      const refNames = SWARM_ACTION_REFS.map((r) => String(r.name)).sort();
+      const registeredRaw = desc.actions.map((a) => String(a.name)).filter((a) => a.startsWith("swarm."));
+      const refNamesRaw = SWARM_ACTION_REFS.map((r) => String(r.name));
+      // Enforce zero duplicates across registered actions, exported refs, and category map.
+      expect(new Set(registeredRaw).size).toBe(registeredRaw.length);
+      expect(new Set(refNamesRaw).size).toBe(refNamesRaw.length);
+      const registered = [...registeredRaw].sort();
+      const refNames = [...refNamesRaw].sort();
       expect(registered).toEqual(refNames);
       expect(registered).toEqual(Object.keys(CATEGORY).sort());
 
@@ -1065,27 +1306,23 @@ describe("Exhaustive registered swarm.* visibility/category invariant", () => {
       const workerVisible = new Set(visibleActionsForRole("worker"));
       const coordVisible = new Set(visibleActionsForRole("coordinator"));
 
-      // Known pre-existing visibility/ACL mismatches owned by separate files:
-      // - `swarm.snapshot` and `swarm.artifact.import` are exposed to workers/coordinators in recovery.ts while acl.ts denies them
-      // - `swarm.land` is exposed to coordinators in recovery.ts while acl.ts denies it
-      const KNOWN_WORKER_VISIBILITY_EXCEPTIONS = new Set(["swarm.snapshot", "swarm.artifact.import"]);
-      const KNOWN_COORD_VISIBILITY_EXCEPTIONS = new Set(["swarm.snapshot", "swarm.artifact.import", "swarm.land"]);
-
+      // Strict invariant: roster visibleActionsForRole intersects acl.ts with zero exceptions.
       for (const name of workerVisible) {
         const cat = CATEGORY[name];
-        expect(cat).toBeDefined();
-        if (!KNOWN_WORKER_VISIBILITY_EXCEPTIONS.has(name)) {
-          expect(cat === "worker" || cat === "shared").toBe(true);
-        }
+        expect(cat === "worker" || cat === "shared").toBe(true);
       }
 
       for (const name of coordVisible) {
         const cat = CATEGORY[name];
-        expect(cat).toBeDefined();
-        if (!KNOWN_COORD_VISIBILITY_EXCEPTIONS.has(name)) {
-          expect(cat === "coordinator" || cat === "worker" || cat === "shared").toBe(true);
-        }
+        expect(cat === "coordinator" || cat === "worker" || cat === "shared").toBe(true);
       }
+
+      expect(workerVisible.has("swarm.snapshot")).toBe(false);
+      expect(workerVisible.has("swarm.artifact.import")).toBe(false);
+      expect(workerVisible.has("swarm.land")).toBe(false);
+      expect(coordVisible.has("swarm.snapshot")).toBe(false);
+      expect(coordVisible.has("swarm.artifact.import")).toBe(false);
+      expect(coordVisible.has("swarm.land")).toBe(false);
 
       // Hard invariant: internal supervisor actions NEVER appear in any member visible set
       for (const [name, cat] of Object.entries(CATEGORY)) {
